@@ -38,6 +38,17 @@ def verify_delivery_drained():
 
 
 def main():
+    # The compat matrix runs these tests against published drivers. The drain
+    # hook first ships in the release after 0.34.3.
+    driver_version = os.getenv("DRIVER_VERSION")
+    if driver_version is not None and tuple(map(int, driver_version.split("."))) <= (
+        0,
+        34,
+        3,
+    ):
+        print(f"Skipping: driver {driver_version} has no interpreter-exit drain")
+        return
+
     atexit.register(verify_delivery_drained)
     from databend_driver import AsyncDatabendClient
 
