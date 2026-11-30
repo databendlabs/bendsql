@@ -20,7 +20,9 @@ async function isCurrentPR(github, repo, run) {
     const samePR = pr => pr.base.repo.id === run.repository.id && pr.base.ref === 'main' &&
         pr.head.repo?.id === headRepo.id && pr.head.ref === run.head_branch;
 
-    let prs = run.pull_requests ?? [];
+    // pull_requests lists every open PR whose head SHA or branch matches the
+    // run, so it can include unrelated PRs that share the commit.
+    let prs = (run.pull_requests ?? []).filter(samePR);
     if (prs.length === 0) {
         // Fork PR runs usually have no association. Never match on branch alone.
         if (!headRepo.owner?.login || !run.created_at) return false;
