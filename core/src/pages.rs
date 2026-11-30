@@ -75,6 +75,8 @@ pub struct Pages {
     client: Arc<APIClient>,
     first_page: Option<Page>,
     need_progress: bool,
+    // Keep the submission's format, even when the first response is JSON.
+    accept_arrow: bool,
 
     next_page_future: Option<PageFut>,
     node_id: Option<String>,
@@ -92,19 +94,29 @@ impl Pages {
         record_batches: Vec<RecordBatch>,
         need_progress: bool,
     ) -> Result<Self> {
-        Self::new_with_password_change(client, first_response, record_batches, need_progress, None)
+        let accept_arrow = client.accepts_arrow();
+        Self::new_for_submission(
+            client,
+            first_response,
+            record_batches,
+            need_progress,
+            accept_arrow,
+            None,
+        )
     }
 
-    pub(crate) fn new_with_password_change(
+    pub(crate) fn new_for_submission(
         client: Arc<APIClient>,
         first_response: QueryResponse,
         record_batches: Vec<RecordBatch>,
         need_progress: bool,
+        accept_arrow: bool,
         password_change: Option<PasswordChange>,
     ) -> Result<Self> {
         let mut s = Self {
             query_id: first_response.id.clone(),
             need_progress,
+            accept_arrow,
             client,
             next_page_future: None,
             node_id: first_response.node_id.clone(),
@@ -239,14 +251,18 @@ impl Stream for Pages {
                     let next_uri = next_uri.clone();
                     let query_id = self.query_id.clone();
                     let node_id = self.node_id.clone();
-                    let change = self.password_change.as_ref();
-                    let pending_password = change.map(|change| change.password().clone());
+                    let accept_arrow = self.accept_arrow;
+                    let pending_password = self
+                        .password_change
+                        .as_ref()
+                        .map(|change| change.password().clone());
                     self.next_page_future = Some(Box::pin(async move {
                         client
-                            .query_page_with_password_change(
+                            .query_page_inner(
                                 &query_id,
                                 &next_uri,
                                 &node_id,
+                                accept_arrow,
                                 pending_password.as_ref(),
                             )
                             .await

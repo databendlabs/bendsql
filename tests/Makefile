@@ -44,7 +44,7 @@ test-driver: up
 test-bendsql: up
 	cd .. && ./cli/test.sh http
 	cd .. && ./cli/test.sh flight
-	QUERY_RESULT_FORMAT=arrow cd .. && ./cli/test.sh http
+	cd .. && QUERY_RESULT_FORMAT=arrow ./cli/test.sh http
 
 prepare-bindings-python:
 	if [ -n "$$CI" ]; then \
