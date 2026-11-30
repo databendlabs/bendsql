@@ -1,0 +1,97 @@
+// Retry jobs that failed only because GitHub lost contact with the runner.
+// Test failures, crashes (exit 134/139) and timeouts are never retried.
+
+const RUNNER_LOST = /^The (?:hosted|self-hosted) runner lost communication with the server\.(?:\s|$)/;
+const FAIL_FAST = /^The strategy configuration was canceled because "[^"]+" failed$/;
+
+function eligibleRun(run, repoId) {
+    if (run?.repository?.id !== repoId || run.status !== 'completed' ||
+        run.conclusion !== 'failure' || run.run_attempt !== 1) return false;
+
+    if (run.path === '.github/workflows/ci.yml') return run.event === 'pull_request';
+    return run.path === '.github/workflows/cron.integration.yml' &&
+        (run.event === 'schedule' || run.event === 'workflow_dispatch') &&
+        run.head_branch === 'main' && run.head_repository?.id === repoId;
+}
+
+async function isCurrentPR(github, repo, run) {
+    const headRepo = run.head_repository;
+    if (!headRepo?.id || !run.head_branch || !run.head_sha) return false;
+    const samePR = pr => pr.base.repo.id === run.repository.id && pr.base.ref === 'main' &&
+        pr.head.repo?.id === headRepo.id && pr.head.ref === run.head_branch;
+
+    let prs = run.pull_requests ?? [];
+    if (prs.length === 0) {
+        // Fork PR runs usually have no association. Never match on branch alone.
+        if (!headRepo.owner?.login || !run.created_at) return false;
+        prs = await github.paginate(github.rest.pulls.list, {
+            ...repo, state: 'open', base: 'main', head: `${headRepo.owner.login}:${run.head_branch}`,
+            per_page: 100,
+        });
+        prs = prs.filter(pr => samePR(pr) && pr.created_at <= run.created_at);
+    }
+    if (prs.length !== 1) return false;
+    const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: prs[0].number });
+    // A newer push makes this run obsolete; its own CI run covers the new head.
+    return pr.state === 'open' && samePR(pr) && pr.head.sha === run.head_sha;
+}
+
+async function failureMessages(github, repo, job) {
+    const checkId = Number(job.check_run_url?.split('/').at(-1));
+    if (!Number.isSafeInteger(checkId) || checkId <= 0) return [];
+    // Annotations survive when the runner never uploaded its log.
+    const annotations = await github.paginate(github.rest.checks.listAnnotations, {
+        ...repo, check_run_id: checkId, per_page: 100,
+    });
+    return annotations
+        .filter(annotation => annotation.annotation_level === 'failure' && annotation.path === '.github')
+        .map(annotation => annotation.message);
+}
+
+module.exports = async ({ github, context, core }) => {
+    const eventRun = context.payload.workflow_run;
+    const repoId = context.payload.repository.id;
+    if (eventRun?.conclusion !== 'failure' || eventRun.run_attempt !== 1) return;
+    const repo = context.repo;
+    const runRequest = { ...repo, run_id: eventRun.id };
+    const { data: run } = await github.rest.actions.getWorkflowRun(runRequest);
+    if (!eligibleRun(run, repoId)) return;
+
+    const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+        ...runRequest, attempt_number: run.run_attempt, per_page: 100,
+    });
+    const lost = [];
+    let cancelled = 0;
+    for (const job of jobs) {
+        if (job.conclusion === 'success' || job.conclusion === 'skipped') continue;
+        const messages = await failureMessages(github, repo, job);
+        if (job.conclusion === 'failure' && !job.steps?.some(step => step.conclusion === 'failure') &&
+            messages.some(message => RUNNER_LOST.test(message))) {
+            lost.push(job);
+        } else if (job.conclusion === 'cancelled' && messages.some(message => FAIL_FAST.test(message))) {
+            // A matrix sibling cancelled by fail-fast. Safe to rerun only if
+            // every real failure in the run is a lost runner.
+            cancelled += 1;
+        } else {
+            core.info(`Not retrying run ${run.id}: ${job.name} ended with ${job.conclusion} for another reason.`);
+            return;
+        }
+    }
+    if (lost.length === 0) return;
+    if (run.event === 'pull_request' && !await isCurrentPR(github, repo, run)) {
+        core.info(`Not retrying run ${run.id}: its PR is closed or has a newer head.`);
+        return;
+    }
+
+    // Someone may have started a rerun while we were reading annotations.
+    const { data: current } = await github.rest.actions.getWorkflowRun(runRequest);
+    if (!eligibleRun(current, repoId)) return;
+    const names = lost.map(job => job.name).join(', ');
+    if (lost.length === 1 && cancelled === 0) {
+        await github.rest.actions.reRunJobForWorkflowRun({ ...repo, job_id: lost[0].id });
+    } else {
+        // Also reruns the fail-fast cancellations.
+        await github.rest.actions.reRunWorkflowFailedJobs(runRequest);
+    }
+    core.notice(`Retrying run ${run.id} after the runner was lost in: ${names}.`);
+};
