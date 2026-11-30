@@ -74,6 +74,7 @@ test-bindings-python: up prepare-bindings-python
 	else \
 		python_bin=".venv/bin/python"; \
 	fi; \
+	"$$python_bin" tests/asyncio/test_shutdown.py || exit $$?; \
 	for suite in tests/asyncio tests/blocking tests/cursor; do \
 		"$$python_bin" -m behave "$$suite" || exit $$?; \
 	done
