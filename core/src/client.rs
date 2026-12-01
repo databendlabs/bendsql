@@ -449,12 +449,6 @@ impl APIClient {
 
     async fn from_dsn(dsn: &str) -> Result<Self> {
         let u = Url::parse(dsn)?;
-        if matches!(u.scheme(), "databend+flight" | "databend+grpc") {
-            return Err(Error::BadArgument(format!(
-                "Unsupported scheme: {}; Flight SQL support has been removed, use databend:// instead",
-                u.scheme()
-            )));
-        }
         let mut client = Self::default();
         if let Some(host) = u.host_str() {
             client.host = host.to_string();
@@ -2270,20 +2264,6 @@ mod test {
             Some("wh".to_string())
         );
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn rejects_removed_flight_sql_schemes() {
-        for scheme in ["databend+flight", "databend+grpc"] {
-            let err = APIClient::from_dsn(&format!("{scheme}://root:secret@localhost:8900/db"))
-                .await
-                .err()
-                .expect("Flight SQL DSNs must not be treated as REST");
-            assert_eq!(
-                err.to_string(),
-                format!("BadArgument: Unsupported scheme: {scheme}; Flight SQL support has been removed, use databend:// instead")
-            );
-        }
     }
 
     #[tokio::test]

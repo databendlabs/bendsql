@@ -128,7 +128,7 @@ fn explicit_http_and_grpc_are_not_normalized_away() {
         &["--dsn", &grpc],
         &[],
         None,
-        "Flight SQL support has been removed",
+        "Unsupported scheme: databend+grpc",
     );
 }
 

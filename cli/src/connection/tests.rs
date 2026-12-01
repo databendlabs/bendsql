@@ -124,7 +124,7 @@ fn conflict_table() {
         (
             vec!["--dsn", "databend+flight://api.databend.com?org=example"],
             "",
-            "Flight SQL support has been removed",
+            "Unsupported scheme: databend+flight",
         ),
         (
             vec!["--dsn", "databend://api.databend.com:8443?org=example"],

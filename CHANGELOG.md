@@ -7,11 +7,10 @@
 - BendSQL, the Rust driver and the Python and Node.js bindings now connect only
   over the REST API. Arrow results remain available over REST with
   `query_result_format=arrow`.
-- `databend+flight://` and `databend+grpc://` DSNs fail before connecting with
-  `Unsupported scheme: ...; Flight SQL support has been removed`. Switch them to
-  `databend://` (or `databend+http[s]://`) and the HTTP handler port, 8000 by
-  default instead of 8900. The Rust client, driver and CLI all reject these
-  schemes, so they are never reinterpreted as REST.
+- `databend+flight://` and `databend+grpc://` DSNs fail with
+  `Unsupported scheme: ...`. Switch them to `databend://` (or
+  `databend+http[s]://`) and the HTTP handler port, 8000 by default instead of
+  8900. The CLI rejects them too instead of rewriting them as REST DSNs.
 - The CLI `--flight` flag has been removed.
 - The `flight-sql` Cargo feature of `databend-driver` and `databend-driver-core`
   has been removed, with the `arrow-flight` and `tonic` dependencies and the

@@ -143,7 +143,7 @@ def run_suite(executable, binding):
                 "removed Flight SQL scheme",
                 dsn(scheme="databend+flight"),
                 True,
-                "Flight SQL support has been removed",
+                "Unsupported scheme: databend+flight",
             ),
             (
                 "foreign origin",

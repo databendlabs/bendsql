@@ -159,13 +159,10 @@ impl ConnectionArgs {
 
     pub fn from_dsn(dsn: &str) -> Result<Self> {
         let u = url::Url::parse(dsn)?;
-        // get_dsn rebuilds the URL as databend://, so a removed transport must
-        // fail here instead of silently connecting over REST.
+        // get_dsn rebuilds the URL as databend://, so reject Flight SQL here
+        // instead of silently connecting over REST.
         if matches!(u.scheme(), "databend+flight" | "databend+grpc") {
-            return Err(anyhow!(
-                "Unsupported scheme: {}; Flight SQL support has been removed, use databend:// instead",
-                u.scheme()
-            ));
+            return Err(anyhow!("Unsupported scheme: {}", u.scheme()));
         }
         let mut args = BTreeMap::new();
         if let Some(query) = u.query() {
@@ -250,10 +247,7 @@ mod test {
                 "{scheme}://root:secret@localhost:8900/default?org=example"
             ))
             .unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                format!("Unsupported scheme: {scheme}; Flight SQL support has been removed, use databend:// instead")
-            );
+            assert_eq!(err.to_string(), format!("Unsupported scheme: {scheme}"));
         }
     }
 

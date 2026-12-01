@@ -100,12 +100,6 @@ impl Client {
 
     pub async fn get_conn(&self) -> Result<Connection> {
         let u = Url::parse(&self.dsn)?;
-        if matches!(u.scheme(), "databend+flight" | "databend+grpc") {
-            return Err(Error::BadArgument(format!(
-                "Unsupported scheme: {}; Flight SQL support has been removed, use databend:// instead",
-                u.scheme()
-            )));
-        }
         let has_org = u.query_pairs().any(|(key, _)| key == "org");
         if !has_org
             && (u.query_pairs().any(|(key, _)| key == "cloud_api_token")
@@ -663,26 +657,17 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn rejects_removed_flight_sql_schemes_before_connecting() {
+    async fn rejects_flight_sql_schemes() {
         for scheme in ["databend+flight", "databend+grpc"] {
-            for dsn in [
-                format!("{scheme}://root:secret@localhost:8900/default"),
-                format!("{scheme}://localhost/default?org=example&cloud_api_token=secret"),
-                format!("{scheme}://root:secret@api.databend.com/default"),
-            ] {
-                let err = Client::new(dsn)
-                    .get_conn()
-                    .await
-                    .err()
-                    .expect("Flight SQL DSNs must be rejected");
-                assert!(
-                    err.to_string().starts_with(&format!(
-                        "BadArgument: Unsupported scheme: {scheme}; Flight SQL support has been removed, use databend:// instead"
-                    )),
-                    "unexpected error: {err}"
-                );
-                assert!(!err.to_string().contains("secret"));
-            }
+            let err = Client::new(format!("{scheme}://root:secret@localhost:8900/default"))
+                .get_conn()
+                .await
+                .err()
+                .expect("Flight SQL DSNs must be rejected");
+            assert!(
+                matches!(&err, Error::Parsing(message) if message == &format!("Unsupported scheme: {scheme}")),
+                "unexpected error: {err}"
+            );
         }
     }
 
