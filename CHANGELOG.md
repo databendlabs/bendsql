@@ -18,6 +18,9 @@
   `From<tonic::Status>` / `From<tonic::transport::Error>` conversions for
   `databend_driver_core::Error`. Remove `features = ["flight-sql"]` from
   `Cargo.toml`.
+- The `Protocol` and `Transport` variants of `databend_driver_core::Error`
+  have been removed; only Flight SQL produced them. Delete match arms that
+  name them.
 
 ### Types
 

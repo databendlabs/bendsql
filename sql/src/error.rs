@@ -42,8 +42,6 @@ impl ConvertError {
 #[derive(Debug)]
 pub enum Error {
     Parsing(String),
-    Protocol(String),
-    Transport(String),
     IO(String),
     BadArgument(String),
     InvalidResponse(String),
@@ -56,8 +54,6 @@ impl Error {
     fn formatted_message(&self) -> String {
         match self {
             Error::Parsing(msg) => format!("ParseError: {msg}"),
-            Error::Protocol(msg) => format!("ProtocolError: {msg}"),
-            Error::Transport(msg) => format!("TransportError: {msg}"),
             Error::IO(msg) => format!("IOError: {msg}"),
             Error::BadArgument(msg) => format!("BadArgument: {msg}"),
             Error::InvalidResponse(msg) => format!("ResponseError: {msg}"),

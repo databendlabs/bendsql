@@ -232,12 +232,6 @@ pub fn map_error_to_exception(error: CoreError) -> PyErr {
         // Parsing errors - syntax, invalid SQL, etc.
         CoreError::Parsing(_) => ProgrammingError::new_err(error_msg),
 
-        // Protocol errors - communication issues with server
-        CoreError::Protocol(_) => OperationalError::new_err(error_msg),
-
-        // Transport errors - network connectivity issues
-        CoreError::Transport(_) => OperationalError::new_err(error_msg),
-
         // IO errors - file system operations, etc.
         CoreError::IO(_) => OperationalError::new_err(error_msg),
 
