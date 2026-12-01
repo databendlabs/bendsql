@@ -81,7 +81,7 @@ failed query's ID instead of the previous query's ID.**
 The previous ID is retained only when the query is known not to have been sent.
 
 The value is connection-wide and can be replaced by concurrent queries. It is
-`null` before any query is submitted; FlightSQL connections always return `null`.
+`null` before any query is submitted.
 
 ### Killing a query
 

@@ -140,10 +140,10 @@ def run_suite(executable, binding):
                 "requires cloud_api_token",
             ),
             (
-                "FlightSQL dispatch rejects Cloud",
+                "removed Flight SQL scheme",
                 dsn(scheme="databend+flight"),
                 True,
-                "not supported with FlightSQL",
+                "Flight SQL support has been removed",
             ),
             (
                 "foreign origin",

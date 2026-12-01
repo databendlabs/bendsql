@@ -124,7 +124,12 @@ fn explicit_http_and_grpc_are_not_normalized_away() {
     let http = format!("{HTTP_DSN}&cloud_api_token={TOKEN}");
     rejects(&["--dsn", &http], &[], None, "requires HTTPS");
     let grpc = format!("databend+grpc://api.databend.com?org=example&cloud_api_token={TOKEN}");
-    rejects(&["--dsn", &grpc], &[], None, "not supported with FlightSQL");
+    rejects(
+        &["--dsn", &grpc],
+        &[],
+        None,
+        "Flight SQL support has been removed",
+    );
 }
 
 #[test]

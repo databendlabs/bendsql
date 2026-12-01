@@ -1,6 +1,6 @@
 # Databend Driver
 
-Databend unified SQL client for RestAPI and FlightSQL
+Databend SQL client for RestAPI
 
 [![crates.io](https://img.shields.io/crates/v/databend-driver.svg)](https://crates.io/crates/databend-driver)
 ![License](https://img.shields.io/crates/l/databend-driver.svg)

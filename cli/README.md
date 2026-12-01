@@ -21,7 +21,6 @@ Usage: bendsql [OPTIONS]
 
 Options:
       --help                       Print help information
-      --flight                     Using flight sql protocol, ignored when --dsn is set
       --tls <TLS>                  Enable TLS, ignored when --dsn is set [possible values: true, false]
   -h, --host <HOST>                Databend Server host, Default: 127.0.0.1, ignored when --dsn is set
   -P, --port <PORT>                Databend Server port, Default: 8000, ignored when --dsn is set
@@ -105,7 +104,7 @@ Also we can share the results with others by copying the url.
 ### StdIn Pipe
 
 ```bash
-❯ echo "select number from numbers(3)" | bendsql -h localhost --port 8900 --flight
+❯ echo "select number from numbers(3)" | bendsql -h localhost --port 8000
 0
 1
 2

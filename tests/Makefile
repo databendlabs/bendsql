@@ -39,11 +39,9 @@ test-core: up
 
 test-driver: up
 	cargo test --test driver
-	TEST_DATABEND_DSN=databend+flight://root:@localhost:8900/default?sslmode=disable cargo test --features flight-sql --test driver
 
 test-bendsql: up
 	cd .. && ./cli/test.sh http
-	cd .. && ./cli/test.sh flight
 	QUERY_RESULT_FORMAT=arrow cd .. && ./cli/test.sh http
 
 prepare-bindings-python:

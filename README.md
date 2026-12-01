@@ -6,7 +6,7 @@ Databend Native Client in Rust
 
 - [**core**](core): Databend RestAPI Rust Client
 
-- [**driver**](driver): Databend SQL Client for both RestAPI and FlightSQL in Rust
+- [**driver**](driver): Databend SQL Client for RestAPI in Rust
 
 - [**cli**](cli): Databend Native CLI
 
@@ -97,7 +97,6 @@ Usage: bendsql [OPTIONS]
 
 Options:
       --help                       Print help information
-      --flight                     Using flight sql protocol, ignored when --dsn is set
       --tls <TLS>                  Enable TLS, ignored when --dsn is set [possible values: true, false]
   -h, --host <HOST>                Databend Server host, Default: 127.0.0.1, ignored when --dsn is set
   -P, --port <PORT>                Databend Server port, Default: 8000, ignored when --dsn is set
@@ -352,7 +351,7 @@ We can use `!set CMD_NAME VAL` to update the `Settings` above in runtime, exampl
 Format:
 
 ```
-databend[+flight]://user:[password]@host[:port]/[database][?sslmode=disable][&arg1=value1]
+databend[+http|+https]://user:[password]@host[:port]/[database][?sslmode=disable][&arg1=value1]
 ```
 
 Examples:
@@ -360,8 +359,6 @@ Examples:
 - `databend://root:@localhost:8000/?sslmode=disable&presign=detect`
 
 - `databend://user1:password1@tnxxxx.gw.aws-us-east-2.default.databend.com:443/benchmark?warehouse=default&enable_dphyp=1`
-
-- `databend+flight://root:@localhost:8900/database1?connect_timeout=10`
 
 ### Available Args
 
@@ -386,17 +383,6 @@ Examples:
 | `max_rows_per_page`         | Max result rows for a single page.                                                                                                                               | `10000`   |
 | `page_request_timeout_secs` | Timeout for a single page request.                                                                                                                               | `30`      |
 | `presign`                   | Whether to enable presign for data loading, available arguments are `auto`/`detect`/`on`/`off`. Default to `auto` which only enable presign for `Databend Cloud` | `auto`    |
-
-#### FlightSQL Client
-
-| Arg                         | Description                                                               |
-|-----------------------------| ------------------------------------------------------------------------- |
-| `query_timeout`             | Query timeout seconds                                                     |
-| `tcp_nodelay`               | Default to `true`                                                         |
-| `tcp_keepalive`             | Tcp keepalive seconds, default to `3600`, set to `0` to disable keepalive |
-| `http2_keep_alive_interval` | Keep alive interval in seconds, default to `300`                          |
-| `keep_alive_timeout`        | Keep alive timeout in seconds, default to `20`                            |
-| `keep_alive_while_idle`     | Default to `true`                                                         |
 
 #### Query Settings
 

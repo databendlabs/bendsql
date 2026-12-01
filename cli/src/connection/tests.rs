@@ -90,7 +90,6 @@ fn conflict_table() {
             "",
             "--private-key-passphrase-file",
         ),
-        (vec!["--org", "example", "--flight"], "", "--flight"),
         (
             vec!["--org", "example", "--host", "private.example"],
             "",
@@ -125,7 +124,7 @@ fn conflict_table() {
         (
             vec!["--dsn", "databend+flight://api.databend.com?org=example"],
             "",
-            "not supported with FlightSQL",
+            "Flight SQL support has been removed",
         ),
         (
             vec!["--dsn", "databend://api.databend.com:8443?org=example"],

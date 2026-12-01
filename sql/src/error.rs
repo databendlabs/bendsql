@@ -150,20 +150,6 @@ impl From<glob::PatternError> for Error {
     }
 }
 
-#[cfg(feature = "flight-sql")]
-impl From<tonic::Status> for Error {
-    fn from(e: tonic::Status) -> Self {
-        Error::Protocol(e.to_string())
-    }
-}
-
-#[cfg(feature = "flight-sql")]
-impl From<tonic::transport::Error> for Error {
-    fn from(e: tonic::transport::Error) -> Self {
-        Error::Transport(e.to_string())
-    }
-}
-
 impl From<arrow_schema::ArrowError> for Error {
     fn from(e: arrow_schema::ArrowError) -> Self {
         Error::Arrow(e)

@@ -13,7 +13,7 @@ repository = { workspace = true }
 [dependencies]
 chrono = { workspace = true }
 databend-client = { workspace = true }
-databend-driver = { workspace = true, features = ["rustls", "flight-sql"] }
+databend-driver = { workspace = true, features = ["rustls"] }
 tokio-stream = { workspace = true }
 
 # The Web UI uses HTTP/1 and does not use Actix cookie handling. Keep HTTP/2 and

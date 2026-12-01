@@ -28,16 +28,12 @@ FILTER=$2
 cargo build --bin bendsql
 
 case $TEST_HANDLER in
-"flight")
-	echo "==> Testing Flight SQL handler"
-	export BENDSQL_DSN="databend+flight://${DATABEND_USER}:${DATABEND_PASSWORD}@${DATABEND_HOST}:8900/?sslmode=disable"
-	;;
 "http")
 	echo "==> Testing REST API handler"
 	export BENDSQL_DSN="databend://${DATABEND_USER}:${DATABEND_PASSWORD}@${DATABEND_HOST}:${DATABEND_PORT}/?sslmode=disable&presign=on&query_result_format=${QUERY_RESULT_FORMAT}"
 	;;
 *)
-	echo "Usage: $0 [flight|http]"
+	echo "Usage: $0 http [FILTER]"
 	exit 1
 	;;
 esac
