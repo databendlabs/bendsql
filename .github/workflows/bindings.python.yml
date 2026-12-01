@@ -108,6 +108,7 @@ jobs:
         with:
           python-version: "3.8"
       - name: Build wheels
+        id: build-wheels
         uses: PyO3/maturin-action@v1
         with:
           working-directory: bindings/python
@@ -115,6 +116,11 @@ jobs:
           manylinux: ${{ steps.opts.outputs.MANYLINUX }}
           sccache: "true"
           args: ${{ steps.opts.outputs.BUILD_ARGS }}
+      # On Linux, maturin-action downloads maturin inside the manylinux container
+      # without a token or retry. Report when github.com rejects that download.
+      - name: Check anonymous maturin download
+        if: failure() && steps.build-wheels.outcome == 'failure' && runner.os == 'Linux'
+        run: bash .github/scripts/check_maturin_download.sh
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

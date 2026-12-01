@@ -87,6 +87,7 @@ jobs:
           fi
           echo "BUILD_ARGS=${base_args} ${wheel_args}" >> $GITHUB_OUTPUT
       - name: Build wheels
+        id: build-wheels
         uses: PyO3/maturin-action@v1
         with:
           working-directory: bindings/python
@@ -94,6 +95,11 @@ jobs:
           manylinux: auto
           sccache: "true"
           args: ${{ steps.opts.outputs.BUILD_ARGS }}
+      # maturin-action downloads maturin inside the manylinux container without
+      # a token or retry. Report when github.com rejects that download.
+      - name: Check anonymous maturin download
+        if: failure() && steps.build-wheels.outcome == 'failure'
+        run: bash .github/scripts/check_maturin_download.sh
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
