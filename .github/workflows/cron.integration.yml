@@ -86,11 +86,8 @@ jobs:
             wheel_args="--no-default-features --features cp38 --interpreter python3.8"
           fi
           echo "BUILD_ARGS=${base_args} ${wheel_args}" >> $GITHUB_OUTPUT
-      # maturin-action downloads maturin inside the manylinux container with a
-      # single curl that has no retry, so retry the step once on failure.
       - name: Build wheels
         id: build-wheels
-        continue-on-error: true
         uses: PyO3/maturin-action@v1
         with:
           working-directory: bindings/python
@@ -98,18 +95,11 @@ jobs:
           manylinux: auto
           sccache: "true"
           args: ${{ steps.opts.outputs.BUILD_ARGS }}
-      - name: Wait before retrying wheel build
-        if: steps.build-wheels.outcome == 'failure'
-        run: sleep 30
-      - name: Build wheels (retry)
-        if: steps.build-wheels.outcome == 'failure'
-        uses: PyO3/maturin-action@v1
-        with:
-          working-directory: bindings/python
-          target: x86_64-unknown-linux-gnu
-          manylinux: auto
-          sccache: "true"
-          args: ${{ steps.opts.outputs.BUILD_ARGS }}
+      # maturin-action downloads maturin inside the manylinux container without
+      # a token or retry. Report when github.com rejects that download.
+      - name: Check anonymous maturin download
+        if: failure() && steps.build-wheels.outcome == 'failure'
+        run: bash .github/scripts/check_maturin_download.sh
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

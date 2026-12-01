@@ -107,12 +107,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.8"
-      # On Linux, maturin-action downloads maturin inside the manylinux container
-      # with a single curl that has no retry. GitHub sometimes returns a short
-      # error page instead of the archive and tar fails. Retry the step once.
       - name: Build wheels
         id: build-wheels
-        continue-on-error: true
         uses: PyO3/maturin-action@v1
         with:
           working-directory: bindings/python
@@ -120,18 +116,11 @@ jobs:
           manylinux: ${{ steps.opts.outputs.MANYLINUX }}
           sccache: "true"
           args: ${{ steps.opts.outputs.BUILD_ARGS }}
-      - name: Wait before retrying wheel build
-        if: steps.build-wheels.outcome == 'failure'
-        run: sleep 30
-      - name: Build wheels (retry)
-        if: steps.build-wheels.outcome == 'failure'
-        uses: PyO3/maturin-action@v1
-        with:
-          working-directory: bindings/python
-          target: ${{ matrix.target }}
-          manylinux: ${{ steps.opts.outputs.MANYLINUX }}
-          sccache: "true"
-          args: ${{ steps.opts.outputs.BUILD_ARGS }}
+      # On Linux, maturin-action downloads maturin inside the manylinux container
+      # without a token or retry. Report when github.com rejects that download.
+      - name: Check anonymous maturin download
+        if: failure() && steps.build-wheels.outcome == 'failure' && runner.os == 'Linux'
+        run: bash .github/scripts/check_maturin_download.sh
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

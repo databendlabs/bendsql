@@ -1,8 +1,12 @@
-// Retry jobs that failed only because GitHub lost contact with the runner.
+// Retry jobs that failed only because GitHub lost contact with the runner, or
+// because github.com rejected the anonymous maturin download made inside the
+// manylinux container (see check_maturin_download.sh).
 // Test failures, crashes (exit 134/139) and timeouts are never retried.
 
 const RUNNER_LOST = /^The (?:hosted|self-hosted) runner lost communication with the server\.(?:\s|$)/;
 const FAIL_FAST = /^The strategy configuration was canceled because "[^"]+" failed$/;
+// Emitted by .github/scripts/check_maturin_download.sh.
+const MATURIN_DOWNLOAD = /^Anonymous maturin download from github\.com failed on this runner /;
 
 function eligibleRun(run, repoId) {
     if (run?.repository?.id !== repoId || run.status !== 'completed' ||
@@ -62,24 +66,29 @@ module.exports = async ({ github, context, core }) => {
     const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
         ...runRequest, attempt_number: run.run_attempt, per_page: 100,
     });
-    const lost = [];
+    const retryable = [];
     let cancelled = 0;
     for (const job of jobs) {
         if (job.conclusion === 'success' || job.conclusion === 'skipped') continue;
         const messages = await failureMessages(github, repo, job);
-        if (job.conclusion === 'failure' && !job.steps?.some(step => step.conclusion === 'failure') &&
+        const failedSteps = (job.steps ?? []).filter(step => step.conclusion === 'failure');
+        if (job.conclusion === 'failure' && failedSteps.length === 0 &&
             messages.some(message => RUNNER_LOST.test(message))) {
-            lost.push(job);
+            retryable.push({ job, reason: 'runner lost' });
+        } else if (job.conclusion === 'failure' && failedSteps.length > 0 &&
+            failedSteps.every(step => step.name === 'Build wheels') &&
+            messages.some(message => MATURIN_DOWNLOAD.test(message))) {
+            retryable.push({ job, reason: 'maturin download rejected' });
         } else if (job.conclusion === 'cancelled' && messages.some(message => FAIL_FAST.test(message))) {
             // A matrix sibling cancelled by fail-fast. Safe to rerun only if
-            // every real failure in the run is a lost runner.
+            // every real failure in the run is retryable.
             cancelled += 1;
         } else {
             core.info(`Not retrying run ${run.id}: ${job.name} ended with ${job.conclusion} for another reason.`);
             return;
         }
     }
-    if (lost.length === 0) return;
+    if (retryable.length === 0) return;
     if (run.event === 'pull_request' && !await isCurrentPR(github, repo, run)) {
         core.info(`Not retrying run ${run.id}: its PR is closed or has a newer head.`);
         return;
@@ -88,12 +97,12 @@ module.exports = async ({ github, context, core }) => {
     // Someone may have started a rerun while we were reading annotations.
     const { data: current } = await github.rest.actions.getWorkflowRun(runRequest);
     if (!eligibleRun(current, repoId)) return;
-    const names = lost.map(job => job.name).join(', ');
-    if (lost.length === 1 && cancelled === 0) {
-        await github.rest.actions.reRunJobForWorkflowRun({ ...repo, job_id: lost[0].id });
+    const names = retryable.map(({ job, reason }) => `${job.name} (${reason})`).join(', ');
+    if (retryable.length === 1 && cancelled === 0) {
+        await github.rest.actions.reRunJobForWorkflowRun({ ...repo, job_id: retryable[0].job.id });
     } else {
         // Also reruns the fail-fast cancellations.
         await github.rest.actions.reRunWorkflowFailedJobs(runRequest);
     }
-    core.notice(`Retrying run ${run.id} after the runner was lost in: ${names}.`);
+    core.notice(`Retrying run ${run.id} for: ${names}.`);
 };
