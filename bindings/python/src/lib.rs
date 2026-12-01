@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod async_runtime;
 mod asyncio;
 mod blocking;
 mod exceptions;
@@ -45,6 +46,7 @@ fn _databend_driver(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Register PEP-249 compliant exceptions
     exceptions::register_exceptions(py, m)?;
+    async_runtime::register_shutdown(py)?;
 
     Ok(())
 }

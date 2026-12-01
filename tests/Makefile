@@ -42,7 +42,7 @@ test-driver: up
 
 test-bendsql: up
 	cd .. && ./cli/test.sh http
-	QUERY_RESULT_FORMAT=arrow cd .. && ./cli/test.sh http
+	cd .. && QUERY_RESULT_FORMAT=arrow ./cli/test.sh http
 
 prepare-bindings-python:
 	if [ -n "$$CI" ]; then \
@@ -72,6 +72,7 @@ test-bindings-python: up prepare-bindings-python
 	else \
 		python_bin=".venv/bin/python"; \
 	fi; \
+	"$$python_bin" tests/asyncio/test_shutdown.py || exit $$?; \
 	for suite in tests/asyncio tests/blocking tests/cursor; do \
 		"$$python_bin" -m behave "$$suite" || exit $$?; \
 	done

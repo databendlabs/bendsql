@@ -29,6 +29,7 @@ struct RecordedRequest {
     method: String,
     path: String,
     authorization: Option<String>,
+    accept: Option<String>,
 }
 
 type ResponseHandler = dyn Fn(usize, &RecordedRequest) -> (u16, &'static str, String) + Send + Sync;
@@ -192,6 +193,7 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
 
     let mut content_length = 0usize;
     let mut authorization = None::<String>;
+    let mut accept = None;
 
     for line in lines {
         if line.is_empty() {
@@ -207,6 +209,8 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
         }
         if key == "authorization" {
             authorization = Some(value);
+        } else if key == "accept" {
+            accept = Some(value);
         }
     }
 
@@ -220,6 +224,7 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
         method,
         path,
         authorization,
+        accept,
     })
 }
 
@@ -517,6 +522,63 @@ async fn native_login_ignores_session_tokens_and_does_not_refresh_on_401() {
         );
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn pagination_keeps_the_result_format_used_at_submission() {
+    let page_uri = "/v1/query/query-id/page/1";
+    let handler: Arc<ResponseHandler> = Arc::new(move |idx, req| {
+        let ((method, path), body) = match idx {
+            0 => (
+                ("POST", "/v1/session/login?disable_session_token=true"),
+                json!({"version": "1.2.970"}).to_string(),
+            ),
+            1 | 3 | 5 => (
+                ("POST", "/v1/query"),
+                query_response_with_next_uri("first", page_uri),
+            ),
+            2 | 4 | 6 => (("GET", page_uri), ok_query_response("last")),
+            _ => panic!("unexpected request: {req:?}"),
+        };
+        assert_eq!((req.method.as_str(), req.path.as_str()), (method, path));
+        // Even a query that negotiated Arrow can start with a JSON response.
+        (200, "application/json", body)
+    });
+    let (port, requests, server) = spawn_test_server(handler);
+    let dsn = format!(
+        "databend://127.0.0.1:{port}/default?sslmode=disable&presign=off&query_result_format=arrow"
+    );
+    let client = APIClient::new(&dsn, None).await.unwrap();
+    assert!(client.capability().arrow_data);
+
+    client.query_all("SELECT 1", None).await.unwrap();
+    client
+        .query_all_inner("PRESIGN UPLOAD @~/file.csv", true, None)
+        .await
+        .unwrap();
+    client
+        .insert_with_stage(
+            "INSERT INTO t VALUES (?)",
+            "@~/file.csv",
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 7);
+    for (req, expect_arrow) in requests[1..]
+        .iter()
+        .zip([true, true, false, false, false, false])
+    {
+        assert_eq!(
+            req.accept.as_deref() == Some("application/vnd.apache.arrow.stream"),
+            expect_arrow,
+            "{req:?}"
+        );
+    }
+    server.abort();
 }
 
 #[tokio::test]
