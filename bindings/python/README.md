@@ -230,8 +230,8 @@ failed query's ID instead of the previous query's ID.**
 The previous ID is retained only when the query is known not to have been sent.
 
 The value is connection-wide and can be replaced by concurrent queries. It is
-`None` before any query is submitted; FlightSQL and local embedded connections
-always return `None`.
+`None` before any query is submitted; local embedded connections always return
+`None`.
 
 ```python
 # Get the latest query ID, including failed submissions

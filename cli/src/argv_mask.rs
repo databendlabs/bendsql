@@ -438,8 +438,8 @@ mod tests {
             ["bendsql", "--dsn", "databend://u:*****@h"]
         );
         assert_eq!(
-            masked(&["bendsql", "--dsn", "databend+flight://u@h?access%5Ftoken=t"]),
-            ["bendsql", "--dsn", "databend+flight://u@h?access%5Ftoken=*"]
+            masked(&["bendsql", "--dsn", "databend+https://u@h?access%5Ftoken=t"]),
+            ["bendsql", "--dsn", "databend+https://u@h?access%5Ftoken=*"]
         );
         let argv = ["bendsql", "--dsn", "databend://u@h:8000/db?role=r"];
         assert_eq!(masked(&argv), argv);

@@ -10,9 +10,6 @@ license = { workspace = true }
 authors = { workspace = true }
 repository = { workspace = true }
 
-[features]
-flight-sql = ["dep:tonic"]
-
 [dependencies]
 arrow = { workspace = true }
 arrow-array = { workspace = true }
@@ -24,7 +21,6 @@ ethnum = "1.5.1"
 databend-client = { workspace = true }
 jsonb = { workspace = true }
 tokio-stream = { workspace = true }
-tonic = { workspace = true, optional = true }
 
 glob = "0.3"
 hex = "0.4.3"

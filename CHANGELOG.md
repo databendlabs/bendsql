@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Flight SQL removed
+
+- BendSQL, the Rust driver and the Python and Node.js bindings now connect only
+  over the REST API. Arrow results remain available over REST with
+  `query_result_format=arrow`.
+- `databend+flight://` and `databend+grpc://` DSNs fail with
+  `Unsupported scheme: ...`. Switch them to `databend://` (or
+  `databend+http[s]://`) and the HTTP handler port, 8000 by default instead of
+  8900. The CLI rejects them too instead of rewriting them as REST DSNs.
+- The CLI `--flight` flag has been removed.
+- The `flight-sql` Cargo feature of `databend-driver` and `databend-driver-core`
+  has been removed, with the `arrow-flight` and `tonic` dependencies and the
+  `From<tonic::Status>` / `From<tonic::transport::Error>` conversions for
+  `databend_driver_core::Error`. Remove `features = ["flight-sql"]` from
+  `Cargo.toml`.
+- The `Protocol` and `Transport` variants of `databend_driver_core::Error`
+  have been removed; only Flight SQL produced them. Delete match arms that
+  name them.
+
 ### Types
 
 - Decode Databend's `TIMESTAMP_NTZ` (a wall-clock timestamp without a

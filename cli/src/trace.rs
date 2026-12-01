@@ -227,13 +227,12 @@ mod tests {
             "stream load: ",
         ] {
             let text = format!("{prefix}SELECT 'private-query', secret FROM vault");
-            for target in ["databend_driver::rest_api", "databend_driver::flight_sql"] {
-                assert_eq!(log_message(target, &text, false), text);
-                assert_eq!(
-                    log_message(target, &text, true),
-                    format!("{prefix}[SQL payload omitted]")
-                );
-            }
+            let target = "databend_driver::rest_api";
+            assert_eq!(log_message(target, &text, false), text);
+            assert_eq!(
+                log_message(target, &text, true),
+                format!("{prefix}[SQL payload omitted]")
+            );
         }
     }
 

@@ -19,10 +19,6 @@ use crate::common::DEFAULT_DSN;
 #[tokio::test]
 async fn temp_table_persists_across_requests() {
     let dsn = option_env!("TEST_DATABEND_DSN").unwrap_or(DEFAULT_DSN);
-    if dsn.starts_with("databend+flight://") {
-        return;
-    }
-
     let client = Client::new(dsn.to_string());
     let conn = client.get_conn().await.unwrap();
 

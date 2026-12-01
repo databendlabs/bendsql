@@ -28,7 +28,6 @@ pub struct ConnectionArgs {
     pub user: String,
     pub password: SensitiveString,
     pub database: Option<String>,
-    pub flight: bool,
     // Keep explicit transport intent until CLI/config/environment auth is merged.
     pub dsn_scheme: Option<String>,
     pub args: BTreeMap<String, String>,
@@ -54,7 +53,6 @@ impl std::fmt::Debug for ConnectionArgs {
             .field("user", &self.user)
             .field("password", &self.password)
             .field("database", &self.database)
-            .field("flight", &self.flight)
             .field("dsn_scheme", &self.dsn_scheme)
             .field("args", &args)
             .finish()
@@ -132,21 +130,11 @@ impl ConnectionArgs {
                 "cloud_api_token authentication requires HTTPS; databend+http is not supported"
             ));
         }
-        if self.flight || self.dsn_scheme.as_deref() == Some("databend+grpc") {
-            return Err(anyhow!(
-                "cloud_api_token authentication is not supported with FlightSQL"
-            ));
-        }
         Ok(())
     }
 
     pub fn get_dsn(self) -> Result<String> {
         self.validate_cloud_options(false)?;
-        if self.flight && self.args.contains_key("private_key_file") {
-            return Err(anyhow!(
-                "key-pair authentication is not supported with FlightSQL"
-            ));
-        }
 
         let mut dsn = url::Url::parse("databend://")?;
         dsn.set_host(Some(&self.host))?;
@@ -158,9 +146,6 @@ impl ConnectionArgs {
         }
         if let Some(database) = self.database {
             dsn.set_path(&database);
-        }
-        if self.flight {
-            _ = dsn.set_scheme("databend+flight");
         }
         let mut query = url::form_urlencoded::Serializer::new(String::new());
         if !self.args.is_empty() {
@@ -174,6 +159,11 @@ impl ConnectionArgs {
 
     pub fn from_dsn(dsn: &str) -> Result<Self> {
         let u = url::Url::parse(dsn)?;
+        // get_dsn rebuilds the URL as databend://, so reject Flight SQL here
+        // instead of silently connecting over REST.
+        if matches!(u.scheme(), "databend+flight" | "databend+grpc") {
+            return Err(anyhow!("Unsupported scheme: {}", u.scheme()));
+        }
         let mut args = BTreeMap::new();
         if let Some(query) = u.query() {
             for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
@@ -186,12 +176,6 @@ impl ConnectionArgs {
                 args.insert(k.to_string(), v.to_string());
             }
         }
-        if args.contains_key("org") && u.scheme().ends_with("+grpc") {
-            return Err(anyhow!(
-                "cloud_api_token authentication is not supported with FlightSQL"
-            ));
-        }
-        let flight = u.scheme().ends_with("+flight");
         let host = u
             .host_str()
             .or_else(|| {
@@ -219,7 +203,6 @@ impl ConnectionArgs {
             user,
             password,
             database,
-            flight,
             dsn_scheme: Some(u.scheme().to_string()),
             args,
         })
@@ -243,7 +226,6 @@ mod test {
             user: "username".to_string(),
             password: SensitiveString::from(password_str),
             database: Some("test".to_string()),
-            flight: false,
             args: {
                 let mut args = BTreeMap::new();
                 args.insert("wait_time_secs".to_string(), "10".to_string());
@@ -259,33 +241,6 @@ mod test {
     }
 
     #[test]
-    fn reject_keypair_flight_dsn() {
-        let args = ConnectionArgs {
-            host: "app.databend.com".to_string(),
-            port: Some(443),
-            user: "username".to_string(),
-            password: SensitiveString::from(""),
-            database: None,
-            flight: true,
-            dsn_scheme: None,
-            args: {
-                let mut args = BTreeMap::new();
-                args.insert("private_key_file".to_string(), "key.pem".to_string());
-                args
-            },
-        };
-
-        let err = args
-            .get_dsn()
-            .expect_err("key-pair auth with FlightSQL should be rejected");
-        assert!(
-            err.to_string()
-                .contains("key-pair authentication is not supported with FlightSQL"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
     fn format_dsn() -> Result<()> {
         let password_str = "3a@SC(nYE%a1k={{R";
         let args = ConnectionArgs {
@@ -295,7 +250,6 @@ mod test {
             user: "username".to_string(),
             password: SensitiveString::from(password_str),
             database: Some("test".to_string()),
-            flight: false,
             args: {
                 let mut args = BTreeMap::new();
                 args.insert("wait_time_secs".to_string(), "10".to_string());

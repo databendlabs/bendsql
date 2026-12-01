@@ -35,9 +35,6 @@ services:
     command: -c /conf.toml
     environment:
       - QUERY_DATABEND_ENTERPRISE_LICENSE
-    ports:
-      - "8900-8902:8900" # flight sql handler
-      # - "8001-8003:8000" # http handler
     depends_on:
       minio:
         condition: service_healthy

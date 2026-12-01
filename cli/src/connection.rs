@@ -128,7 +128,6 @@ pub fn resolve_connection(
                 "private-key-passphrase-file",
                 cli.private_key_passphrase_file.is_some(),
             ),
-            ("flight", cli.flight),
         ] {
             if present {
                 return Err(anyhow!("Cloud mode cannot be combined with --{name}"));
@@ -213,7 +212,6 @@ pub fn resolve_connection(
                 .or_else(|| config.user.clone())
                 .unwrap_or_else(|| "root".into()),
             database: config.database.clone(),
-            flight: cli.flight,
             args: config.args.clone(),
             ..Default::default()
         };
@@ -228,7 +226,6 @@ pub fn resolve_connection(
             ("port", cli.port.is_some()),
             ("tls", cli.tls.is_some()),
             ("set", !cli.set.is_empty()),
-            ("flight", cli.flight),
         ] {
             if present {
                 warnings.push(format!("--{name} is ignored when --dsn is set"));

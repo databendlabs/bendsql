@@ -61,12 +61,6 @@ struct Args {
     #[clap(long, help = "Print help information")]
     help: bool,
 
-    #[clap(
-        long,
-        help = "Using FlightSQL, ignored by native DSNs and unsupported with Cloud WebAPI"
-    )]
-    flight: bool,
-
     #[clap(long, help = "Enable TLS, ignored when --dsn is set")]
     tls: Option<bool>,
 

@@ -51,7 +51,7 @@ the actual server SQL identity.
   source-only warnings; private credentials/settings are not carried over.
 - Config and `--set` cannot supply `org`, `org_slug` or `cloud_api_token`; use
   CLI/DSN instead. Warehouse/database/query options must be supplied explicitly.
-- Explicit SQL user/password, Key Pair, Access Token, tenant and FlightSQL options
+- Explicit SQL user/password, Key Pair, Access Token and tenant options
   conflict with Cloud. User/password embedded in a Cloud DSN are ignored, never
   fallback credentials. Native authentication and precedence are unchanged.
 - Only the two official HTTPS/443 endpoints are allowed. Explicit HTTP,
@@ -98,7 +98,7 @@ unrelated 404/authentication failures keep their original meaning.
   `need_keep_alive`, with the latest session header and sticky-node routing.
   Logout has a bounded timeout, no retries/redirects, and no response-body logging.
   Forced process termination can still leave cleanup to server expiry.
-- FlightSQL, Arrow, bound parameters, stage attachments/uploads and streaming
+- Arrow, bound parameters, stage attachments/uploads and streaming
   load remain unsupported; presign probing is disabled. `--ui` is rejected because
   its Python runner could expose the token.
 

@@ -497,11 +497,6 @@ impl APIClient {
                 "org requires a valid Organization ID".into(),
             ));
         }
-        if org.is_some() && matches!(u.scheme(), "databend+flight" | "databend+grpc") {
-            return Err(Error::BadArgument(
-                "Cloud WebAPI is not supported with FlightSQL".into(),
-            ));
-        }
         if org.is_some() && cloud_token.is_none() {
             return Err(Error::BadArgument("org requires cloud_api_token".into()));
         }

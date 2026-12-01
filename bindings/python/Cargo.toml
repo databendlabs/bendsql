@@ -15,7 +15,7 @@ doc = false
 [dependencies]
 chrono = { workspace = true }
 databend-client = { workspace = true }
-databend-driver = { workspace = true, features = ["rustls", "flight-sql"] }
+databend-driver = { workspace = true, features = ["rustls"] }
 databend-driver-core = { workspace = true }
 tokio-stream = { workspace = true }
 

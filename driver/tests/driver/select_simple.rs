@@ -47,20 +47,17 @@ async fn select_null() {
     }
     {
         let dsn = option_env!("TEST_DATABEND_DSN").unwrap_or(DEFAULT_DSN);
-        // ignore null to str test for flightsql
-        if !dsn.starts_with("databend+flight://") {
-            let client = Client::new(dsn.to_string());
-            let conn = client.get_conn().await.unwrap();
-            conn.exec("SET format_null_as_str=1").await.unwrap();
-            let row = conn.query_row("select * from select_null").await.unwrap();
-            assert!(row.is_some());
-            let row = row.unwrap();
-            let (val1, val2, val3): (Option<String>, Option<u64>, Option<String>) =
-                row.try_into().unwrap();
-            assert_eq!(val1, Some("NULL".to_string()));
-            assert_eq!(val2, None);
-            assert_eq!(val3, Some("NULL".to_string()));
-        }
+        let client = Client::new(dsn.to_string());
+        let conn = client.get_conn().await.unwrap();
+        conn.exec("SET format_null_as_str=1").await.unwrap();
+        let row = conn.query_row("select * from select_null").await.unwrap();
+        assert!(row.is_some());
+        let row = row.unwrap();
+        let (val1, val2, val3): (Option<String>, Option<u64>, Option<String>) =
+            row.try_into().unwrap();
+        assert_eq!(val1, Some("NULL".to_string()));
+        assert_eq!(val2, None);
+        assert_eq!(val3, Some("NULL".to_string()));
     }
     {
         let dsn = option_env!("TEST_DATABEND_DSN").unwrap_or(DEFAULT_DSN);
@@ -213,15 +210,10 @@ async fn select_datetime() {
 #[tokio::test]
 async fn select_datetime_boundaries() {
     let conn = prepare().await;
-    let is_flight = conn.info().await.handler == "FlightSQL";
     for (tz, expected) in [
         (Tz::UTC, "9999-12-31 23:59:59.999999"),
         (Tz::Asia__Shanghai, "+10000-01-01 07:59:59.999999"),
     ] {
-        // Flight SQL currently decodes with UTC defaults, not session settings.
-        if is_flight && tz != Tz::UTC {
-            continue;
-        }
         conn.exec(&format!("SET timezone = '{tz}'")).await.unwrap();
         // The UTC instant stays within SQL bounds, even when its local year is 10000.
         let row = conn
