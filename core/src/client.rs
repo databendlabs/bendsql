@@ -923,9 +923,14 @@ impl APIClient {
             .submit_query(sql, None, force_json_body, params, change.as_mut())
             .await
         {
-            Ok((resp, batches)) => {
-                Pages::new_with_password_change(self.clone(), resp, batches, need_progress, change)
-            }
+            Ok((resp, batches, accept_arrow)) => Pages::new_for_submission(
+                self.clone(),
+                resp,
+                batches,
+                need_progress,
+                accept_arrow,
+                change,
+            ),
             Err(error) => Err(match change {
                 Some(change) => change.finish_error(error),
                 None => error,
@@ -933,6 +938,7 @@ impl APIClient {
         }
     }
 
+    #[cfg(test)]
     async fn start_query_inner(
         &self,
         sql: &str,
@@ -940,8 +946,10 @@ impl APIClient {
         force_json_body: bool,
         params: Option<serde_json::Value>,
     ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
-        self.submit_query(sql, stage_attachment_config, force_json_body, params, None)
-            .await
+        let (response, batches, _) = self
+            .submit_query(sql, stage_attachment_config, force_json_body, params, None)
+            .await?;
+        Ok((response, batches))
     }
 
     async fn submit_query(
@@ -951,7 +959,7 @@ impl APIClient {
         force_json_body: bool,
         params: Option<serde_json::Value>,
         password_change: Option<&mut PasswordChange>,
-    ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
+    ) -> Result<(QueryResponse, Vec<RecordBatch>, bool)> {
         self.transport
             .validate_query_payload(stage_attachment_config.is_some(), params.is_some())?;
         if !self.in_active_transaction() {
@@ -975,7 +983,8 @@ impl APIClient {
         submission.password_change_sent =
             password_change.map(|change| &mut change.may_have_reached_server);
         let mut headers = self.make_headers(Some(&query_id))?;
-        if self.capability.arrow_data && self.query_result_format == "arrow" && !force_json_body {
+        let accept_arrow = self.accepts_arrow() && !force_json_body;
+        if accept_arrow {
             debug!("accept arrow data");
             headers.insert(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_ARROW_OR_JSON));
             req = req.with_arrow();
@@ -1008,7 +1017,8 @@ impl APIClient {
             submission.may_have_reached_server = false;
         }
         // Without a decoded response the query stays owned under this ID.
-        self.handle_page(response, Some(&query_id)).await
+        let (response, batches) = self.handle_page(response, Some(&query_id)).await?;
+        Ok((response, batches, accept_arrow))
     }
 
     fn is_arrow_data(headers: &HeaderMap) -> bool {
@@ -1114,24 +1124,28 @@ impl APIClient {
         Ok((resp, batches))
     }
 
+    pub(crate) fn accepts_arrow(&self) -> bool {
+        self.capability.arrow_data && self.query_result_format == "arrow"
+    }
+
     pub async fn query_page(
         &self,
         query_id: &str,
         next_uri: &str,
         node_id: &Option<String>,
     ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
-        self.query_page_with_password_change(query_id, next_uri, node_id, None)
+        self.query_page_inner(query_id, next_uri, node_id, self.accepts_arrow(), None)
             .await
     }
 
-    pub(crate) async fn query_page_with_password_change(
+    pub(crate) async fn query_page_inner(
         &self,
         query_id: &str,
         next_uri: &str,
         node_id: &Option<String>,
+        accept_arrow: bool,
         pending_password: Option<&SensitiveString>,
     ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
-        let accept_arrow = self.capability.arrow_data && self.query_result_format == "arrow";
         let response = self
             .send_page_request(query_id, next_uri, node_id, accept_arrow, pending_password)
             .await?;
@@ -1475,10 +1489,11 @@ impl APIClient {
             file_format_options: Some(file_format_options),
             copy_options: Some(copy_options),
         });
-        let (resp, batches) = self
-            .start_query_inner(sql, stage_attachment, true, None)
+        let (resp, batches, accept_arrow) = self
+            .submit_query(sql, stage_attachment, true, None, None)
             .await?;
-        let mut pages = Pages::new(self.clone(), resp, batches, false)?;
+        let mut pages =
+            Pages::new_for_submission(self.clone(), resp, batches, false, accept_arrow, None)?;
         let mut all = Page::default();
         while let Some(page) = pages.next().await {
             all.update(page?);

@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use crate::async_runtime::future_into_py;
 #[cfg(feature = "cp38")]
 use chrono::offset::Offset;
 use chrono::{Duration, NaiveDate};
@@ -23,7 +24,6 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple, PyType};
 use pyo3::{intern, IntoPyObjectExt};
 use pyo3::{prelude::*, BoundObject};
-use pyo3_async_runtimes::tokio::future_into_py;
 use tokio::sync::Mutex;
 use tokio_stream::StreamExt;
 

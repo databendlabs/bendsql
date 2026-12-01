@@ -17,12 +17,12 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::{
+    async_runtime::future_into_py,
     types::{ConnectionInfo, DriverError, Row, RowIterator, ServerStats, VERSION},
     utils::to_sql_params,
 };
 use databend_driver::LoadMethod;
 use pyo3::prelude::*;
-use pyo3_async_runtimes::tokio::future_into_py;
 
 #[pyclass(module = "databend_driver")]
 pub struct AsyncDatabendClient(databend_driver::Client);
