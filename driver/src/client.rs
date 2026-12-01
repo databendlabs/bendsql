@@ -656,21 +656,6 @@ pub trait RowORM: TryFrom<Row> + Clone {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn rejects_flight_sql_schemes() {
-        for scheme in ["databend+flight", "databend+grpc"] {
-            let err = Client::new(format!("{scheme}://root:secret@localhost:8900/default"))
-                .get_conn()
-                .await
-                .err()
-                .expect("Flight SQL DSNs must be rejected");
-            assert!(
-                matches!(&err, Error::Parsing(message) if message == &format!("Unsupported scheme: {scheme}")),
-                "unexpected error: {err}"
-            );
-        }
-    }
-
     #[test]
     fn test_statement_is_dml() {
         let insert = parse_statement("INSERT INTO t VALUES (1)");

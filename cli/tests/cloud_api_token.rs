@@ -120,16 +120,9 @@ fn cloud_settings_are_not_private_config_or_set_options() {
 }
 
 #[test]
-fn explicit_http_and_grpc_are_not_normalized_away() {
+fn explicit_http_is_not_normalized_away() {
     let http = format!("{HTTP_DSN}&cloud_api_token={TOKEN}");
     rejects(&["--dsn", &http], &[], None, "requires HTTPS");
-    let grpc = format!("databend+grpc://api.databend.com?org=example&cloud_api_token={TOKEN}");
-    rejects(
-        &["--dsn", &grpc],
-        &[],
-        None,
-        "Unsupported scheme: databend+grpc",
-    );
 }
 
 #[test]

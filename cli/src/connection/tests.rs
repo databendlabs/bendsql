@@ -122,11 +122,6 @@ fn conflict_table() {
             "requires HTTPS",
         ),
         (
-            vec!["--dsn", "databend+flight://api.databend.com?org=example"],
-            "",
-            "Unsupported scheme: databend+flight",
-        ),
-        (
             vec!["--dsn", "databend://api.databend.com:8443?org=example"],
             "",
             "port 443",

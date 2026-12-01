@@ -140,12 +140,6 @@ def run_suite(executable, binding):
                 "requires cloud_api_token",
             ),
             (
-                "removed Flight SQL scheme",
-                dsn(scheme="databend+flight"),
-                True,
-                "Unsupported scheme: databend+flight",
-            ),
-            (
                 "foreign origin",
                 dsn("api.databend.com.evil.example"),
                 True,

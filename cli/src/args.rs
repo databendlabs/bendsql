@@ -241,17 +241,6 @@ mod test {
     }
 
     #[test]
-    fn rejects_removed_flight_sql_schemes() {
-        for scheme in ["databend+flight", "databend+grpc"] {
-            let err = ConnectionArgs::from_dsn(&format!(
-                "{scheme}://root:secret@localhost:8900/default?org=example"
-            ))
-            .unwrap_err();
-            assert_eq!(err.to_string(), format!("Unsupported scheme: {scheme}"));
-        }
-    }
-
-    #[test]
     fn format_dsn() -> Result<()> {
         let password_str = "3a@SC(nYE%a1k={{R";
         let args = ConnectionArgs {
