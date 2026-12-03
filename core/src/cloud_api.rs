@@ -146,9 +146,9 @@ impl Auth for CloudApiAuth {
                 query_id,
                 retry_times,
             },
-            Error::Decode(mut message) => {
+            Error::Protocol(mut message) => {
                 self.redact(&mut message);
-                Error::Decode(message)
+                Error::Protocol(message)
             }
             Error::Response { status, mut msg } => {
                 self.redact(&mut msg);

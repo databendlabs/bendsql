@@ -138,7 +138,7 @@ impl Pages {
             }
         } else if response.next_uri.is_none() {
             if let Some(change) = self.password_change.take() {
-                return Err(change.finish_error(Error::Decode(
+                return Err(change.finish_error(Error::Protocol(
                     "password change ended without a terminal query response".into(),
                 )));
             }
@@ -168,11 +168,12 @@ impl Pages {
                     let arrow_schema = page.batches[0].schema().clone();
                     arrow_schema
                         .try_into()
-                        .map_err(|e| Error::Decode(format!("fail to decode arrow schema: {e}")))?
+                        .map_err(|e| Error::Protocol(format!("fail to decode arrow schema: {e}")))?
                 } else {
                     let s = page.raw_schema.clone();
-                    s.try_into()
-                        .map_err(|e| Error::Decode(format!("fail to decode string schema: {e}")))?
+                    s.try_into().map_err(|e| {
+                        Error::Protocol(format!("fail to decode string schema: {e}"))
+                    })?
                 };
                 let settings = ResultFormatSettings::try_from(&page.settings)?;
 

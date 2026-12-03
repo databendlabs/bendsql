@@ -211,12 +211,22 @@ impl TryFrom<&TypeDesc<'_>> for DataType {
             "Float64" => DataType::Number(NumberDataType::Float64),
             "Decimal" => {
                 if desc.args.len() != 2 {
-                    return Err(Error::Decode(
+                    return Err(Error::Protocol(
                         "Decimal type must have two arguments".to_string(),
                     ));
                 }
-                let precision = desc.args[0].name.parse::<u8>()?;
-                let scale = desc.args[1].name.parse::<u8>()?;
+                let precision = desc.args[0].name.parse::<u8>().map_err(|e| {
+                    Error::Protocol(format!(
+                        "invalid Decimal precision {:?}: {e}",
+                        desc.args[0].name
+                    ))
+                })?;
+                let scale = desc.args[1].name.parse::<u8>().map_err(|e| {
+                    Error::Protocol(format!(
+                        "invalid Decimal scale {:?}: {e}",
+                        desc.args[1].name
+                    ))
+                })?;
 
                 if precision <= 38 {
                     DataType::Decimal(DecimalDataType::Decimal128(DecimalSize {
@@ -234,7 +244,7 @@ impl TryFrom<&TypeDesc<'_>> for DataType {
             "Date" => DataType::Date,
             "Nullable" => {
                 if desc.args.len() != 1 {
-                    return Err(Error::Decode(
+                    return Err(Error::Protocol(
                         "Nullable type must have one argument".to_string(),
                     ));
                 }
@@ -246,7 +256,7 @@ impl TryFrom<&TypeDesc<'_>> for DataType {
             }
             "Array" => {
                 if desc.args.len() != 1 {
-                    return Err(Error::Decode(
+                    return Err(Error::Protocol(
                         "Array type must have one argument".to_string(),
                     ));
                 }
@@ -262,7 +272,7 @@ impl TryFrom<&TypeDesc<'_>> for DataType {
                     DataType::EmptyMap
                 } else {
                     if desc.args.len() != 2 {
-                        return Err(Error::Decode(
+                        return Err(Error::Protocol(
                             "Map type must have two arguments".to_string(),
                         ));
                     }
@@ -285,16 +295,21 @@ impl TryFrom<&TypeDesc<'_>> for DataType {
             "Interval" => DataType::Interval,
             "Vector" => {
                 if desc.args.len() != 1 {
-                    return Err(Error::Decode(
+                    return Err(Error::Protocol(
                         "Vector type must have one argument".to_string(),
                     ));
                 }
-                let dimension = desc.args[0].name.parse::<u64>()?;
+                let dimension = desc.args[0].name.parse::<u64>().map_err(|e| {
+                    Error::Protocol(format!(
+                        "invalid Vector dimension {:?}: {e}",
+                        desc.args[0].name
+                    ))
+                })?;
                 DataType::Vector(dimension)
             }
             "Timestamp_Tz" => DataType::TimestampTz,
             "Timestamp_Ntz" => DataType::TimestampNtz,
-            _ => return Err(Error::Decode(format!("Unknown type: {desc:?}"))),
+            _ => return Err(Error::Protocol(format!("Unknown type: {desc:?}"))),
         };
         Ok(dt)
     }
@@ -346,7 +361,7 @@ impl TryFrom<&Arc<ArrowField>> for Field {
                         let dimension = match field.data_type() {
                             ArrowDataType::Float32 => *dimension as u64,
                             _ => {
-                                return Err(Error::Decode(format!(
+                                return Err(Error::Protocol(format!(
                                     "Unsupported FixedSizeList Arrow type: {:?}",
                                     field.data_type()
                                 )));
@@ -355,13 +370,13 @@ impl TryFrom<&Arc<ArrowField>> for Field {
                         DataType::Vector(dimension)
                     }
                     arrow_type => {
-                        return Err(Error::Decode(format!(
+                        return Err(Error::Protocol(format!(
                             "Unsupported Arrow type: {arrow_type:?}",
                         )));
                     }
                 },
                 _ => {
-                    return Err(Error::Decode(format!(
+                    return Err(Error::Protocol(format!(
                         "Unsupported extension datatype for arrow field: {f:?}"
                     )))
                 }
@@ -426,7 +441,7 @@ impl TryFrom<&Arc<ArrowField>> for Field {
                     DataType::Tuple(inner_tys)
                 }
                 _ => {
-                    return Err(Error::Decode(format!(
+                    return Err(Error::Protocol(format!(
                         "Unsupported datatype for arrow field: {f:?}"
                     )))
                 }
@@ -503,7 +518,7 @@ fn parse_type_desc(s: &str) -> Result<TypeDesc<'_>> {
         }
     }
     if depth != 0 {
-        return Err(Error::Decode(format!("Invalid type desc: {s}")));
+        return Err(Error::Protocol(format!("Invalid type desc: {s}")));
     }
     if start < s.len() {
         let s = &s[start..];
@@ -513,7 +528,7 @@ fn parse_type_desc(s: &str) -> Result<TypeDesc<'_>> {
             } else if s == "NULL" {
                 nullable = true;
             } else {
-                return Err(Error::Decode(format!("Invalid type arg for {name}: {s}")));
+                return Err(Error::Protocol(format!("Invalid type arg for {name}: {s}")));
             }
         }
     }
@@ -572,7 +587,7 @@ mod test {
         for ty in ["Decimal", "Vector"] {
             let desc = parse_type_desc(ty).unwrap();
             assert!(
-                matches!(DataType::try_from(&desc), Err(Error::Decode(_))),
+                matches!(DataType::try_from(&desc), Err(Error::Protocol(_))),
                 "{ty} without arguments must be a decode error, not a panic"
             );
         }

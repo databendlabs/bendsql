@@ -329,6 +329,13 @@ impl Drop for APIClient {
 }
 
 impl APIClient {
+    /// Builds a request URL from the endpoint parsed out of the DSN.
+    fn join_endpoint(&self, path: &str) -> Result<Url> {
+        self.endpoint
+            .join(path)
+            .map_err(|e| Error::BadArgument(format!("invalid endpoint URL for {path}: {e}")))
+    }
+
     fn has_transient_io_source(mut source: Option<&(dyn StdError + 'static)>) -> bool {
         while let Some(err) = source {
             if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
@@ -448,7 +455,7 @@ impl APIClient {
     }
 
     async fn from_dsn(dsn: &str) -> Result<Self> {
-        let u = Url::parse(dsn)?;
+        let u = Url::parse(dsn).map_err(|e| Error::BadArgument(format!("invalid DSN: {e}")))?;
         let mut client = Self::default();
         if let Some(host) = u.host_str() {
             client.host = host.to_string();
@@ -506,7 +513,9 @@ impl APIClient {
         let username = u.username().to_string();
         if org.is_none() && !username.is_empty() {
             let password = u.password().unwrap_or_default();
-            let password = percent_decode_str(password).decode_utf8()?;
+            let password = percent_decode_str(password)
+                .decode_utf8()
+                .map_err(|e| Error::BadArgument(format!("invalid password in DSN: {e}")))?;
             client.auth = Arc::new(BasicAuth::new(&username, password));
         }
 
@@ -524,18 +533,21 @@ impl APIClient {
         for (k, v) in u.query_pairs() {
             match k.as_ref() {
                 "wait_time_secs" => {
-                    client.wait_time_secs = Some(v.parse()?);
+                    client.wait_time_secs = Some(parse_dsn_option("wait_time_secs", &v)?);
                 }
                 "max_rows_in_buffer" => {
-                    client.max_rows_in_buffer = Some(v.parse()?);
+                    client.max_rows_in_buffer = Some(parse_dsn_option("max_rows_in_buffer", &v)?);
                 }
                 "max_rows_per_page" => {
-                    client.max_rows_per_page = Some(v.parse()?);
+                    client.max_rows_per_page = Some(parse_dsn_option("max_rows_per_page", &v)?);
                 }
-                "connect_timeout" => client.connect_timeout = Duration::from_secs(v.parse()?),
+                "connect_timeout" => {
+                    client.connect_timeout =
+                        Duration::from_secs(parse_dsn_option("connect_timeout", &v)?)
+                }
                 "page_request_timeout_secs" => {
                     client.page_request_timeout = {
-                        let secs: u64 = v.parse()?;
+                        let secs: u64 = parse_dsn_option("page_request_timeout_secs", &v)?;
                         Duration::from_secs(secs)
                     };
                 }
@@ -629,10 +641,10 @@ impl APIClient {
                     }
                 }
                 "retry_count" => {
-                    client.retry_count = v.parse()?;
+                    client.retry_count = parse_dsn_option("retry_count", &v)?;
                 }
                 "retry_delay_secs" => {
-                    client.retry_delay_secs = v.parse()?;
+                    client.retry_delay_secs = parse_dsn_option("retry_delay_secs", &v)?;
                 }
                 _ => {
                     session_state.set(k, v);
@@ -661,7 +673,8 @@ impl APIClient {
             },
         };
         client.scheme = scheme.to_string();
-        client.endpoint = Url::parse(&format!("{}://{}:{}", scheme, client.host, client.port))?;
+        client.endpoint = Url::parse(&format!("{}://{}:{}", scheme, client.host, client.port))
+            .map_err(|e| Error::BadArgument(format!("invalid host or port in DSN: {e}")))?;
         client.session_state = Mutex::new(session_state);
         if let Some(token) = cloud_token {
             if u.scheme() == "databend+http" {
@@ -960,7 +973,7 @@ impl APIClient {
         if !self.in_active_transaction() {
             self.route_hint.next();
         }
-        let endpoint = self.endpoint.join("v1/query")?;
+        let endpoint = self.join_endpoint("v1/query")?;
 
         // body
         let session_state = self.session_state();
@@ -987,7 +1000,7 @@ impl APIClient {
 
         if need_sticky {
             if let Some(node_id) = self.last_node_id() {
-                headers.insert(HEADER_STICKY_NODE, node_id.parse()?);
+                headers.insert(HEADER_STICKY_NODE, sticky_node_header(&node_id)?);
             }
         }
         let builder = self.cli.post(endpoint).json(&req);
@@ -1061,9 +1074,9 @@ impl APIClient {
             }
             let cursor = std::io::Cursor::new(body.as_ref());
             let stream = StreamReader::try_new(cursor, None)
-                .map_err(|e| Error::Decode(format!("failed to decode arrow stream: {e}")))?;
+                .map_err(|e| Error::Protocol(format!("failed to decode arrow stream: {e}")))?;
             let Some(json_resp) = stream.schema().metadata.get("response_header").cloned() else {
-                return Err(Error::Decode(
+                return Err(Error::Protocol(
                     "missing response_header metadata in arrow payload".to_string(),
                 ));
             };
@@ -1101,7 +1114,9 @@ impl APIClient {
                             // stays owned since it may still run.
                             self.owned_queries.lock().result_released(&resp.id);
                         }
-                        return Err(Error::Decode(format!("failed to decode arrow batch: {e}")));
+                        return Err(Error::Protocol(format!(
+                            "failed to decode arrow batch: {e}"
+                        )));
                     }
                 }
             }
@@ -1156,7 +1171,9 @@ impl APIClient {
         pending_password: Option<&SensitiveString>,
     ) -> Result<HttpResponseData> {
         info!("query page: {next_uri}");
-        let endpoint = self.endpoint.join(next_uri)?;
+        let endpoint = self.endpoint.join(next_uri).map_err(|e| {
+            Error::Protocol(format!("invalid next_uri from server {next_uri}: {e}"))
+        })?;
         let mut headers = self.make_headers(Some(query_id))?;
         if accept_arrow {
             headers.insert(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_ARROW_OR_JSON));
@@ -1303,7 +1320,7 @@ impl APIClient {
         let req = QueryRequest::new(sql).with_session(Some(session));
         let query_id = self.gen_query_id();
         let headers = self.make_headers(Some(&query_id))?;
-        let builder = self.cli.post(self.endpoint.join("v1/query")?).json(&req);
+        let builder = self.cli.post(self.join_endpoint("v1/query")?).json(&req);
         let request = self
             .auth
             .wrap(builder)?
@@ -1360,7 +1377,7 @@ impl APIClient {
             ("final", RequestKind::QueryFinal)
         };
         let uri = format!("/v1/query/{query_id}/{method}");
-        let endpoint = self.endpoint.join(&uri)?;
+        let endpoint = self.join_endpoint(&uri)?;
         let headers = self.make_headers(Some(query_id))?;
 
         info!("{method} query: {uri}");
@@ -1501,24 +1518,27 @@ impl APIClient {
         let sql = format!("PRESIGN UPLOAD {stage}");
         let resp = self.query_all_inner(&sql, true, None).await?;
         if resp.data.len() != 1 {
-            return Err(Error::Decode(
+            return Err(Error::Protocol(
                 "Empty response from server for presigned request".to_string(),
             ));
         }
         if resp.data[0].len() != 3 {
-            return Err(Error::Decode(
+            return Err(Error::Protocol(
                 "Invalid response from server for presigned request".to_string(),
             ));
         }
         // resp.data[0]: [ "PUT", "{\"host\":\"s3.us-east-2.amazonaws.com\"}", "https://s3.us-east-2.amazonaws.com/query-storage-xxxxx/tnxxxxx/stage/user/xxxx/xxx?" ]
         let method = resp.data[0][0].clone().unwrap_or_default();
         if method != "PUT" {
-            return Err(Error::Decode(format!(
+            return Err(Error::Protocol(format!(
                 "Invalid method for presigned upload request: {method}"
             )));
         }
         let headers: BTreeMap<String, String> =
-            serde_json::from_str(resp.data[0][1].clone().unwrap_or("{}".to_string()).as_str())?;
+            serde_json::from_str(resp.data[0][1].clone().unwrap_or("{}".to_string()).as_str())
+                .map_err(|e| {
+                    Error::Protocol(format!("invalid headers for presigned upload request: {e}"))
+                })?;
         let url = resp.data[0][2].clone().unwrap_or_default();
         Ok(PresignedResponse {
             method,
@@ -1557,7 +1577,7 @@ impl APIClient {
         size: u64,
     ) -> Result<()> {
         info!("upload to stage with stream: {stage}, size: {size}");
-        let endpoint = self.endpoint.join("v1/upload_to_stage")?;
+        let endpoint = self.join_endpoint("v1/upload_to_stage")?;
         let location = StageLocation::try_from(stage)?;
         let query_id = self.gen_query_id();
         let mut headers = self.make_headers(Some(&query_id))?;
@@ -1610,7 +1630,7 @@ impl APIClient {
         self.transport.validate_upload(UploadKind::Streaming)?;
         let body = Body::wrap_stream(ReaderStream::new(data));
         let part = Part::stream(body).file_name(file_name.to_string());
-        let endpoint = self.endpoint.join("v1/streaming_load")?;
+        let endpoint = self.join_endpoint("v1/streaming_load")?;
         let builder = self.auth.wrap(self.cli.put(endpoint))?;
         let query_id = self.gen_query_id();
         let mut headers = self.make_headers(Some(&query_id))?;
@@ -1649,7 +1669,7 @@ impl APIClient {
         if self.transport.is_cloud_webapi() {
             return Ok(());
         }
-        let endpoint = self.endpoint.join("/v1/session/login")?;
+        let endpoint = self.join_endpoint("/v1/session/login")?;
         let headers = self.make_headers(None)?;
         let body = LoginRequest::from(&*self.session_state.lock());
         // Keep capability negotiation without asking the server to issue tokens.
@@ -1701,7 +1721,7 @@ impl APIClient {
         if !self.transport.can_use_session_lifecycle() {
             return Ok(());
         }
-        let endpoint = self.endpoint.join("/v1/session/heartbeat")?;
+        let endpoint = self.join_endpoint("/v1/session/heartbeat")?;
         let queries = self.queries_need_heartbeat.lock().clone();
         let mut node_to_queries = HashMap::<String, Vec<String>>::new();
         let now = Instant::now();
@@ -1733,7 +1753,7 @@ impl APIClient {
             && self.session_state.lock().need_sticky.unwrap_or(false)
         {
             if let Some(node_id) = self.last_node_id() {
-                headers.insert(HEADER_STICKY_NODE, node_id.parse()?);
+                headers.insert(HEADER_STICKY_NODE, sticky_node_header(&node_id)?);
             }
         }
         let builder = self.cli.post(endpoint).json(&body).headers(headers);
@@ -1782,14 +1802,14 @@ impl APIClient {
     }
 
     fn build_log_out_request(&self) -> Result<Request> {
-        let endpoint = self.endpoint.join("/v1/session/logout")?;
+        let endpoint = self.join_endpoint("/v1/session/logout")?;
 
         let session_state = self.session_state();
         let need_sticky = session_state.need_sticky.unwrap_or(false);
         let mut headers = self.make_headers(None)?;
         if need_sticky {
             if let Some(node_id) = self.last_node_id() {
-                headers.insert(HEADER_STICKY_NODE, node_id.parse()?);
+                headers.insert(HEADER_STICKY_NODE, sticky_node_header(&node_id)?);
             }
         }
         let builder = self.cli.post(endpoint).headers(headers);
@@ -2138,12 +2158,29 @@ fn sql_string_literal(value: &str) -> Result<String> {
     ))
 }
 
+/// The node id comes from a server response header, so an invalid value is a
+/// protocol error rather than a bad argument.
+fn sticky_node_header(node_id: &str) -> Result<HeaderValue> {
+    HeaderValue::from_str(node_id)
+        .map_err(|e| Error::Protocol(format!("invalid node id from server {node_id:?}: {e}")))
+}
+
+fn parse_dsn_option<T>(key: &str, value: &str) -> Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    value
+        .parse()
+        .map_err(|e| Error::BadArgument(format!("invalid value for DSN option {key}: {e}")))
+}
+
 fn json_from_slice<'a, T>(body: &'a [u8]) -> Result<T>
 where
     T: Deserialize<'a>,
 {
     serde_json::from_slice::<T>(body).map_err(|e| {
-        Error::Decode(format!(
+        Error::Protocol(format!(
             "fail to decode JSON response: {e}, body: {}",
             String::from_utf8_lossy(body)
         ))
@@ -2269,7 +2306,10 @@ mod test {
         let dsn = "databend://username:password@app.databend.com/test?wait_time_secs=10&max_rows_in_buffer=5000000&max_rows_per_page=10000&warehouse=wh&sslmode=disable";
         let client = APIClient::from_dsn(dsn).await?;
         assert_eq!(client.host, "app.databend.com");
-        assert_eq!(client.endpoint, Url::parse("http://app.databend.com:80")?);
+        assert_eq!(
+            client.endpoint,
+            Url::parse("http://app.databend.com:80").unwrap()
+        );
         assert_eq!(client.wait_time_secs, Some(10));
         assert_eq!(client.max_rows_in_buffer, Some(5000000));
         assert_eq!(client.max_rows_per_page, Some(10000));
@@ -2290,13 +2330,32 @@ mod test {
         assert_eq!(client.current_database(), Some("db1".to_string()));
         let session_state = client.session_state();
         assert!(session_state.settings.is_none());
-        let request = serde_json::to_value(&session_state)?;
+        let request = serde_json::to_value(&session_state).unwrap();
         assert_eq!(request["catalog"], "iceberg");
         assert_eq!(request["database"], "db1");
 
         let client = APIClient::from_dsn("databend://app.databend.com/db1").await?;
         assert_eq!(client.current_catalog(), None);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_dsn_is_a_bad_argument() {
+        for dsn in [
+            "not a dsn",
+            "databend://app.databend.com/db?wait_time_secs=abc",
+            "databend://app.databend.com/db?connect_timeout=-1",
+            "databend://app.databend.com/db?retry_count=many",
+        ] {
+            let err = APIClient::from_dsn(dsn).await.err().unwrap();
+            assert!(matches!(err, Error::BadArgument(_)), "{dsn}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_sticky_node_from_server_is_a_protocol_error() {
+        let err = sticky_node_header("node\n1").err().unwrap();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
     }
 
     #[tokio::test]
@@ -2357,7 +2416,7 @@ mod test {
 
         let request = client
             .auth
-            .wrap(client.cli.get(client.endpoint.join("v1/query")?))?
+            .wrap(client.cli.get(client.endpoint.join("v1/query").unwrap()))?
             .build()?;
         assert_eq!(
             request

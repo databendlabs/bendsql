@@ -17,9 +17,33 @@
   `From<tonic::Status>` / `From<tonic::transport::Error>` conversions for
   `databend_driver_core::Error`. Remove `features = ["flight-sql"]` from
   `Cargo.toml`.
-- The `Protocol` and `Transport` variants of `databend_driver_core::Error`
-  have been removed; only Flight SQL produced them. Delete match arms that
-  name them.
+- The `Transport` variant of `databend_driver_core::Error` has been removed;
+  only Flight SQL produced it. Delete match arms that name it. `Protocol` is
+  kept with a new meaning; see "Errors" below.
+
+### Errors
+
+Errors are now classified by where the problem is, so a mistyped DSN no longer
+looks like a broken server response.
+
+- New `Protocol` variant (driver) and `databend_client::Error::Protocol`
+  (renamed from `Decode`): the server sent data the client cannot understand,
+  such as invalid JSON or Arrow, a malformed type, a result value that does
+  not match its type, or an invalid protocol header. This points to a bug or
+  a client/server version mismatch. Messages start with `ProtocolError:`
+  instead of `DecodeError:` or `ParseError:`.
+- The driver's `Parsing` and `InvalidResponse` variants have been removed.
+  Their errors are now `Protocol` (malformed server data), `BadArgument` or
+  `Convert`; match on those instead.
+- An invalid DSN, DSN option value (for example `wait_time_secs=abc`),
+  unsupported scheme, local file URL or file pattern is now `BadArgument`
+  instead of `Decode` or `Parsing`.
+- Converting a row into a caller-provided type with `TryFrom<Row>` now fails
+  with `Convert` instead of `Parsing`.
+- Python: protocol and Arrow decoding errors raise `InterfaceError` instead of
+  `DataError`, and a malformed result value raises `InterfaceError` instead
+  of `ProgrammingError`. An invalid DSN raises `ProgrammingError` instead of
+  `DataError`.
 
 ### Types
 
