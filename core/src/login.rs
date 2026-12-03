@@ -58,7 +58,7 @@ pub(crate) fn decode_login_version(body: &[u8]) -> Result<Version> {
     // An unexpected response can still contain credentials. Do not include the
     // body, deserializer input, or invalid version string in decode errors.
     let response = serde_json::from_slice(body).map_err(|error| {
-        Error::Decode(format!(
+        Error::Protocol(format!(
             "invalid login JSON response ({:?}, line {}, column {})",
             error.classify(),
             error.line(),
@@ -69,7 +69,7 @@ pub(crate) fn decode_login_version(body: &[u8]) -> Result<Version> {
         LoginResponse::Err { error } => Err(Error::AuthFailure(error)),
         LoginResponse::Ok { version } => version
             .parse()
-            .map_err(|_| Error::Decode("invalid server version in login response".into())),
+            .map_err(|_| Error::Protocol("invalid server version in login response".into())),
     }
 }
 

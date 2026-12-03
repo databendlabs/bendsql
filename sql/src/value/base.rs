@@ -62,7 +62,7 @@ impl GeoValue {
         match typ {
             GeometryDataType::WKB | GeometryDataType::EWKB => {
                 Ok(GeoValue::Binary(hex::decode(&s).map_err(|_| {
-                    crate::error::Error::Parsing(format!("fail to unhex {:?} data: {}", typ, s))
+                    crate::error::Error::Protocol(format!("fail to unhex {:?} data: {}", typ, s))
                 })?))
             }
             _ => Ok(GeoValue::String(s)),
@@ -73,7 +73,7 @@ impl GeoValue {
         match typ {
             GeometryDataType::WKB | GeometryDataType::EWKB => Ok(GeoValue::Binary(v)),
             _ => Ok(GeoValue::String(String::from_utf8(v).map_err(|_| {
-                crate::error::Error::Parsing("fail to decode geometry data as utf-8".to_string())
+                crate::error::Error::Protocol("fail to decode geometry data as utf-8".to_string())
             })?)),
         }
     }

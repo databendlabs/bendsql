@@ -125,10 +125,11 @@ pub enum Error {
     /// send request error
     Request(String),
 
-    /// http handler return 200, but body is invalid
-    /// 1. failed to decode body to Utf8 or JSON
-    /// 2. failed to decode result data
-    Decode(String),
+    /// The server sent data the client cannot understand: an invalid JSON or
+    /// Arrow body, an unknown type, or a missing or malformed protocol header.
+    /// This points to a bug or a client/server version mismatch, not to bad
+    /// user input.
+    Protocol(String),
 
     /// http handler return 200, but query failed (.error != null)
     QueryFailed(ErrorCode),
@@ -229,7 +230,7 @@ impl Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Decode(msg) => write!(f, "DecodeError: {msg}"),
+            Self::Protocol(msg) => write!(f, "ProtocolError: {msg}"),
             Self::BadArgument(msg) => write!(f, "BadArgument: {msg}"),
             Self::Request(msg) => write!(f, "{msg}"),
             Self::Response { msg, status } => write!(f, "ResponseError: ({status}){msg}"),
@@ -266,28 +267,10 @@ impl std::error::Error for Error {}
 
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
-impl From<url::ParseError> for Error {
-    fn from(e: url::ParseError) -> Self {
-        Error::Decode(e.to_string())
-    }
-}
-
-impl From<std::num::ParseIntError> for Error {
-    fn from(e: std::num::ParseIntError) -> Self {
-        Error::Decode(e.to_string())
-    }
-}
-
 /// only used in make_headers
 impl From<reqwest::header::InvalidHeaderValue> for Error {
     fn from(e: reqwest::header::InvalidHeaderValue) -> Self {
         Error::BadArgument(e.to_string())
-    }
-}
-
-impl From<serde_json::Error> for Error {
-    fn from(e: serde_json::Error) -> Self {
-        Error::Decode(e.to_string())
     }
 }
 
@@ -321,12 +304,6 @@ impl From<reqwest::Error> for Error {
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::IO(e.to_string())
-    }
-}
-
-impl From<std::str::Utf8Error> for Error {
-    fn from(e: std::str::Utf8Error) -> Self {
-        Error::Decode(e.to_string())
     }
 }
 

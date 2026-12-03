@@ -63,7 +63,7 @@ pub trait IConnection: Send + Sync {
         let row = self.query_row("SELECT version()").await?;
         let version = match row {
             Some(row) => {
-                let (version,): (String,) = row.try_into().map_err(Error::Parsing)?;
+                let (version,): (String,) = row.try_into().map_err(Error::Protocol)?;
                 version
             }
             None => "".to_string(),
@@ -130,11 +130,12 @@ pub trait IConnection: Send + Sync {
         info!("get presigned url: {} {}", operation, stage);
         let sql = format!("PRESIGN {operation} {stage}");
         let row = self.query_row(&sql).await?.ok_or_else(|| {
-            Error::InvalidResponse("Empty response from server for presigned request".to_string())
+            Error::Protocol("Empty response from server for presigned request".to_string())
         })?;
         let (method, headers, url): (String, String, String) =
-            row.try_into().map_err(Error::Parsing)?;
-        let headers: BTreeMap<String, String> = serde_json::from_str(&headers)?;
+            row.try_into().map_err(Error::Protocol)?;
+        let headers: BTreeMap<String, String> = serde_json::from_str(&headers)
+            .map_err(|e| Error::Protocol(format!("invalid headers for presigned request: {e}")))?;
         Ok(PresignedResponse {
             method,
             headers,
@@ -181,7 +182,8 @@ pub trait IConnection: Send + Sync {
     async fn put_files(&self, local_file: &str, stage: &str) -> Result<RowStatsIterator> {
         let mut total_count: usize = 0;
         let mut total_size: usize = 0;
-        let local_dsn = url::Url::parse(local_file)?;
+        let local_dsn = url::Url::parse(local_file)
+            .map_err(|e| Error::BadArgument(format!("invalid local file URL {local_file}: {e}")))?;
         validate_local_scheme(local_dsn.scheme())?;
         let entries = expand_local_glob(local_dsn.path())?;
         let mut results = Vec::new();
@@ -248,7 +250,8 @@ pub trait IConnection: Send + Sync {
     async fn get_files(&self, stage: &str, local_file: &str) -> Result<RowStatsIterator> {
         let mut total_count: usize = 0;
         let mut total_size: usize = 0;
-        let local_dsn = url::Url::parse(local_file)?;
+        let local_dsn = url::Url::parse(local_file)
+            .map_err(|e| Error::BadArgument(format!("invalid local file URL {local_file}: {e}")))?;
         validate_local_scheme(local_dsn.scheme())?;
         ensure_local_destination_dir(local_dsn.path())?;
         let location = StageLocation::try_from(stage)?;
@@ -259,7 +262,7 @@ pub trait IConnection: Send + Sync {
         let schema = Arc::new(put_get_schema());
         while let Some(row) = response.next().await {
             let (name, _, _, _, _): (String, u64, Option<String>, String, Option<String>) =
-                row?.try_into().map_err(Error::Parsing)?;
+                row?.try_into().map_err(Error::Protocol)?;
             if let Some(file) = normalize_stage_list_entry(&location, &name)? {
                 files.push(file);
             }
@@ -312,7 +315,9 @@ struct StageFile {
 }
 
 fn expand_local_glob(pattern: &str) -> Result<Vec<PathBuf>> {
-    let entries = glob::glob(pattern)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    let entries = glob::glob(pattern)
+        .map_err(|e| Error::BadArgument(format!("invalid file pattern {pattern}: {e}")))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     if entries.is_empty() {
         return Err(Error::BadArgument(format!(
             "No local files matched: {pattern}"

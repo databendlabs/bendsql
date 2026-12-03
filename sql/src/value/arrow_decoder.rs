@@ -132,11 +132,11 @@ impl
                             let unix_ts = v as u64 as i64;
                             let offset = (v >> 64) as i32;
                             let offset = FixedOffset::east_opt(offset).ok_or_else(|| {
-                                Error::Parsing(format!("invalid offset: {offset}"))
+                                Error::Protocol(format!("invalid offset: {offset}"))
                             })?;
                             let timestamp =
                                 DateTime::from_timestamp_micros(unix_ts).ok_or_else(|| {
-                                    Error::Parsing(format!("Invalid timestamp_micros {unix_ts}"))
+                                    Error::Protocol(format!("Invalid timestamp_micros {unix_ts}"))
                                 })?;
                             Ok(Value::TimestampTz(timestamp.with_timezone(&offset)))
                         }
@@ -152,7 +152,7 @@ impl
                         Some(array) => {
                             let ts = array.value(seq);
                             let dt = DateTime::from_timestamp_micros(ts).ok_or_else(|| {
-                                Error::Parsing(format!("Invalid timestamp_micros {ts}"))
+                                Error::Protocol(format!("Invalid timestamp_micros {ts}"))
                             })?;
                             Ok(Value::TimestampNtz(dt.naive_utc()))
                         }
@@ -399,7 +399,7 @@ impl
                             None => {
                                 let timestamp =
                                     DateTime::from_timestamp_micros(ts).ok_or_else(|| {
-                                        Error::Parsing(format!("Invalid timestamp_micros {ts}"))
+                                        Error::Protocol(format!("Invalid timestamp_micros {ts}"))
                                     })?;
                                 let dt = timestamp.with_timezone(&settings.timezone);
                                 Ok(Value::Timestamp(dt))

@@ -44,17 +44,21 @@ impl TryFrom<&Option<QueryResultFormatSettings>> for ResultFormatSettings {
         let settings = settings.clone().unwrap_or_default();
         let timezone = match settings.timezone {
             None => Tz::UTC,
-            Some(t) => t.parse::<Tz>().map_err(|e| Error::Decode(e.to_string()))?,
+            Some(t) => t
+                .parse::<Tz>()
+                .map_err(|e| Error::Protocol(e.to_string()))?,
         };
 
         let geometry_output_format = match settings.geometry_output_format {
             None => GeometryDataType::default(),
-            Some(t) => GeometryDataType::from_str(&t).map_err(|e| Error::Decode(e.to_string()))?,
+            Some(t) => {
+                GeometryDataType::from_str(&t).map_err(|e| Error::Protocol(e.to_string()))?
+            }
         };
 
         let binary_output_format = match settings.binary_output_format {
             None => BinaryFormat::default(),
-            Some(t) => BinaryFormat::from_str(&t).map_err(|e| Error::Decode(e.to_string()))?,
+            Some(t) => BinaryFormat::from_str(&t).map_err(|e| Error::Protocol(e.to_string()))?,
         };
 
         Ok(Self {
@@ -94,7 +98,7 @@ impl FromStr for GeometryDataType {
             "EWKB" => Ok(GeometryDataType::EWKB),
             "EWKT" => Ok(GeometryDataType::EWKT),
             "GEOJSON" => Ok(GeometryDataType::GEOJSON),
-            _ => Err(Error::Decode("Invalid geometry type format".to_string())),
+            _ => Err(Error::Protocol("Invalid geometry type format".to_string())),
         }
     }
 }
@@ -117,7 +121,7 @@ impl FromStr for BinaryFormat {
             "base64" => Ok(BinaryFormat::Base64),
             "utf-8" | "utf8" => Ok(BinaryFormat::Utf8),
             "utf-8-lossy" | "utf8-lossy" => Ok(BinaryFormat::Utf8Lossy),
-            other => Err(Error::Decode(format!(
+            other => Err(Error::Protocol(format!(
                 "Invalid binary format '{other}', valid values: HEX | BASE64 | UTF-8 | UTF-8-LOSSY"
             ))),
         }

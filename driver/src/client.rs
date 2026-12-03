@@ -28,7 +28,7 @@ use crate::Params;
 
 use databend_client::{is_cloud_webapi_host, PresignedResponse};
 use databend_common_ast::ast::Statement;
-use databend_driver_core::error::{Error, Result};
+use databend_driver_core::error::{ConvertError, Error, Result};
 use databend_driver_core::raw_rows::{RawRow, RawRowIterator};
 use databend_driver_core::rows::{Row, RowIterator, RowStatsIterator, ServerStats};
 use databend_driver_core::value::Value;
@@ -99,7 +99,8 @@ impl Client {
     }
 
     pub async fn get_conn(&self) -> Result<Connection> {
-        let u = Url::parse(&self.dsn)?;
+        let u =
+            Url::parse(&self.dsn).map_err(|e| Error::BadArgument(format!("invalid DSN: {e}")))?;
         let has_org = u.query_pairs().any(|(key, _)| key == "org");
         if !has_org
             && (u.query_pairs().any(|(key, _)| key == "cloud_api_token")
@@ -116,7 +117,7 @@ impl Client {
                     inner: Box::new(conn),
                 })
             }
-            _ => Err(Error::Parsing(format!(
+            _ => Err(Error::BadArgument(format!(
                 "Unsupported scheme: {}",
                 u.scheme()
             ))),
@@ -311,7 +312,10 @@ where
         match self.iter.next().await {
             Some(row) => {
                 let row = row?;
-                let typed_row = T::try_from(row).map_err(|e| Error::Parsing(e.to_string()))?;
+                let typed_row = T::try_from(row).map_err(|e| {
+                    ConvertError::new(std::any::type_name::<T>(), "row".to_string())
+                        .with_message(e.to_string())
+                })?;
                 Ok(Some(typed_row))
             }
             None => Ok(None),
@@ -655,6 +659,14 @@ pub trait RowORM: TryFrom<Row> + Clone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn invalid_dsn_is_a_bad_argument() {
+        for dsn in ["not a dsn", "mysql://root@localhost:3307/db"] {
+            let err = Client::new(dsn.to_string()).get_conn().await.err().unwrap();
+            assert!(matches!(err, Error::BadArgument(_)), "{dsn}: {err:?}");
+        }
+    }
 
     #[test]
     fn test_statement_is_dml() {
