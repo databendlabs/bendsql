@@ -122,8 +122,14 @@ pub enum Error {
     /// 2. From(std::io::Error)
     IO(String),
 
-    /// send request error
-    Request(String),
+    /// Sending the request or reading the response failed, for example a
+    /// connect error, a timeout or a dropped connection. `source` keeps the
+    /// underlying error, such as a `reqwest::Error`, for `Error::source()`.
+    /// The message already includes the source chain.
+    Request {
+        message: String,
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
 
     /// The server sent data the client cannot understand: an invalid JSON or
     /// Arrow body, an unknown type, or a missing or malformed protocol header.
@@ -232,7 +238,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Protocol(msg) => write!(f, "ProtocolError: {msg}"),
             Self::BadArgument(msg) => write!(f, "BadArgument: {msg}"),
-            Self::Request(msg) => write!(f, "{msg}"),
+            Self::Request { message, .. } => write!(f, "{message}"),
             Self::Response { msg, status } => write!(f, "ResponseError: ({status}){msg}"),
             Self::IO(msg) => write!(f, "IOError: {msg}"),
             Self::Logic(status_code, ec) => write!(f, "BadRequest:({status_code}){ec}"),
@@ -263,7 +269,17 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Request { source, .. } => source
+                .as_deref()
+                .map(|e| e as &(dyn std::error::Error + 'static)),
+            Self::WithContext { inner, .. } => inner.source(),
+            _ => None,
+        }
+    }
+}
 
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
@@ -274,31 +290,49 @@ impl From<reqwest::header::InvalidHeaderValue> for Error {
     }
 }
 
+/// Builder errors come from values the caller supplied: DSN, TLS CA file,
+/// credentials, SQL or stage names. Values from the server are validated when
+/// the response arrives (query and node ids, warehouse, next_uri, presigned
+/// URLs and headers), so they never reach the request builder.
 impl From<reqwest::Error> for Error {
     fn from(e: reqwest::Error) -> Self {
         let e = e.without_url();
-        let add_sslmode_hint = suggests_sslmode_disable(&e);
-        let mut source_chain = String::new();
-        let mut current = e.source();
-        if current.is_some() {
-            source_chain.push_str(", source_chain=");
-        }
-        let mut first = true;
-        while let Some(source) = current {
-            if !first {
-                source_chain.push_str(" -> ");
-            }
-            first = false;
-            source_chain.push_str(&source.to_string());
-            current = source.source();
-        }
-        let hint = if add_sslmode_hint {
-            format!(", hint={SSLMODE_DISABLE_HINT}")
+        let message = describe_reqwest_error(&e);
+        if e.is_builder() {
+            Error::BadArgument(message)
+        } else if e.is_decode() {
+            Error::Protocol(message)
         } else {
-            String::new()
-        };
-        Error::Request(format!("reqwest::Error: {}{}{}", e, source_chain, hint))
+            Error::Request {
+                message,
+                source: Some(Box::new(e)),
+            }
+        }
     }
+}
+
+fn describe_reqwest_error(e: &reqwest::Error) -> String {
+    let add_sslmode_hint = suggests_sslmode_disable(e);
+    let mut source_chain = String::new();
+    let mut current = e.source();
+    if current.is_some() {
+        source_chain.push_str(", source_chain=");
+    }
+    let mut first = true;
+    while let Some(source) = current {
+        if !first {
+            source_chain.push_str(" -> ");
+        }
+        first = false;
+        source_chain.push_str(&source.to_string());
+        current = source.source();
+    }
+    let hint = if add_sslmode_hint {
+        format!(", hint={SSLMODE_DISABLE_HINT}")
+    } else {
+        String::new()
+    };
+    format!("reqwest::Error: {}{}{}", e, source_chain, hint)
 }
 
 impl From<std::io::Error> for Error {

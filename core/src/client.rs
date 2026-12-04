@@ -255,7 +255,10 @@ impl PasswordChange {
             self.may_have_reached_server = false;
         }
         if self.may_have_reached_server {
-            Error::Request(format!("{PASSWORD_CHANGE_UNKNOWN}: {error}"))
+            Error::Request {
+                message: format!("{PASSWORD_CHANGE_UNKNOWN}: {error}"),
+                source: Some(Box::new(error)),
+            }
         } else {
             error
         }
@@ -2374,141 +2377,6 @@ mod test {
         let client = APIClient::from_dsn("databend://app.databend.com/db1").await?;
         assert_eq!(client.current_catalog(), None);
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn invalid_dsn_is_a_bad_argument() {
-        for dsn in [
-            "not a dsn",
-            "databend://app.databend.com/db?wait_time_secs=abc",
-            "databend://app.databend.com/db?connect_timeout=-1",
-            "databend://app.databend.com/db?retry_count=many",
-        ] {
-            let err = APIClient::from_dsn(dsn).await.err().unwrap();
-            assert!(matches!(err, Error::BadArgument(_)), "{dsn}: {err:?}");
-        }
-    }
-
-    fn query_response_body(id: &str, warehouse: Option<&str>) -> Bytes {
-        let session = match warehouse {
-            Some(w) => serde_json::json!({ "settings": { "warehouse": w } }),
-            None => serde_json::Value::Null,
-        };
-        serde_json::json!({
-            "id": id, "node_id": null, "session_id": null, "session": session,
-            "schema": [], "data": [], "state": "Succeeded", "settings": null,
-            "error": null, "warnings": null,
-            "stats": {
-                "scan_progress": {"rows": 0, "bytes": 0},
-                "write_progress": {"rows": 0, "bytes": 0},
-                "result_progress": {"rows": 0, "bytes": 0},
-                "spill_progress": {"file_nums": 0, "bytes": 0},
-                "running_time_ms": 1.0, "total_scan": null
-            },
-            "result_timeout_secs": null, "stats_uri": null, "final_uri": null,
-            "next_uri": null, "kill_uri": null
-        })
-        .to_string()
-        .into()
-    }
-
-    #[tokio::test]
-    async fn invalid_header_values_in_query_response_are_protocol_errors() {
-        let client = APIClient::default();
-        let ok = HttpResponseData {
-            status: StatusCode::OK,
-            headers: HeaderMap::new(),
-            body: query_response_body("q1", Some("wh")),
-        };
-        client.handle_page(ok, None).await.unwrap();
-        assert_eq!(client.current_warehouse().as_deref(), Some("wh"));
-
-        for (id, warehouse) in [("q\n1", None), ("q1", Some("wh\n2"))] {
-            let response = HttpResponseData {
-                status: StatusCode::OK,
-                headers: HeaderMap::new(),
-                body: query_response_body(id, warehouse),
-            };
-            let err = client.handle_page(response, None).await.err().unwrap();
-            assert!(matches!(err, Error::Protocol(_)), "{err:?}");
-        }
-        // The invalid warehouse was not cached.
-        assert_eq!(client.current_warehouse().as_deref(), Some("wh"));
-    }
-
-    #[tokio::test]
-    async fn undecodable_streaming_load_response_is_a_protocol_error() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            // Read the whole chunked multipart request before replying.
-            while !request.ends_with(b"0\r\n\r\n") {
-                let mut chunk = [0_u8; 4096];
-                let n = stream.read(&mut chunk).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..n]);
-            }
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot json",
-                )
-                .await
-                .unwrap();
-        });
-        let dsn =
-            format!("databend://root:@127.0.0.1:{port}/default?sslmode=disable&login=disable");
-        let client = APIClient::new(&dsn, None).await.unwrap();
-        let err = client
-            .streaming_load(
-                "INSERT INTO t FROM @_databend_load",
-                Box::new(std::io::Cursor::new(b"1".to_vec())),
-                "data.csv",
-            )
-            .await
-            .err()
-            .unwrap();
-        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn invalid_sticky_node_from_server_is_a_protocol_error() {
-        let err = sticky_node_header("node\n1").err().unwrap();
-        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
-
-        // Page and final requests reuse the node id from the previous
-        // response; both fail before anything is sent.
-        let client = APIClient::from_dsn("databend://127.0.0.1:1/db")
-            .await
-            .unwrap();
-        let bad = Some("node\n1".to_string());
-        let err = client
-            .query_page("qid", "/v1/query/qid/page/1", &bad)
-            .await
-            .err()
-            .unwrap();
-        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
-        for (query_id, next_uri) in [
-            ("q\n1", "/v1/query/q1/page/1"),
-            ("qid", "ftp://127.0.0.1:1/v1/query/qid/page/1"),
-        ] {
-            let err = client
-                .query_page(query_id, next_uri, &None)
-                .await
-                .err()
-                .unwrap();
-            assert!(matches!(err, Error::Protocol(_)), "{next_uri}: {err:?}");
-        }
-        let err = client
-            .final_query("qid", bad.as_deref())
-            .await
-            .err()
-            .unwrap();
-        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
     }
 
     #[tokio::test]

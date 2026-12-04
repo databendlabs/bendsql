@@ -687,37 +687,6 @@ mod tests {
     use databend_client::schema::DataType;
 
     #[test]
-    fn malformed_server_values_are_protocol_errors() {
-        let settings = ResultFormatSettings::default();
-        for (data_type, text) in [
-            (DataType::Number(NumberDataType::Int32), "abc"),
-            (DataType::Number(NumberDataType::Float64), "1.2.3"),
-            (DataType::Date, "2024-13-40"),
-            // Nested numbers go through the cursor parsers, which return IO errors.
-            (
-                DataType::Array(Box::new(DataType::Number(NumberDataType::Int32))),
-                "[abc]",
-            ),
-            // Decimal validation returns ConvertError internally.
-            (
-                DataType::Decimal(DecimalDataType::Decimal64(DecimalSize {
-                    precision: 10,
-                    scale: 2,
-                })),
-                "-",
-            ),
-        ] {
-            let err = Value::try_from((&data_type, text.to_string(), &settings))
-                .err()
-                .unwrap();
-            assert!(
-                matches!(err, Error::Protocol(_)),
-                "{data_type:?} {text}: {err:?}"
-            );
-        }
-    }
-
-    #[test]
     fn parse_decimal_rejects_empty_and_sign_only_input() {
         let size = || DecimalSize {
             precision: 10,

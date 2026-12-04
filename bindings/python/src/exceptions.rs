@@ -259,7 +259,7 @@ fn map_api_error_to_exception(api_error: &databend_client::Error, error_msg: Str
         databend_client::Error::IO(_) => OperationalError::new_err(error_msg),
 
         // Request errors are operational issues (network, connectivity)
-        databend_client::Error::Request(_) => OperationalError::new_err(error_msg),
+        databend_client::Error::Request { .. } => OperationalError::new_err(error_msg),
 
         // The server sent data the driver cannot understand (bug or version mismatch)
         databend_client::Error::Protocol(_) => InterfaceError::new_err(error_msg),

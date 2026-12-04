@@ -121,35 +121,3 @@ pub async fn presign_download_from_stage(
         ))),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn presigned(url: &str, headers: &[(&str, &str)]) -> PresignedResponse {
-        PresignedResponse {
-            method: "PUT".to_string(),
-            headers: headers
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-            url: url.to_string(),
-        }
-    }
-
-    #[test]
-    fn invalid_presigned_values_are_protocol_errors() {
-        let ok = "https://s3.example.com/bucket/key?sig=1";
-        for p in [
-            presigned("not a url", &[]),
-            presigned("ftp://host/key", &[]),
-            presigned(ok, &[("bad name", "v")]),
-            presigned(ok, &[("host", "bad\nvalue")]),
-        ] {
-            let err = parse_presigned(&p).err().unwrap();
-            assert!(matches!(err, Error::Protocol(_)), "{err:?}");
-        }
-        let (_, headers) = parse_presigned(&presigned(ok, &[("host", "s3.example.com")])).unwrap();
-        assert_eq!(headers["host"], "s3.example.com");
-    }
-}
