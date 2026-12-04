@@ -62,12 +62,17 @@ looks like a broken server response.
 - The native HTTP client no longer follows redirects, matching Cloud WebAPI.
   A followed redirect could hide that the first hop already received the
   request, so a later connect failure was not safe to retry.
+- Presigned uploads and downloads still follow object store redirects; a
+  connect failure after a followed redirect is `OutcomeUnknown`, not
+  `ConnectFailed`. Downloads now keep a presigned `Content-Length` header;
+  uploads still replace it with the actual size.
 - Query response fields that are sent back on later requests (`id`,
   `node_id`, session `warehouse`, `next_uri`) are checked when the response
   arrives. An invalid field is a `Protocol` error that names the field but not
-  its value; a SQL error in the same response is still reported as
-  `QueryFailed`, and a valid query id is still recorded so the query can be
-  killed. Invalid values passed directly to `query_page`,
+  its value. It is raised only after the rest of the response is applied: a
+  SQL error is still `QueryFailed`, a confirmed password change still updates
+  the credentials, and valid ids, node ids and session state are still
+  recorded. An invalid warehouse is dropped from the session as well. Invalid values passed directly to `query_page`,
   `presign_upload_to_stage` or `presign_download_from_stage` are
   `BadArgument`.
 - Converting a row into a caller-provided type with `TryFrom<Row>` now fails
