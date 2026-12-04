@@ -82,15 +82,16 @@ pub async fn presign_upload_to_stage(
     let client = HttpClient::new();
     let builder = client.put(url).headers(headers);
     let stream = Body::wrap_stream(ReaderStream::new(data));
-    let resp = builder.body(stream).send().await?;
+    let resp = builder
+        .body(stream)
+        .send()
+        .await
+        .map_err(|e| Error::from_send(e, false))?;
     let status = resp.status();
-    let body = resp.bytes().await?;
+    let body = resp.bytes().await.map_err(Error::from_body)?;
     match status {
         StatusCode::OK => Ok(()),
-        _ => Err(Error::IO(format!(
-            "Upload with presigned url failed: {}",
-            String::from_utf8_lossy(&body)
-        ))),
+        _ => Err(Error::response_error(status, &body)),
     }
 }
 
@@ -103,21 +104,24 @@ pub async fn presign_download_from_stage(
     }
     let (url, headers) = parse_presigned(&presigned)?;
     let client = HttpClient::new();
-    let resp = client.get(url).headers(headers).send().await?;
+    let resp = client
+        .get(url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| Error::from_send(e, false))?;
     let status = resp.status();
     match status {
         StatusCode::OK => {
             let mut file = tokio::fs::File::create(local_path).await?;
             let mut body = resp.bytes_stream();
             while let Some(chunk) = body.next().await {
-                file.write_all(&chunk?).await?;
+                file.write_all(&chunk.map_err(Error::from_body)?).await?;
             }
             file.flush().await?;
             let metadata = file.metadata().await?;
             Ok(metadata.len())
         }
-        _ => Err(Error::IO(format!(
-            "Download with presigned url failed: {status}"
-        ))),
+        _ => Err(Error::response_error(status, b"")),
     }
 }
