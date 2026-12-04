@@ -59,6 +59,12 @@ impl TryFrom<(&DataType, String, &ResultFormatSettings)> for Value {
     type Error = Error;
 
     fn try_from((t, v, settings): (&DataType, String, &ResultFormatSettings)) -> Result<Self> {
+        Self::decode_text(t, v, settings).map_err(Error::into_protocol)
+    }
+}
+
+impl Value {
+    fn decode_text(t: &DataType, v: String, settings: &ResultFormatSettings) -> Result<Self> {
         match t {
             DataType::Null => Ok(Self::Null),
             DataType::EmptyArray => Ok(Self::EmptyArray),
@@ -687,6 +693,19 @@ mod tests {
             (DataType::Number(NumberDataType::Int32), "abc"),
             (DataType::Number(NumberDataType::Float64), "1.2.3"),
             (DataType::Date, "2024-13-40"),
+            // Nested numbers go through the cursor parsers, which return IO errors.
+            (
+                DataType::Array(Box::new(DataType::Number(NumberDataType::Int32))),
+                "[abc]",
+            ),
+            // Decimal validation returns ConvertError internally.
+            (
+                DataType::Decimal(DecimalDataType::Decimal64(DecimalSize {
+                    precision: 10,
+                    scale: 2,
+                })),
+                "-",
+            ),
         ] {
             let err = Value::try_from((&data_type, text.to_string(), &settings))
                 .err()

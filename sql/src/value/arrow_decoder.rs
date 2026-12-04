@@ -80,6 +80,17 @@ impl
             &ResultFormatSettings,
         ),
     ) -> std::result::Result<Self, Self::Error> {
+        Self::decode_arrow(field, array, seq, settings).map_err(Error::into_protocol)
+    }
+}
+
+impl Value {
+    fn decode_arrow(
+        field: &ArrowField,
+        array: &Arc<dyn ArrowArray>,
+        seq: usize,
+        settings: &ResultFormatSettings,
+    ) -> std::result::Result<Self, Error> {
         if let Some(extend_type) = field.metadata().get(EXTENSION_KEY) {
             return match extend_type.as_str() {
                 ARROW_EXT_TYPE_EMPTY_ARRAY => Ok(Value::EmptyArray),
@@ -504,6 +515,29 @@ mod tests {
             EXTENSION_KEY.to_string(),
             ARROW_EXT_TYPE_VARIANT.to_string(),
         )]))
+    }
+
+    #[test]
+    fn malformed_arrow_values_are_protocol_errors() {
+        let settings = ResultFormatSettings::default();
+
+        let bitmap =
+            ArrowField::new("b", ArrowDataType::LargeBinary, false).with_metadata(HashMap::from([
+                (EXTENSION_KEY.to_string(), ARROW_EXT_TYPE_BITMAP.to_string()),
+            ]));
+        let corrupt: ArrayRef = Arc::new(LargeBinaryArray::from(vec![b"\x01".as_ref()]));
+        let err = Value::try_from((&bitmap, &corrupt, 0, &settings))
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+
+        // The field says Int32 but the array holds strings.
+        let int_field = ArrowField::new("i", ArrowDataType::Int32, false);
+        let strings: ArrayRef = Arc::new(StringArray::from(vec!["1"]));
+        let err = Value::try_from((&int_field, &strings, 0, &settings))
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
     }
 
     #[test]

@@ -39,7 +39,10 @@ looks like a broken server response.
   unsupported scheme, local file URL or file pattern is now `BadArgument`
   instead of `Decode` or `Parsing`.
 - Converting a row into a caller-provided type with `TryFrom<Row>` now fails
-  with `Convert` instead of `Parsing`.
+  with `Convert` instead of `Parsing`. The result decoders (JSON and Arrow)
+  no longer return `Convert` or `IO` for malformed server values, including
+  nested numbers, decimals, bitmaps and Arrow arrays of the wrong physical
+  type; those are `Protocol` too.
 - Python: protocol and Arrow decoding errors raise `InterfaceError` instead of
   `DataError`, and a malformed result value raises `InterfaceError` instead
   of `ProgrammingError`. An invalid DSN raises `ProgrammingError` instead of
