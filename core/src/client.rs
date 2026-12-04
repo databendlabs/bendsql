@@ -730,8 +730,14 @@ impl APIClient {
         #[cfg(any(feature = "rustls", feature = "native-tls"))]
         if self.scheme == "https" {
             if let Some(ref ca_file) = self.tls_ca_file {
-                let cert_pem = tokio::fs::read(ca_file).await?;
-                let cert = reqwest::Certificate::from_pem(&cert_pem)?;
+                // tls_ca_file comes from the DSN, so a missing or invalid file
+                // is a bad argument.
+                let cert_pem = tokio::fs::read(ca_file).await.map_err(|e| {
+                    Error::BadArgument(format!("cannot read tls_ca_file {ca_file}: {e}"))
+                })?;
+                let cert = reqwest::Certificate::from_pem(&cert_pem).map_err(|e| {
+                    Error::BadArgument(format!("invalid certificate in tls_ca_file {ca_file}: {e}"))
+                })?;
                 cli_builder = cli_builder.add_root_certificate(cert);
             }
         }
