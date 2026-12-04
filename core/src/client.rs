@@ -1178,16 +1178,14 @@ impl APIClient {
         if accept_arrow {
             headers.insert(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_ARROW_OR_JSON));
         }
+        if let Some(node_id) = node_id {
+            headers.insert(HEADER_STICKY_NODE, sticky_node_header(node_id)?);
+        }
         let builder = || {
-            let mut builder = self
-                .cli
+            self.cli
                 .get(endpoint.clone())
                 .headers(headers.clone())
-                .timeout(self.page_request_timeout);
-            if let Some(node_id) = node_id {
-                builder = builder.header(HEADER_STICKY_NODE, node_id);
-            }
-            builder
+                .timeout(self.page_request_timeout)
         };
         let request = self.auth.wrap(builder())?.build()?;
         let mut response = self
@@ -1386,7 +1384,7 @@ impl APIClient {
             .cli
             .request(self.transport.end_query_method(is_kill), endpoint.clone());
         if let Some(node_id) = node_id {
-            builder = builder.header(HEADER_STICKY_NODE, node_id)
+            builder = builder.header(HEADER_STICKY_NODE, sticky_node_header(node_id)?)
         }
         let builder = self.auth.wrap(builder)?;
         if self.transport.retry_query_termination() {
@@ -2352,9 +2350,28 @@ mod test {
         }
     }
 
-    #[test]
-    fn invalid_sticky_node_from_server_is_a_protocol_error() {
+    #[tokio::test]
+    async fn invalid_sticky_node_from_server_is_a_protocol_error() {
         let err = sticky_node_header("node\n1").err().unwrap();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+
+        // Page and final requests reuse the node id from the previous
+        // response; both fail before anything is sent.
+        let client = APIClient::from_dsn("databend://127.0.0.1:1/db")
+            .await
+            .unwrap();
+        let bad = Some("node\n1".to_string());
+        let err = client
+            .query_page("qid", "/v1/query/qid/page/1", &bad)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        let err = client
+            .final_query("qid", bad.as_deref())
+            .await
+            .err()
+            .unwrap();
         assert!(matches!(err, Error::Protocol(_)), "{err:?}");
     }
 
