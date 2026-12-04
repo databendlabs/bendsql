@@ -508,6 +508,32 @@ async fn corrupt_arrow_batch_still_records_the_server_query_id() {
     assert_eq!(owned.is_reading("server-id"), Some(false));
 }
 
+#[tokio::test]
+async fn invalid_warehouse_keeps_the_server_query_id() {
+    let mut reply = running_reply("server-id");
+    reply["session"] = json!({"settings": {"warehouse": "bad\nwh"}});
+    let client = APIClient::default();
+    let submission = QuerySubmission::new(&client, "client-id".into());
+    let response = HttpResponseData {
+        status: StatusCode::OK,
+        headers: HeaderMap::new(),
+        body: Bytes::from(reply.to_string()),
+    };
+    let err = client
+        .handle_page(response, Some("client-id"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+    assert!(client.current_warehouse().is_none());
+    assert_eq!(client.last_query_id().as_deref(), Some("server-id"));
+    drop(submission);
+    let owned = client.owned_queries.lock();
+    let target = owned.kill_target("server-id").unwrap();
+    assert_eq!(target.node_id.as_deref(), Some("n1"));
+    assert!(owned.kill_target("client-id").is_none());
+    assert_eq!(owned.is_reading("server-id"), Some(false));
+}
+
 /// Start a query whose first response is held back by `gate`.
 async fn pending_submission(
     server: &MockServer,

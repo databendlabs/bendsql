@@ -853,7 +853,7 @@ impl APIClient {
 
         // process warehouse changed via session settings
         if let Some(settings) = session.settings.as_ref() {
-            if let Some(v) = settings.get("warehouse") {
+            if let Some(v) = settings.get("warehouse").filter(|v| is_header_value(v)) {
                 let mut warehouse = self.warehouse.lock();
                 *warehouse = Some(v.clone());
             }
@@ -1098,13 +1098,17 @@ impl APIClient {
         } else {
             self.decode_response(&body)?
         };
-        // Reject before the ID or session is recorded anywhere.
-        validate_response_headers(&resp)?;
-        if let Some(submitted_id) = submitted_id {
+        // Values that later requests send back are checked here, once. An
+        // invalid one is never recorded, but the valid ones still are, so a
+        // running query keeps a usable ID.
+        let invalid_field = self.invalid_response_field(&resp);
+        let id_valid = is_header_value(&resp.id);
+        let node_id = resp.node_id.clone().filter(|n| is_header_value(n));
+        if let (Some(submitted_id), true) = (submitted_id, id_valid) {
             let outcome = if resp.error.is_none() && resp.next_uri.is_some() {
                 FirstOutcome::Running {
                     query_id: &resp.id,
-                    node_id: resp.node_id.clone(),
+                    node_id: node_id.clone(),
                 }
             } else {
                 FirstOutcome::Finished
@@ -1137,16 +1141,54 @@ impl APIClient {
             }
         }
         self.handle_session(&resp.session).await;
+        // A definitive SQL error wins over a malformed routing field.
         if let Some(err) = &resp.error {
             return Err(self.auth.sanitize_error(Error::QueryFailed(err.clone())));
         }
+        if let Some(field) = invalid_field {
+            if is_first && id_valid {
+                // No `Pages` will be built; the query stays owned.
+                self.owned_queries.lock().result_released(&resp.id);
+            }
+            return Err(invalid_response_field_error(field));
+        }
         if is_first {
             self.handle_warnings(&resp);
-            if let Some(node_id) = &resp.node_id {
-                self.set_last_node_id(node_id.clone());
+            if let Some(node_id) = node_id {
+                self.set_last_node_id(node_id);
             }
         }
         Ok((resp, batches))
+    }
+
+    /// The first query response field that later requests cannot send back:
+    /// the query id, node id or warehouse as a header, or `next_uri` as an
+    /// HTTP(S) URL.
+    fn invalid_response_field(&self, resp: &QueryResponse) -> Option<&'static str> {
+        let warehouse = resp
+            .session
+            .as_ref()
+            .and_then(|session| session.settings.as_ref())
+            .and_then(|settings| settings.get("warehouse"));
+        if !is_header_value(&resp.id) {
+            Some("id")
+        } else if resp.node_id.as_deref().is_some_and(|n| !is_header_value(n)) {
+            Some("node_id")
+        } else if warehouse.is_some_and(|w| !is_header_value(w)) {
+            Some("warehouse")
+        } else if let Some(Err(_)) = resp.next_uri.as_deref().map(|u| self.page_endpoint(u)) {
+            Some("next_uri")
+        } else {
+            None
+        }
+    }
+
+    fn page_endpoint(&self, next_uri: &str) -> std::result::Result<Url, String> {
+        let endpoint = self.endpoint.join(next_uri).map_err(|e| e.to_string())?;
+        if !matches!(endpoint.scheme(), "http" | "https") {
+            return Err(format!("unsupported scheme {}", endpoint.scheme()));
+        }
+        Ok(endpoint)
     }
 
     pub(crate) fn accepts_arrow(&self) -> bool {
@@ -1186,22 +1228,13 @@ impl APIClient {
         pending_password: Option<&SensitiveString>,
     ) -> Result<HttpResponseData> {
         info!("query page: {next_uri}");
-        let endpoint = self.endpoint.join(next_uri).map_err(|e| {
-            Error::Protocol(format!("invalid next_uri from server {next_uri}: {e}"))
-        })?;
-        if !matches!(endpoint.scheme(), "http" | "https") {
-            return Err(Error::Protocol(format!(
-                "invalid next_uri from server {next_uri}: unsupported scheme {}",
-                endpoint.scheme()
-            )));
-        }
-        // The query id comes from the previous response, so an invalid value
-        // is a protocol error rather than a bad argument.
+        // Values from responses were checked when they arrived, so a failure
+        // here comes from a caller of the public page API.
+        let endpoint = self
+            .page_endpoint(next_uri)
+            .map_err(|e| Error::BadArgument(format!("invalid next_uri: {e}")))?;
         let mut headers = self.make_headers(None)?;
-        let query_id_header = HeaderValue::from_str(query_id).map_err(|e| {
-            Error::Protocol(format!("invalid query id from server {query_id:?}: {e}"))
-        })?;
-        headers.insert(HEADER_QUERY_ID, query_id_header);
+        headers.insert(HEADER_QUERY_ID, header_value(HEADER_QUERY_ID, query_id)?);
         if accept_arrow {
             headers.insert(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_ARROW_OR_JSON));
         }
@@ -1388,9 +1421,11 @@ impl APIClient {
             return Err(self.status_body_to_error(response.status, &response.body));
         }
         let resp: QueryResponse = self.decode_response(&response.body)?;
-        validate_response_headers(&resp)?;
         if let Some(err) = resp.error {
             return Err(self.auth.sanitize_error(Error::QueryFailed(err)));
+        }
+        if let Some(field) = self.invalid_response_field(&resp) {
+            return Err(invalid_response_field_error(field));
         }
         Ok(resp)
     }
@@ -1588,11 +1623,13 @@ impl APIClient {
                     Error::Protocol(format!("invalid headers for presigned upload request: {e}"))
                 })?;
         let url = resp.data[0][2].clone().unwrap_or_default();
-        Ok(PresignedResponse {
+        let presigned = PresignedResponse {
             method,
             headers,
             url,
-        })
+        };
+        presigned.validate_from_server()?;
+        Ok(presigned)
     }
 
     pub async fn upload_to_stage(
@@ -1732,9 +1769,16 @@ impl APIClient {
             .with_query_id(query_id));
         }
         // A failed body read means the outcome is unknown; an undecodable
-        // body is a protocol error.
+        // body is a protocol error. The message leaves out the body.
         let body = resp.bytes().await.map_err(Error::from_body)?;
-        self.decode_response(&body)
+        serde_json::from_slice(&body).map_err(|e| {
+            Error::Protocol(format!(
+                "fail to decode streaming load response: {:?} error at line {} column {}",
+                e.classify(),
+                e.line(),
+                e.column()
+            ))
+        })
     }
 
     async fn login(&mut self) -> Result<()> {
@@ -2258,33 +2302,20 @@ fn header_value(name: &str, value: &str) -> Result<HeaderValue> {
         .map_err(|e| Error::BadArgument(format!("invalid value for header {name}: {e}")))
 }
 
-/// The query id, node id and warehouse in a query response are sent back as
-/// headers on later requests. Check them when the response arrives, so an
-/// invalid value is a protocol error and never reaches the client state.
-fn validate_response_headers(resp: &QueryResponse) -> Result<()> {
-    HeaderValue::from_str(&resp.id)
-        .map_err(|e| Error::Protocol(format!("invalid query id from server {:?}: {e}", resp.id)))?;
-    if let Some(node_id) = &resp.node_id {
-        sticky_node_header(node_id)?;
-    }
-    let warehouse = resp
-        .session
-        .as_ref()
-        .and_then(|session| session.settings.as_ref())
-        .and_then(|settings| settings.get("warehouse"));
-    if let Some(warehouse) = warehouse {
-        HeaderValue::from_str(warehouse).map_err(|e| {
-            Error::Protocol(format!("invalid warehouse from server {warehouse:?}: {e}"))
-        })?;
-    }
-    Ok(())
+fn is_header_value(value: &str) -> bool {
+    HeaderValue::from_str(value).is_ok()
 }
 
-/// The node id comes from a server response header, so an invalid value is a
-/// protocol error rather than a bad argument.
+/// The message names the field but not its value, which may echo
+/// credentials.
+fn invalid_response_field_error(field: &str) -> Error {
+    Error::Protocol(format!("invalid {field} in query response"))
+}
+
+/// Node ids reach this point only after `invalid_response_field` accepted
+/// them, or from a caller of the public API.
 fn sticky_node_header(node_id: &str) -> Result<HeaderValue> {
-    HeaderValue::from_str(node_id)
-        .map_err(|e| Error::Protocol(format!("invalid node id from server {node_id:?}: {e}")))
+    header_value(HEADER_STICKY_NODE, node_id)
 }
 
 fn parse_dsn_option<T>(key: &str, value: &str) -> Result<T>

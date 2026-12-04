@@ -59,6 +59,17 @@ looks like a broken server response.
   `BadArgument` instead of `Request` or `IO`.
 - A non-200 response from the object store during a presigned upload or
   download is now `Response { status, .. }` instead of `IO`.
+- The native HTTP client no longer follows redirects, matching Cloud WebAPI.
+  A followed redirect could hide that the first hop already received the
+  request, so a later connect failure was not safe to retry.
+- Query response fields that are sent back on later requests (`id`,
+  `node_id`, session `warehouse`, `next_uri`) are checked when the response
+  arrives. An invalid field is a `Protocol` error that names the field but not
+  its value; a SQL error in the same response is still reported as
+  `QueryFailed`, and a valid query id is still recorded so the query can be
+  killed. Invalid values passed directly to `query_page`,
+  `presign_upload_to_stage` or `presign_download_from_stage` are
+  `BadArgument`.
 - Converting a row into a caller-provided type with `TryFrom<Row>` now fails
   with `Convert` instead of `Parsing`. The result decoders (JSON and Arrow)
   no longer return `Convert` or `IO` for malformed server values, including
