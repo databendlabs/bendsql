@@ -74,7 +74,12 @@ impl Transport {
                     &mut [&cookie].into_iter(),
                     &Url::parse("https://a.com").unwrap(),
                 );
-                builder.cookie_provider(Arc::new(cookies))
+                // Without redirects, a connect failure always means this
+                // request was not sent. A followed redirect would hide that
+                // the first hop already received it.
+                builder
+                    .cookie_provider(Arc::new(cookies))
+                    .redirect(reqwest::redirect::Policy::none())
             }
             Self::CloudWebApi { .. } => builder.redirect(reqwest::redirect::Policy::none()),
         }

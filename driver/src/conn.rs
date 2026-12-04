@@ -136,11 +136,13 @@ pub trait IConnection: Send + Sync {
             row.try_into().map_err(Error::Protocol)?;
         let headers: BTreeMap<String, String> = serde_json::from_str(&headers)
             .map_err(|e| Error::Protocol(format!("invalid headers for presigned request: {e}")))?;
-        Ok(PresignedResponse {
+        let presigned = PresignedResponse {
             method,
             headers,
             url,
-        })
+        };
+        presigned.validate_from_server()?;
+        Ok(presigned)
     }
 
     async fn upload_to_stage(&self, stage: &str, data: Reader, size: u64) -> Result<()>;

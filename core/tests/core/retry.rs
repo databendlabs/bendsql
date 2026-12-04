@@ -378,6 +378,8 @@ async fn password_change_failure_and_other_user_keep_old_credentials() {
                 assert_eq!(req.path, poll_uri);
                 let mut response = password_change_response("Failed", None);
                 response["error"] = json!({"code": 1006, "message": "password rejected"});
+                // A malformed routing field must not hide the rejection.
+                response["node_id"] = json!("bad\nnode");
                 response.to_string()
             }
             2 | 3 => password_change_response("Succeeded", None).to_string(),
