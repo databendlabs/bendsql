@@ -60,6 +60,20 @@ impl Error {
         Error::Protocol(e.to_string())
     }
 
+    /// Used at the result decoders: they only read data sent by the server,
+    /// so a failed conversion or an in-memory read error there means the
+    /// server sent malformed data.
+    pub(crate) fn into_protocol(self) -> Self {
+        match self {
+            Error::Convert(e) => Error::Protocol(match e.message {
+                Some(message) => format!("cannot decode {} as {}: {message}", e.data, e.target),
+                None => format!("cannot decode {} as {}", e.data, e.target),
+            }),
+            Error::IO(msg) => Error::Protocol(msg),
+            other => other,
+        }
+    }
+
     fn formatted_message(&self) -> String {
         match self {
             Error::Protocol(msg) => format!("ProtocolError: {msg}"),
