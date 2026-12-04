@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.35.0 (2026-12-04)
+
 ### Flight SQL removed
 
 - BendSQL, the Rust driver and the Python and Node.js bindings now connect only
