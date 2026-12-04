@@ -116,7 +116,16 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            // `Api` only wraps the client error, so expose its source directly.
+            Error::Api(e) => std::error::Error::source(e),
+            Error::Arrow(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 

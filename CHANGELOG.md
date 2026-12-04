@@ -32,15 +32,22 @@ looks like a broken server response.
   not match its type, an invalid protocol header, a query id, node id or
   warehouse in a query response that cannot be sent back as a header, a
   `next_uri` or presigned URL that is not HTTP(S), a presigned header that is
-  not valid HTTP, or an undecodable streaming load response. This points to a bug or a client/server version mismatch.
-  Messages start with `ProtocolError:` instead of `DecodeError:` or
-  `ParseError:`.
+  not valid HTTP, or an undecodable streaming load response. This points to
+  a bug or a client/server version mismatch. Messages start with
+  `ProtocolError:` instead of `DecodeError:` or `ParseError:`.
 - The driver's `Parsing` and `InvalidResponse` variants have been removed.
   Their errors are now `Protocol` (malformed server data), `BadArgument` or
   `Convert`; match on those instead.
 - An invalid DSN, DSN option value (for example `wait_time_secs=abc`),
   unsupported scheme, local file URL or file pattern is now `BadArgument`
   instead of `Decode` or `Parsing`.
+- `databend_client::Error::Request` is now a struct variant,
+  `Request { message, source }`. `source` keeps the underlying error (usually
+  a `reqwest::Error`), and both `databend_client::Error` and
+  `databend_driver::Error` now return it from `std::error::Error::source()`.
+  Match with `Request { .. }`. The message is unchanged.
+- A `reqwest::Error` raised while building a request (for example an invalid
+  TLS CA file or header value) is now `BadArgument` instead of `Request`.
 - Converting a row into a caller-provided type with `TryFrom<Row>` now fails
   with `Convert` instead of `Parsing`. The result decoders (JSON and Arrow)
   no longer return `Convert` or `IO` for malformed server values, including

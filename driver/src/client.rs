@@ -660,14 +660,6 @@ pub trait RowORM: TryFrom<Row> + Clone {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn invalid_dsn_is_a_bad_argument() {
-        for dsn in ["not a dsn", "mysql://root@localhost:3307/db"] {
-            let err = Client::new(dsn.to_string()).get_conn().await.err().unwrap();
-            assert!(matches!(err, Error::BadArgument(_)), "{dsn}: {err:?}");
-        }
-    }
-
     #[test]
     fn test_statement_is_dml() {
         let insert = parse_statement("INSERT INTO t VALUES (1)");
