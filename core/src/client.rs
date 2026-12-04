@@ -1174,7 +1174,19 @@ impl APIClient {
         let endpoint = self.endpoint.join(next_uri).map_err(|e| {
             Error::Protocol(format!("invalid next_uri from server {next_uri}: {e}"))
         })?;
-        let mut headers = self.make_headers(Some(query_id))?;
+        if !matches!(endpoint.scheme(), "http" | "https") {
+            return Err(Error::Protocol(format!(
+                "invalid next_uri from server {next_uri}: unsupported scheme {}",
+                endpoint.scheme()
+            )));
+        }
+        // The query id comes from the previous response, so an invalid value
+        // is a protocol error rather than a bad argument.
+        let mut headers = self.make_headers(None)?;
+        let query_id_header = HeaderValue::from_str(query_id).map_err(|e| {
+            Error::Protocol(format!("invalid query id from server {query_id:?}: {e}"))
+        })?;
+        headers.insert(HEADER_QUERY_ID, query_id_header);
         if accept_arrow {
             headers.insert(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_ARROW_OR_JSON));
         }
@@ -2367,6 +2379,17 @@ mod test {
             .err()
             .unwrap();
         assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        for (query_id, next_uri) in [
+            ("q\n1", "/v1/query/q1/page/1"),
+            ("qid", "ftp://127.0.0.1:1/v1/query/qid/page/1"),
+        ] {
+            let err = client
+                .query_page(query_id, next_uri, &None)
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(err, Error::Protocol(_)), "{next_uri}: {err:?}");
+        }
         let err = client
             .final_query("qid", bad.as_deref())
             .await
