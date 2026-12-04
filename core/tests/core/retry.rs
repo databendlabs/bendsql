@@ -411,6 +411,40 @@ async fn password_change_failure_and_other_user_keep_old_credentials() {
 }
 
 #[tokio::test]
+async fn confirmed_password_change_survives_invalid_routing_field() {
+    let poll_uri = "/v1/query/query-id/page/1";
+    for on_first_page in [true, false] {
+        let handler: Arc<ResponseHandler> = Arc::new(move |idx, req| {
+            let mut succeeded = password_change_response("Succeeded", None);
+            succeeded["node_id"] = json!("bad\nnode");
+            let (password, body) = match (on_first_page, idx) {
+                (true, 0) => ("old", succeeded),
+                (false, 0) => ("old", password_change_response("Running", Some(poll_uri))),
+                (false, 1) => ("old", succeeded),
+                _ => return (200, "application/json", ok_query_response("1")),
+            };
+            assert_basic_password(req, password);
+            (200, "application/json", body.to_string())
+        });
+        let (port, requests, server) = spawn_test_server(handler);
+        let client = APIClient::new(&password_change_dsn(port), None)
+            .await
+            .unwrap();
+        let result = client
+            .query_all("ALTER USER USER() IDENTIFIED BY 'new'", None)
+            .await;
+        let err = result.err().unwrap();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        // The change was confirmed, so the next statement uses the new password.
+        client.query_all("SELECT 1", None).await.unwrap();
+        let requests = requests.lock().unwrap();
+        assert_basic_password(requests.last().unwrap(), "new");
+        drop(requests);
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn dropping_unconfirmed_password_change_requires_reconnect_before_another_change() {
     let handler: Arc<ResponseHandler> = Arc::new(|idx, req| {
         assert_eq!(idx, 0);

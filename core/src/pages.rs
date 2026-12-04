@@ -126,7 +126,15 @@ impl Pages {
             result_timeout_secs: first_response.result_timeout_secs,
             last_access_time: Arc::new(Mutex::new(Instant::now())),
         };
+        // Settle a confirmed password change before reporting an unrelated
+        // invalid routing field.
         s.handle_password_change_response(&first_response)?;
+        if let Err(error) = s.client.check_response_fields(&first_response) {
+            return Err(match s.password_change.take() {
+                Some(change) => change.finish_error(error),
+                None => error,
+            });
+        }
         s.first_page = Some(Page::from_response(first_response, record_batches));
         Ok(s)
     }
@@ -224,6 +232,15 @@ impl Stream for Pages {
                         self.client.forget_owned_query(&self.query_id);
                     }
                     if let Err(error) = self.handle_password_change_response(&resp) {
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                    if let Err(error) = self.client.check_response_fields(&resp) {
+                        self.next_uri = None;
+                        self.client.unregister_query_for_heartbeat(&self.query_id);
+                        let error = match self.password_change.take() {
+                            Some(change) => change.finish_error(error),
+                            None => error,
+                        };
                         return Poll::Ready(Some(Err(error)));
                     }
                     if resp.data.is_empty() && !self.need_progress {

@@ -845,6 +845,7 @@ impl APIClient {
             None => return,
         };
 
+        let session = without_invalid_warehouse(session.clone());
         // save the updated session state from the server side
         {
             let mut session_state = self.session_state.lock();
@@ -853,7 +854,7 @@ impl APIClient {
 
         // process warehouse changed via session settings
         if let Some(settings) = session.settings.as_ref() {
-            if let Some(v) = settings.get("warehouse").filter(|v| is_header_value(v)) {
+            if let Some(v) = settings.get("warehouse") {
                 let mut warehouse = self.warehouse.lock();
                 *warehouse = Some(v.clone());
             }
@@ -969,6 +970,7 @@ impl APIClient {
         let (response, batches, _) = self
             .submit_query(sql, stage_attachment_config, force_json_body, params, None)
             .await?;
+        self.check_response_fields(&response)?;
         Ok((response, batches))
     }
 
@@ -1098,10 +1100,10 @@ impl APIClient {
         } else {
             self.decode_response(&body)?
         };
-        // Values that later requests send back are checked here, once. An
-        // invalid one is never recorded, but the valid ones still are, so a
-        // running query keeps a usable ID.
-        let invalid_field = self.invalid_response_field(&resp);
+        // Values that later requests send back are recorded only if valid.
+        // The error for an invalid one is raised by the caller through
+        // `check_response_fields`, after the state that depends on this
+        // response (ownership, session, node id, password change) is applied.
         let id_valid = is_header_value(&resp.id);
         let node_id = resp.node_id.clone().filter(|n| is_header_value(n));
         if let (Some(submitted_id), true) = (submitted_id, id_valid) {
@@ -1145,13 +1147,6 @@ impl APIClient {
         if let Some(err) = &resp.error {
             return Err(self.auth.sanitize_error(Error::QueryFailed(err.clone())));
         }
-        if let Some(field) = invalid_field {
-            if is_first && id_valid {
-                // No `Pages` will be built; the query stays owned.
-                self.owned_queries.lock().result_released(&resp.id);
-            }
-            return Err(invalid_response_field_error(field));
-        }
         if is_first {
             self.handle_warnings(&resp);
             if let Some(node_id) = node_id {
@@ -1159,6 +1154,18 @@ impl APIClient {
             }
         }
         Ok((resp, batches))
+    }
+
+    /// Report a query response field that later requests cannot send back.
+    /// The message names the field but not its value, which may echo
+    /// credentials.
+    pub(crate) fn check_response_fields(&self, resp: &QueryResponse) -> Result<()> {
+        match self.invalid_response_field(resp) {
+            Some(field) => Err(Error::Protocol(format!(
+                "invalid {field} in query response"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// The first query response field that later requests cannot send back:
@@ -1201,8 +1208,11 @@ impl APIClient {
         next_uri: &str,
         node_id: &Option<String>,
     ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
-        self.query_page_inner(query_id, next_uri, node_id, self.accepts_arrow(), None)
-            .await
+        let (resp, batches) = self
+            .query_page_inner(query_id, next_uri, node_id, self.accepts_arrow(), None)
+            .await?;
+        self.check_response_fields(&resp)?;
+        Ok((resp, batches))
     }
 
     pub(crate) async fn query_page_inner(
@@ -1424,9 +1434,7 @@ impl APIClient {
         if let Some(err) = resp.error {
             return Err(self.auth.sanitize_error(Error::QueryFailed(err)));
         }
-        if let Some(field) = self.invalid_response_field(&resp) {
-            return Err(invalid_response_field_error(field));
-        }
+        self.check_response_fields(&resp)?;
         Ok(resp)
     }
 
@@ -1754,7 +1762,7 @@ impl APIClient {
                         .map_err(|e| e.to_string())
                 });
             match decoded {
-                Ok(session) => *self.session_state.lock() = session,
+                Ok(session) => *self.session_state.lock() = without_invalid_warehouse(session),
                 Err(e) => {
                     error!("Error decoding session state when loading data: {e}");
                 }
@@ -2306,10 +2314,18 @@ fn is_header_value(value: &str) -> bool {
     HeaderValue::from_str(value).is_ok()
 }
 
-/// The message names the field but not its value, which may echo
-/// credentials.
-fn invalid_response_field_error(field: &str) -> Error {
-    Error::Protocol(format!("invalid {field} in query response"))
+/// Drop a session warehouse that cannot be sent back as a header, so the
+/// rejected value is neither cached nor echoed in later request bodies.
+fn without_invalid_warehouse(mut session: SessionState) -> SessionState {
+    if let Some(settings) = session.settings.as_mut() {
+        if settings
+            .get("warehouse")
+            .is_some_and(|w| !is_header_value(w))
+        {
+            settings.remove("warehouse");
+        }
+    }
+    session
 }
 
 /// Node ids reach this point only after `invalid_response_field` accepted

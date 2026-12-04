@@ -512,21 +512,37 @@ async fn corrupt_arrow_batch_still_records_the_server_query_id() {
 async fn invalid_warehouse_keeps_the_server_query_id() {
     let mut reply = running_reply("server-id");
     reply["session"] = json!({"settings": {"warehouse": "bad\nwh"}});
-    let client = APIClient::default();
+    reply["session"]["txn_state"] = json!("Active");
+    reply["session"]["need_sticky"] = json!(true);
+    let client = Arc::new(APIClient::default());
     let submission = QuerySubmission::new(&client, "client-id".into());
     let response = HttpResponseData {
         status: StatusCode::OK,
         headers: HeaderMap::new(),
         body: Bytes::from(reply.to_string()),
     };
-    let err = client
+    let (resp, batches) = client
         .handle_page(response, Some("client-id"))
         .await
-        .unwrap_err();
-    assert!(matches!(err, Error::Protocol(_)), "{err:?}");
-    assert!(client.current_warehouse().is_none());
-    assert_eq!(client.last_query_id().as_deref(), Some("server-id"));
+        .unwrap();
     drop(submission);
+    let err = Pages::new_for_submission(client.clone(), resp, batches, false, false, None)
+        .err()
+        .unwrap();
+    assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+    // The rejected warehouse is neither cached nor sent back in the session.
+    assert!(client.current_warehouse().is_none());
+    let session = client.session_state();
+    assert!(session
+        .settings
+        .as_ref()
+        .unwrap()
+        .get("warehouse")
+        .is_none());
+    // The valid fields still apply: the transaction stays routed to its node.
+    assert_eq!(session.txn_state.as_deref(), Some("Active"));
+    assert_eq!(client.last_node_id().as_deref(), Some("n1"));
+    assert_eq!(client.last_query_id().as_deref(), Some("server-id"));
     let owned = client.owned_queries.lock();
     let target = owned.kill_target("server-id").unwrap();
     assert_eq!(target.node_id.as_deref(), Some("n1"));
