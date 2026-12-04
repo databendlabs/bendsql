@@ -245,10 +245,10 @@ impl Session {
                         {
                             return Err(err.into());
                         }
-                        databend_driver::Error::Api(databend_client::Error::Request {
-                            ref message,
-                            ..
-                        }) if message.contains("error sending request for url") => {
+                        databend_driver::Error::Api(
+                            databend_client::Error::ConnectFailed { ref message, .. }
+                            | databend_client::Error::OutcomeUnknown { ref message, .. },
+                        ) if message.contains("error sending request for url") => {
                             return Err(err.into());
                         }
                         _ => {}

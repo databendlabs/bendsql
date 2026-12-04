@@ -41,13 +41,24 @@ looks like a broken server response.
 - An invalid DSN, DSN option value (for example `wait_time_secs=abc`),
   unsupported scheme, local file URL or file pattern is now `BadArgument`
   instead of `Decode` or `Parsing`.
-- `databend_client::Error::Request` is now a struct variant,
-  `Request { message, source }`. `source` keeps the underlying error (usually
-  a `reqwest::Error`), and both `databend_client::Error` and
-  `databend_driver::Error` now return it from `std::error::Error::source()`.
-  Match with `Request { .. }`. The message is unchanged.
-- A `reqwest::Error` raised while building a request (for example an invalid
-  TLS CA file or header value) is now `BadArgument` instead of `Request`.
+- `databend_client::Error::Request(String)` is split by whether the request
+  may have reached the server:
+  - `ConnectFailed { message, source }`: the connection could not be
+    established (DNS, TCP, TLS handshake or connect timeout), and no earlier
+    attempt of the same request was sent. Safe to retry.
+  - `OutcomeUnknown { message, source }`: a timeout, dropped connection or
+    failed body read after the request may have been sent. Whether a retry is
+    safe depends on the request kind; a lost password change is reported
+    here too.
+
+  Messages start with `ConnectFailed:` or `OutcomeUnknown:`. `source` keeps the
+  underlying error, and both `databend_client::Error` and
+  `databend_driver::Error` return it from `std::error::Error::source()`.
+- A `reqwest::Error` raised while building a request or the HTTP client, an
+  invalid header value, or an unreadable or invalid `tls_ca_file` is now
+  `BadArgument` instead of `Request` or `IO`.
+- A non-200 response from the object store during a presigned upload or
+  download is now `Response { status, .. }` instead of `IO`.
 - Converting a row into a caller-provided type with `TryFrom<Row>` now fails
   with `Convert` instead of `Parsing`. The result decoders (JSON and Arrow)
   no longer return `Convert` or `IO` for malformed server values, including

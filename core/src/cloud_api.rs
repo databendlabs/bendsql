@@ -111,7 +111,7 @@ impl CloudApiAuth {
 impl Auth for CloudApiAuth {
     fn wrap(&self, builder: RequestBuilder) -> Result<RequestBuilder> {
         let (client, request) = builder.build_split();
-        let mut request = request?;
+        let mut request = request.map_err(Error::from_build)?;
         if request.url().origin() != self.endpoint.origin() {
             return Err(Error::BadArgument(
                 "refusing to send Cloud API credentials to another origin".into(),

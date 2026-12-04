@@ -122,11 +122,20 @@ pub enum Error {
     /// 2. From(std::io::Error)
     IO(String),
 
-    /// Sending the request or reading the response failed, for example a
-    /// connect error, a timeout or a dropped connection. `source` keeps the
-    /// underlying error, such as a `reqwest::Error`, for `Error::source()`.
-    /// The message already includes the source chain.
-    Request {
+    /// The connection could not be established (DNS, TCP, TLS handshake or
+    /// connect timeout), so the request never reached the server and can be
+    /// retried safely. `source` keeps the underlying error for
+    /// `Error::source()`; the message already includes the source chain.
+    ConnectFailed {
+        message: String,
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
+
+    /// The request may have reached the server, but no complete response
+    /// arrived: a timeout, a dropped connection or a failed body read. The
+    /// server may or may not have processed it; whether a retry is safe
+    /// depends on the request kind in `WithContext`.
+    OutcomeUnknown {
         message: String,
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
@@ -238,7 +247,8 @@ impl std::fmt::Display for Error {
         match self {
             Self::Protocol(msg) => write!(f, "ProtocolError: {msg}"),
             Self::BadArgument(msg) => write!(f, "BadArgument: {msg}"),
-            Self::Request { message, .. } => write!(f, "{message}"),
+            Self::ConnectFailed { message, .. } => write!(f, "ConnectFailed: {message}"),
+            Self::OutcomeUnknown { message, .. } => write!(f, "OutcomeUnknown: {message}"),
             Self::Response { msg, status } => write!(f, "ResponseError: ({status}){msg}"),
             Self::IO(msg) => write!(f, "IOError: {msg}"),
             Self::Logic(status_code, ec) => write!(f, "BadRequest:({status_code}){ec}"),
@@ -272,7 +282,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Request { source, .. } => source
+            Self::ConnectFailed { source, .. } | Self::OutcomeUnknown { source, .. } => source
                 .as_deref()
                 .map(|e| e as &(dyn std::error::Error + 'static)),
             Self::WithContext { inner, .. } => inner.source(),
@@ -283,30 +293,40 @@ impl std::error::Error for Error {
 
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
-/// only used in make_headers
-impl From<reqwest::header::InvalidHeaderValue> for Error {
-    fn from(e: reqwest::header::InvalidHeaderValue) -> Self {
-        Error::BadArgument(e.to_string())
+impl Error {
+    /// Building a request or an HTTP client failed. Only values the caller
+    /// supplied reach the builder: server values are validated when the
+    /// response arrives.
+    pub(crate) fn from_build(e: reqwest::Error) -> Self {
+        Error::BadArgument(describe_reqwest_error(&e.without_url()))
     }
-}
 
-/// Builder errors come from values the caller supplied: DSN, TLS CA file,
-/// credentials, SQL or stage names. Values from the server are validated when
-/// the response arrives (query and node ids, warehouse, next_uri, presigned
-/// URLs and headers), so they never reach the request builder.
-impl From<reqwest::Error> for Error {
-    fn from(e: reqwest::Error) -> Self {
+    /// Sending a request failed. `maybe_sent` says whether this or an
+    /// earlier attempt of the same request may have reached the server.
+    pub(crate) fn from_send(e: reqwest::Error, maybe_sent: bool) -> Self {
         let e = e.without_url();
         let message = describe_reqwest_error(&e);
         if e.is_builder() {
             Error::BadArgument(message)
-        } else if e.is_decode() {
-            Error::Protocol(message)
-        } else {
-            Error::Request {
+        } else if e.is_connect() && !maybe_sent {
+            Error::ConnectFailed {
                 message,
                 source: Some(Box::new(e)),
             }
+        } else {
+            Error::OutcomeUnknown {
+                message,
+                source: Some(Box::new(e)),
+            }
+        }
+    }
+
+    /// Reading a response body failed: the request was sent.
+    pub(crate) fn from_body(e: reqwest::Error) -> Self {
+        let e = e.without_url();
+        Error::OutcomeUnknown {
+            message: describe_reqwest_error(&e),
+            source: Some(Box::new(e)),
         }
     }
 }

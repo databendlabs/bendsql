@@ -255,7 +255,7 @@ impl PasswordChange {
             self.may_have_reached_server = false;
         }
         if self.may_have_reached_server {
-            Error::Request {
+            Error::OutcomeUnknown {
                 message: format!("{PASSWORD_CHANGE_UNKNOWN}: {error}"),
                 source: Some(Box::new(error)),
             }
@@ -388,12 +388,11 @@ impl APIClient {
     }
 
     fn with_request_context(
-        reqwest_error: ReqwestError,
+        error: Error,
         request_kind: &RequestKind,
         request: &Request,
         retry_times: Option<u32>,
     ) -> Error {
-        let error: Error = reqwest_error.into();
         let error = error.with_context(request_kind.clone());
         let error = if let Some(retry_times) = retry_times {
             error.with_retry_times(retry_times)
@@ -741,7 +740,11 @@ impl APIClient {
                 cli_builder = cli_builder.add_root_certificate(cert);
             }
         }
-        self.cli = self.transport.configure_client(cli_builder).build()?;
+        self.cli = self
+            .transport
+            .configure_client(cli_builder)
+            .build()
+            .map_err(Error::from_build)?;
         Ok(())
     }
 
@@ -1018,7 +1021,8 @@ impl APIClient {
             .wrap(builder)?
             .headers(headers)
             .timeout(self.page_request_timeout)
-            .build()?;
+            .build()
+            .map_err(Error::from_build)?;
         let response = self
             .query_request_helper_with_replay(
                 request,
@@ -1210,7 +1214,11 @@ impl APIClient {
                 .headers(headers.clone())
                 .timeout(self.page_request_timeout)
         };
-        let request = self.auth.wrap(builder())?.build()?;
+        let request = self
+            .auth
+            .wrap(builder())?
+            .build()
+            .map_err(Error::from_build)?;
         let mut response = self
             .query_request_helper(
                 request,
@@ -1224,7 +1232,10 @@ impl APIClient {
             (response.status, pending_password, self.auth.as_basic())
         {
             if endpoint.origin() == self.endpoint.origin() {
-                let request = auth.wrap_with_password(builder(), password).build()?;
+                let request = auth
+                    .wrap_with_password(builder(), password)
+                    .build()
+                    .map_err(Error::from_build)?;
                 response = self
                     .query_request_helper(request, false, RequestKind::QueryPage)
                     .await?;
@@ -1347,7 +1358,8 @@ impl APIClient {
             .wrap(builder)?
             .headers(headers)
             .timeout(self.page_request_timeout)
-            .build()?;
+            .build()
+            .map_err(Error::from_build)?;
         let response = self
             .query_request_helper_with_replay(request, true, RequestKind::QueryStart, None, false)
             .await?;
@@ -1415,7 +1427,8 @@ impl APIClient {
             let request = builder
                 .headers(headers)
                 .timeout(self.page_request_timeout)
-                .build()?;
+                .build()
+                .map_err(Error::from_build)?;
             let response = self
                 .query_request_helper(request, true, request_kind.clone())
                 .await?;
@@ -1427,11 +1440,18 @@ impl APIClient {
             }
             return Ok(());
         }
-        let resp = builder.headers(headers).send().await?;
+        let resp = builder
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| Error::from_send(e, false))?;
         if resp.status() != 200 {
             return Err(self
                 .auth
-                .sanitize_error(Error::response_error(resp.status(), &resp.bytes().await?))
+                .sanitize_error(Error::response_error(
+                    resp.status(),
+                    &resp.bytes().await.map_err(Error::from_body)?,
+                ))
                 .with_context(request_kind)
                 .with_query_id(query_id));
         }
@@ -1493,16 +1513,22 @@ impl APIClient {
     fn make_headers(&self, query_id: Option<&str>) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         if let Some(tenant) = &self.tenant {
-            headers.insert(HEADER_TENANT, tenant.parse()?);
+            headers.insert(HEADER_TENANT, header_value(HEADER_TENANT, tenant)?);
         }
         let warehouse = self.warehouse.lock().clone();
         if let Some(warehouse) = warehouse {
-            headers.insert(self.transport.warehouse_header(), warehouse.parse()?);
+            headers.insert(
+                self.transport.warehouse_header(),
+                header_value("warehouse", &warehouse)?,
+            );
         }
         let route_hint = self.route_hint.current();
-        headers.insert(HEADER_ROUTE_HINT, route_hint.parse()?);
+        headers.insert(
+            HEADER_ROUTE_HINT,
+            header_value(HEADER_ROUTE_HINT, &route_hint)?,
+        );
         if let Some(query_id) = query_id {
-            headers.insert(HEADER_QUERY_ID, query_id.parse()?);
+            headers.insert(HEADER_QUERY_ID, header_value(HEADER_QUERY_ID, query_id)?);
         }
         Ok(headers)
     }
@@ -1603,17 +1629,28 @@ impl APIClient {
         let location = StageLocation::try_from(stage)?;
         let query_id = self.gen_query_id();
         let mut headers = self.make_headers(Some(&query_id))?;
-        headers.insert(HEADER_STAGE_NAME, location.name.parse()?);
+        headers.insert(
+            HEADER_STAGE_NAME,
+            header_value(HEADER_STAGE_NAME, &location.name)?,
+        );
         let stream = Body::wrap_stream(ReaderStream::new(data));
         let part = Part::stream_with_length(stream, size).file_name(location.path);
         let form = Form::new().part("upload", part);
         let builder = self.auth.wrap(self.cli.put(endpoint))?;
-        let resp = builder.headers(headers).multipart(form).send().await?;
+        let resp = builder
+            .headers(headers)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| Error::from_send(e, false))?;
         let status = resp.status();
         if status != 200 {
-            return Err(Error::response_error(status, &resp.bytes().await?)
-                .with_context(RequestKind::UploadToStage)
-                .with_query_id(query_id));
+            return Err(Error::response_error(
+                status,
+                &resp.bytes().await.map_err(Error::from_body)?,
+            )
+            .with_context(RequestKind::UploadToStage)
+            .with_query_id(query_id));
         }
         Ok(())
     }
@@ -1656,12 +1693,20 @@ impl APIClient {
         let builder = self.auth.wrap(self.cli.put(endpoint))?;
         let query_id = self.gen_query_id();
         let mut headers = self.make_headers(Some(&query_id))?;
-        headers.insert(HEADER_SQL, sql.parse()?);
+        headers.insert(HEADER_SQL, header_value(HEADER_SQL, sql)?);
         let session = serde_json::to_string(&*self.session_state.lock())
             .expect("serialize session state should not fail");
-        headers.insert(HEADER_QUERY_CONTEXT, session.parse()?);
+        headers.insert(
+            HEADER_QUERY_CONTEXT,
+            header_value(HEADER_QUERY_CONTEXT, &session)?,
+        );
         let form = Form::new().part("upload", part);
-        let resp = builder.headers(headers).multipart(form).send().await?;
+        let resp = builder
+            .headers(headers)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| Error::from_send(e, false))?;
         let status = resp.status();
         if let Some(value) = resp.headers().get(HEADER_QUERY_CONTEXT) {
             let decoded = value
@@ -1679,13 +1724,16 @@ impl APIClient {
             }
         };
         if status != 200 {
-            return Err(Error::response_error(status, &resp.bytes().await?)
-                .with_context(RequestKind::StreamingLoad)
-                .with_query_id(query_id));
+            return Err(Error::response_error(
+                status,
+                &resp.bytes().await.map_err(Error::from_body)?,
+            )
+            .with_context(RequestKind::StreamingLoad)
+            .with_query_id(query_id));
         }
-        // A failed body read stays a request error; an undecodable body is
-        // a protocol error.
-        let body = resp.bytes().await?;
+        // A failed body read means the outcome is unknown; an undecodable
+        // body is a protocol error.
+        let body = resp.bytes().await.map_err(Error::from_body)?;
         self.decode_response(&body)
     }
 
@@ -1707,7 +1755,8 @@ impl APIClient {
             .wrap(builder)?
             .headers(headers)
             .timeout(self.connect_timeout.saturating_add(Duration::from_secs(10)))
-            .build()?;
+            .build()
+            .map_err(Error::from_build)?;
         let response = self
             .query_request_helper(request, true, RequestKind::Login)
             .await?;
@@ -1786,7 +1835,11 @@ impl APIClient {
         } else {
             builder
         };
-        let request = self.auth.wrap(builder)?.build()?;
+        let request = self
+            .auth
+            .wrap(builder)?
+            .build()
+            .map_err(Error::from_build)?;
         let response = self
             .query_request_helper(request, true, RequestKind::Heartbeat)
             .await?;
@@ -1842,7 +1895,11 @@ impl APIClient {
         } else {
             builder
         };
-        let mut req = self.auth.wrap(builder)?.build()?;
+        let mut req = self
+            .auth
+            .wrap(builder)?
+            .build()
+            .map_err(Error::from_build)?;
         // Logout uses the existing direct-send close path rather than the query
         // helper, so attach the current opaque Cloud session explicitly.
         self.transport.prepare_request(&mut req, &self.endpoint)?;
@@ -1887,6 +1944,9 @@ impl APIClient {
         let mut retries = 0;
         let max_retries = self.retry_count;
         let retry_delay = Duration::from_secs(self.retry_delay_secs);
+        // Whether an earlier attempt of this request may have reached the
+        // server; a final connect failure then does not make it safe.
+        let mut maybe_sent = false;
 
         loop {
             // Use the latest Cloud session header on retries, even if the
@@ -1899,19 +1959,24 @@ impl APIClient {
                 .map(QuerySubmission::begin_attempt)
                 .unwrap_or(false);
             let response = match self.cli.execute(req).await {
-                Ok(response) => response,
+                Ok(response) => {
+                    maybe_sent = true;
+                    response
+                }
                 Err(err) => {
                     if err.is_connect() {
                         if let Some(state) = submission.as_mut() {
                             state.attempt_not_sent(previously_may_have_reached_server);
                         }
+                    } else {
+                        maybe_sent = true;
                     }
                     if let Some(reason) = Self::retry_reason_for_reqwest(&err)
                         .filter(|_| allow_replay || err.is_connect())
                     {
                         if retries >= max_retries.saturating_sub(1) {
                             return Err(Self::with_request_context(
-                                err,
+                                Error::from_send(err, maybe_sent),
                                 &request_kind,
                                 &request,
                                 Some(retries),
@@ -1931,7 +1996,7 @@ impl APIClient {
                         continue;
                     }
                     return Err(Self::with_request_context(
-                        err,
+                        Error::from_send(err, maybe_sent),
                         &request_kind,
                         &request,
                         Some(retries),
@@ -1953,7 +2018,7 @@ impl APIClient {
                     {
                         if retries >= max_retries.saturating_sub(1) {
                             return Err(Self::with_request_context(
-                                err,
+                                Error::from_body(err),
                                 &request_kind,
                                 &request,
                                 Some(retries),
@@ -1973,7 +2038,7 @@ impl APIClient {
                         continue;
                     }
                     return Err(Self::with_request_context(
-                        err,
+                        Error::from_body(err),
                         &request_kind,
                         &request,
                         Some(retries),
@@ -2008,7 +2073,11 @@ impl APIClient {
                 retries += 1;
                 request.headers_mut().remove(reqwest::header::AUTHORIZATION);
                 let builder = RequestBuilder::from_parts(self.cli.clone(), request);
-                request = self.auth.wrap(builder)?.build()?;
+                request = self
+                    .auth
+                    .wrap(builder)?
+                    .build()
+                    .map_err(Error::from_build)?;
                 warn!(
                     "retry {}/{} for {} due to: authentication token reloaded, retrying after {} seconds",
                     retries,
@@ -2180,6 +2249,13 @@ fn sql_string_literal(value: &str) -> Result<String> {
         "'{}'",
         value.replace('\\', "\\\\").replace('\'', "''")
     ))
+}
+
+/// Header values built from what the caller supplied: DSN, SQL, stage
+/// names or ids generated by the client.
+fn header_value(name: &str, value: &str) -> Result<HeaderValue> {
+    HeaderValue::from_str(value)
+        .map_err(|e| Error::BadArgument(format!("invalid value for header {name}: {e}")))
 }
 
 /// The query id, node id and warehouse in a query response are sent back as
@@ -2444,7 +2520,8 @@ mod test {
         let request = client
             .auth
             .wrap(client.cli.get(client.endpoint.join("v1/query").unwrap()))?
-            .build()?;
+            .build()
+            .map_err(Error::from_build)?;
         assert_eq!(
             request
                 .headers()
