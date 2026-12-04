@@ -30,8 +30,8 @@ looks like a broken server response.
   (renamed from `Decode`): the server sent data the client cannot understand,
   such as invalid JSON or Arrow, a malformed type, a result value that does
   not match its type, an invalid protocol header (including a sticky node id
-  reused on page and final requests), or a presigned URL or header that is
-  not valid HTTP. This points to a bug or a client/server version mismatch.
+  or query id reused on page and final requests), a `next_uri` that is not an
+  HTTP(S) URL, or a presigned URL or header that is not valid HTTP. This points to a bug or a client/server version mismatch.
   Messages start with `ProtocolError:` instead of `DecodeError:` or
   `ParseError:`.
 - The driver's `Parsing` and `InvalidResponse` variants have been removed.
