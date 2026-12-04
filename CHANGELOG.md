@@ -29,9 +29,10 @@ looks like a broken server response.
 - New `Protocol` variant (driver) and `databend_client::Error::Protocol`
   (renamed from `Decode`): the server sent data the client cannot understand,
   such as invalid JSON or Arrow, a malformed type, a result value that does
-  not match its type, an invalid protocol header (including a sticky node id
-  or query id reused on page and final requests), a `next_uri` that is not an
-  HTTP(S) URL, or a presigned URL or header that is not valid HTTP. This points to a bug or a client/server version mismatch.
+  not match its type, an invalid protocol header, a query id, node id or
+  warehouse in a query response that cannot be sent back as a header, a
+  `next_uri` or presigned URL that is not HTTP(S), a presigned header that is
+  not valid HTTP, or an undecodable streaming load response. This points to a bug or a client/server version mismatch.
   Messages start with `ProtocolError:` instead of `DecodeError:` or
   `ParseError:`.
 - The driver's `Parsing` and `InvalidResponse` variants have been removed.

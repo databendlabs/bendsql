@@ -48,6 +48,12 @@ pub struct PresignedResponse {
 fn parse_presigned(presigned: &PresignedResponse) -> Result<(Url, HeaderMap)> {
     let url = Url::parse(&presigned.url)
         .map_err(|e| Error::Protocol(format!("invalid presigned url from server: {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(Error::Protocol(format!(
+            "invalid presigned url from server: unsupported scheme {}",
+            url.scheme()
+        )));
+    }
     let mut headers = HeaderMap::new();
     for (k, v) in &presigned.headers {
         let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
@@ -136,6 +142,7 @@ mod tests {
         let ok = "https://s3.example.com/bucket/key?sig=1";
         for p in [
             presigned("not a url", &[]),
+            presigned("ftp://host/key", &[]),
             presigned(ok, &[("bad name", "v")]),
             presigned(ok, &[("host", "bad\nvalue")]),
         ] {
