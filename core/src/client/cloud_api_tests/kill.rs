@@ -550,6 +550,47 @@ async fn invalid_warehouse_keeps_the_server_query_id() {
     assert_eq!(owned.is_reading("server-id"), Some(false));
 }
 
+#[tokio::test]
+async fn late_response_does_not_lift_the_invalid_sticky_node_guard() {
+    let client = APIClient::default();
+    let response = |reply: Value| HttpResponseData {
+        status: StatusCode::OK,
+        headers: HeaderMap::new(),
+        body: Bytes::from(reply.to_string()),
+    };
+    // BEGIN starts a sticky transaction but names an invalid node.
+    let mut begin = query_reply();
+    begin["id"] = json!("begin");
+    begin["node_id"] = json!("bad\nnode");
+    begin["session"] = json!({"txn_state": "Active", "need_sticky": true});
+    begin["next_uri"] = Value::Null;
+    let submission = QuerySubmission::new(&client, "begin".into());
+    client
+        .handle_page(response(begin), Some("begin"))
+        .await
+        .unwrap();
+    drop(submission);
+    // An earlier SELECT answers late with the old node and no session.
+    let mut late = query_reply();
+    late["id"] = json!("select");
+    late["node_id"] = json!("old-node");
+    late["session"] = Value::Null;
+    late["next_uri"] = Value::Null;
+    let submission = QuerySubmission::new(&client, "select".into());
+    client
+        .handle_page(response(late), Some("select"))
+        .await
+        .unwrap();
+    drop(submission);
+    // The next statement fails before anything is sent to the old node.
+    let err = client
+        .start_query_inner("SELECT 2", None, false, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+    assert!(err.to_string().contains("reconnect"), "{err}");
+}
+
 /// Start a query whose first response is held back by `gate`.
 async fn pending_submission(
     server: &MockServer,

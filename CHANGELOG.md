@@ -76,7 +76,8 @@ looks like a broken server response.
   later page is rejected this way, the server result is still released with
   `/final`. After the server sends an invalid node id, sticky requests fail
   locally with a `Protocol` error asking to reconnect, instead of being routed
-  to the previous node. Invalid values passed directly to `query_page`,
+  to the previous node. A later node id, such as a late response to an earlier
+  query, does not lift this. Invalid values passed directly to `query_page`,
   `presign_upload_to_stage` or `presign_download_from_stage` are
   `BadArgument`.
 - Converting a row into a caller-provided type with `TryFrom<Row>` now fails

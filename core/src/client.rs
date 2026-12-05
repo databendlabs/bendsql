@@ -315,7 +315,9 @@ pub struct APIClient {
     presign: Mutex<PresignMode>,
     last_node_id: Mutex<Option<String>>,
     /// The server sent an invalid node id. A sticky session can then no
-    /// longer be routed to its node, so sticky requests fail locally.
+    /// longer be routed to its node, so sticky requests fail locally until the
+    /// caller reconnects. A later node id cannot clear this: a late response
+    /// to an earlier query may carry the node of a previous transaction.
     sticky_node_invalid: AtomicBool,
     last_query_id: Mutex<LastQueryId>,
     owned_queries: Mutex<OwnedQueries>,
@@ -866,7 +868,6 @@ impl APIClient {
 
     pub fn set_last_node_id(&self, node_id: String) {
         *self.last_node_id.lock() = Some(node_id);
-        self.sticky_node_invalid.store(false, Ordering::Relaxed);
     }
 
     /// The sticky node header for this session. Never falls back to an older
@@ -919,19 +920,26 @@ impl APIClient {
     }
 
     pub fn finalize_query(self: &Arc<Self>, query_id: &str) {
-        let mut mgr = self.queries_need_heartbeat.lock();
-        if let Some(state) = mgr.remove(query_id) {
-            let self_cloned = self.clone();
-            let query_id = query_id.to_owned();
-            GLOBAL_RUNTIME.spawn(async move {
-                if let Err(e) = self_cloned
-                    .end_query(&query_id, false, Some(state.node_id.as_str()))
-                    .await
-                {
-                    error!("failed to final query {query_id}: {e}");
-                }
-            });
+        let state = self.queries_need_heartbeat.lock().remove(query_id);
+        if let Some(state) = state {
+            self.final_query_in_background(query_id, Some(state.node_id));
         }
+    }
+
+    /// Release a server result without waiting, whether or not the query was
+    /// registered for heartbeats.
+    pub(crate) fn final_query_in_background(
+        self: &Arc<Self>,
+        query_id: &str,
+        node_id: Option<String>,
+    ) {
+        let client = self.clone();
+        let query_id = query_id.to_owned();
+        GLOBAL_RUNTIME.spawn(async move {
+            if let Err(e) = client.end_query(&query_id, false, node_id.as_deref()).await {
+                error!("failed to final query {query_id}: {e}");
+            }
+        });
     }
 
     async fn start_query_pages(
