@@ -41,22 +41,44 @@ impl ConvertError {
 
 #[derive(Debug)]
 pub enum Error {
-    Parsing(String),
+    /// The server sent data the client cannot understand, such as a result
+    /// value that does not match its declared type. This points to a bug or a
+    /// client/server version mismatch, not to bad user input.
+    Protocol(String),
     IO(String),
+    /// The caller passed an invalid argument, such as a malformed DSN,
+    /// file path or pattern.
     BadArgument(String),
-    InvalidResponse(String),
     Api(databend_client::Error),
     Arrow(arrow_schema::ArrowError),
     Convert(ConvertError),
 }
 
 impl Error {
+    /// Wraps an error raised while decoding data the server sent.
+    pub(crate) fn protocol(e: impl std::fmt::Display) -> Self {
+        Error::Protocol(e.to_string())
+    }
+
+    /// Used at the result decoders: they only read data sent by the server,
+    /// so a failed conversion or an in-memory read error there means the
+    /// server sent malformed data.
+    pub(crate) fn into_protocol(self) -> Self {
+        match self {
+            Error::Convert(e) => Error::Protocol(match e.message {
+                Some(message) => format!("cannot decode {} as {}: {message}", e.data, e.target),
+                None => format!("cannot decode {} as {}", e.data, e.target),
+            }),
+            Error::IO(msg) => Error::Protocol(msg),
+            other => other,
+        }
+    }
+
     fn formatted_message(&self) -> String {
         match self {
-            Error::Parsing(msg) => format!("ParseError: {msg}"),
+            Error::Protocol(msg) => format!("ProtocolError: {msg}"),
             Error::IO(msg) => format!("IOError: {msg}"),
             Error::BadArgument(msg) => format!("BadArgument: {msg}"),
-            Error::InvalidResponse(msg) => format!("ResponseError: {msg}"),
             Error::Arrow(e) => {
                 let msg = match e {
                     arrow_schema::ArrowError::IoError(msg, _) => {
@@ -94,39 +116,18 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            // `Api` only wraps the client error, so expose its source directly.
+            Error::Api(e) => std::error::Error::source(e),
+            Error::Arrow(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 pub type Result<T, E = Error> = core::result::Result<T, E>;
-
-impl From<url::ParseError> for Error {
-    fn from(e: url::ParseError) -> Self {
-        Error::Parsing(e.to_string())
-    }
-}
-
-impl From<std::num::ParseIntError> for Error {
-    fn from(e: std::num::ParseIntError) -> Self {
-        Error::Parsing(e.to_string())
-    }
-}
-
-impl From<std::str::ParseBoolError> for Error {
-    fn from(e: std::str::ParseBoolError) -> Self {
-        Error::Parsing(e.to_string())
-    }
-}
-
-impl From<std::num::ParseFloatError> for Error {
-    fn from(e: std::num::ParseFloatError) -> Self {
-        Error::Parsing(e.to_string())
-    }
-}
-
-impl From<chrono::ParseError> for Error {
-    fn from(e: chrono::ParseError) -> Self {
-        Error::Parsing(e.to_string())
-    }
-}
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
@@ -140,39 +141,9 @@ impl From<glob::GlobError> for Error {
     }
 }
 
-impl From<glob::PatternError> for Error {
-    fn from(e: glob::PatternError) -> Self {
-        Error::Parsing(e.to_string())
-    }
-}
-
 impl From<arrow_schema::ArrowError> for Error {
     fn from(e: arrow_schema::ArrowError) -> Self {
         Error::Arrow(e)
-    }
-}
-
-impl From<std::str::Utf8Error> for Error {
-    fn from(e: std::str::Utf8Error) -> Self {
-        Error::Parsing(e.to_string())
-    }
-}
-
-impl From<std::string::FromUtf8Error> for Error {
-    fn from(e: std::string::FromUtf8Error) -> Self {
-        Error::Parsing(e.to_string())
-    }
-}
-
-impl From<serde_json::Error> for Error {
-    fn from(e: serde_json::Error) -> Self {
-        Error::Parsing(e.to_string())
-    }
-}
-
-impl From<hex::FromHexError> for Error {
-    fn from(e: hex::FromHexError) -> Self {
-        Error::Parsing(e.to_string())
     }
 }
 

@@ -255,7 +255,10 @@ impl PasswordChange {
             self.may_have_reached_server = false;
         }
         if self.may_have_reached_server {
-            Error::Request(format!("{PASSWORD_CHANGE_UNKNOWN}: {error}"))
+            Error::OutcomeUnknown {
+                message: format!("{PASSWORD_CHANGE_UNKNOWN}: {error}"),
+                source: Some(Box::new(error)),
+            }
         } else {
             error
         }
@@ -311,6 +314,11 @@ pub struct APIClient {
 
     presign: Mutex<PresignMode>,
     last_node_id: Mutex<Option<String>>,
+    /// The server sent an invalid node id. A sticky session can then no
+    /// longer be routed to its node, so sticky requests fail locally until the
+    /// caller reconnects. A later node id cannot clear this: a late response
+    /// to an earlier query may carry the node of a previous transaction.
+    sticky_node_invalid: AtomicBool,
     last_query_id: Mutex<LastQueryId>,
     owned_queries: Mutex<OwnedQueries>,
 
@@ -329,6 +337,13 @@ impl Drop for APIClient {
 }
 
 impl APIClient {
+    /// Builds a request URL from the endpoint parsed out of the DSN.
+    fn join_endpoint(&self, path: &str) -> Result<Url> {
+        self.endpoint
+            .join(path)
+            .map_err(|e| Error::BadArgument(format!("invalid endpoint URL for {path}: {e}")))
+    }
+
     fn has_transient_io_source(mut source: Option<&(dyn StdError + 'static)>) -> bool {
         while let Some(err) = source {
             if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
@@ -378,12 +393,11 @@ impl APIClient {
     }
 
     fn with_request_context(
-        reqwest_error: ReqwestError,
+        error: Error,
         request_kind: &RequestKind,
         request: &Request,
         retry_times: Option<u32>,
     ) -> Error {
-        let error: Error = reqwest_error.into();
         let error = error.with_context(request_kind.clone());
         let error = if let Some(retry_times) = retry_times {
             error.with_retry_times(retry_times)
@@ -448,7 +462,7 @@ impl APIClient {
     }
 
     async fn from_dsn(dsn: &str) -> Result<Self> {
-        let u = Url::parse(dsn)?;
+        let u = Url::parse(dsn).map_err(|e| Error::BadArgument(format!("invalid DSN: {e}")))?;
         let mut client = Self::default();
         if let Some(host) = u.host_str() {
             client.host = host.to_string();
@@ -506,7 +520,9 @@ impl APIClient {
         let username = u.username().to_string();
         if org.is_none() && !username.is_empty() {
             let password = u.password().unwrap_or_default();
-            let password = percent_decode_str(password).decode_utf8()?;
+            let password = percent_decode_str(password)
+                .decode_utf8()
+                .map_err(|e| Error::BadArgument(format!("invalid password in DSN: {e}")))?;
             client.auth = Arc::new(BasicAuth::new(&username, password));
         }
 
@@ -524,18 +540,21 @@ impl APIClient {
         for (k, v) in u.query_pairs() {
             match k.as_ref() {
                 "wait_time_secs" => {
-                    client.wait_time_secs = Some(v.parse()?);
+                    client.wait_time_secs = Some(parse_dsn_option("wait_time_secs", &v)?);
                 }
                 "max_rows_in_buffer" => {
-                    client.max_rows_in_buffer = Some(v.parse()?);
+                    client.max_rows_in_buffer = Some(parse_dsn_option("max_rows_in_buffer", &v)?);
                 }
                 "max_rows_per_page" => {
-                    client.max_rows_per_page = Some(v.parse()?);
+                    client.max_rows_per_page = Some(parse_dsn_option("max_rows_per_page", &v)?);
                 }
-                "connect_timeout" => client.connect_timeout = Duration::from_secs(v.parse()?),
+                "connect_timeout" => {
+                    client.connect_timeout =
+                        Duration::from_secs(parse_dsn_option("connect_timeout", &v)?)
+                }
                 "page_request_timeout_secs" => {
                     client.page_request_timeout = {
-                        let secs: u64 = v.parse()?;
+                        let secs: u64 = parse_dsn_option("page_request_timeout_secs", &v)?;
                         Duration::from_secs(secs)
                     };
                 }
@@ -629,10 +648,10 @@ impl APIClient {
                     }
                 }
                 "retry_count" => {
-                    client.retry_count = v.parse()?;
+                    client.retry_count = parse_dsn_option("retry_count", &v)?;
                 }
                 "retry_delay_secs" => {
-                    client.retry_delay_secs = v.parse()?;
+                    client.retry_delay_secs = parse_dsn_option("retry_delay_secs", &v)?;
                 }
                 _ => {
                     session_state.set(k, v);
@@ -661,7 +680,8 @@ impl APIClient {
             },
         };
         client.scheme = scheme.to_string();
-        client.endpoint = Url::parse(&format!("{}://{}:{}", scheme, client.host, client.port))?;
+        client.endpoint = Url::parse(&format!("{}://{}:{}", scheme, client.host, client.port))
+            .map_err(|e| Error::BadArgument(format!("invalid host or port in DSN: {e}")))?;
         client.session_state = Mutex::new(session_state);
         if let Some(token) = cloud_token {
             if u.scheme() == "databend+http" {
@@ -714,12 +734,22 @@ impl APIClient {
         #[cfg(any(feature = "rustls", feature = "native-tls"))]
         if self.scheme == "https" {
             if let Some(ref ca_file) = self.tls_ca_file {
-                let cert_pem = tokio::fs::read(ca_file).await?;
-                let cert = reqwest::Certificate::from_pem(&cert_pem)?;
+                // tls_ca_file comes from the DSN, so a missing or invalid file
+                // is a bad argument.
+                let cert_pem = tokio::fs::read(ca_file).await.map_err(|e| {
+                    Error::BadArgument(format!("cannot read tls_ca_file {ca_file}: {e}"))
+                })?;
+                let cert = reqwest::Certificate::from_pem(&cert_pem).map_err(|e| {
+                    Error::BadArgument(format!("invalid certificate in tls_ca_file {ca_file}: {e}"))
+                })?;
                 cli_builder = cli_builder.add_root_certificate(cert);
             }
         }
-        self.cli = self.transport.configure_client(cli_builder).build()?;
+        self.cli = self
+            .transport
+            .configure_client(cli_builder)
+            .build()
+            .map_err(Error::from_build)?;
         Ok(())
     }
 
@@ -820,6 +850,7 @@ impl APIClient {
             None => return,
         };
 
+        let session = without_invalid_warehouse(session.clone());
         // save the updated session state from the server side
         {
             let mut session_state = self.session_state.lock();
@@ -836,7 +867,21 @@ impl APIClient {
     }
 
     pub fn set_last_node_id(&self, node_id: String) {
-        *self.last_node_id.lock() = Some(node_id)
+        *self.last_node_id.lock() = Some(node_id);
+    }
+
+    /// The sticky node header for this session. Never falls back to an older
+    /// node after the server sent an invalid one.
+    fn sticky_node(&self) -> Result<Option<HeaderValue>> {
+        if self.sticky_node_invalid.load(Ordering::Relaxed) {
+            return Err(Error::Protocol(
+                "the server sent an invalid node id for a sticky session; reconnect to continue"
+                    .to_string(),
+            ));
+        }
+        self.last_node_id()
+            .map(|node_id| sticky_node_header(&node_id))
+            .transpose()
     }
 
     pub fn set_last_query_id(&self, query_id: Option<String>) {
@@ -875,19 +920,26 @@ impl APIClient {
     }
 
     pub fn finalize_query(self: &Arc<Self>, query_id: &str) {
-        let mut mgr = self.queries_need_heartbeat.lock();
-        if let Some(state) = mgr.remove(query_id) {
-            let self_cloned = self.clone();
-            let query_id = query_id.to_owned();
-            GLOBAL_RUNTIME.spawn(async move {
-                if let Err(e) = self_cloned
-                    .end_query(&query_id, false, Some(state.node_id.as_str()))
-                    .await
-                {
-                    error!("failed to final query {query_id}: {e}");
-                }
-            });
+        let state = self.queries_need_heartbeat.lock().remove(query_id);
+        if let Some(state) = state {
+            self.final_query_in_background(query_id, Some(state.node_id));
         }
+    }
+
+    /// Release a server result without waiting, whether or not the query was
+    /// registered for heartbeats.
+    pub(crate) fn final_query_in_background(
+        self: &Arc<Self>,
+        query_id: &str,
+        node_id: Option<String>,
+    ) {
+        let client = self.clone();
+        let query_id = query_id.to_owned();
+        GLOBAL_RUNTIME.spawn(async move {
+            if let Err(e) = client.end_query(&query_id, false, node_id.as_deref()).await {
+                error!("failed to final query {query_id}: {e}");
+            }
+        });
     }
 
     async fn start_query_pages(
@@ -944,6 +996,7 @@ impl APIClient {
         let (response, batches, _) = self
             .submit_query(sql, stage_attachment_config, force_json_body, params, None)
             .await?;
+        self.check_response_fields(&response)?;
         Ok((response, batches))
     }
 
@@ -960,7 +1013,7 @@ impl APIClient {
         if !self.in_active_transaction() {
             self.route_hint.next();
         }
-        let endpoint = self.endpoint.join("v1/query")?;
+        let endpoint = self.join_endpoint("v1/query")?;
 
         // body
         let session_state = self.session_state();
@@ -986,8 +1039,8 @@ impl APIClient {
         }
 
         if need_sticky {
-            if let Some(node_id) = self.last_node_id() {
-                headers.insert(HEADER_STICKY_NODE, node_id.parse()?);
+            if let Some(node) = self.sticky_node()? {
+                headers.insert(HEADER_STICKY_NODE, node);
             }
         }
         let builder = self.cli.post(endpoint).json(&req);
@@ -996,7 +1049,8 @@ impl APIClient {
             .wrap(builder)?
             .headers(headers)
             .timeout(self.page_request_timeout)
-            .build()?;
+            .build()
+            .map_err(Error::from_build)?;
         let response = self
             .query_request_helper_with_replay(
                 request,
@@ -1061,9 +1115,9 @@ impl APIClient {
             }
             let cursor = std::io::Cursor::new(body.as_ref());
             let stream = StreamReader::try_new(cursor, None)
-                .map_err(|e| Error::Decode(format!("failed to decode arrow stream: {e}")))?;
+                .map_err(|e| Error::Protocol(format!("failed to decode arrow stream: {e}")))?;
             let Some(json_resp) = stream.schema().metadata.get("response_header").cloned() else {
-                return Err(Error::Decode(
+                return Err(Error::Protocol(
                     "missing response_header metadata in arrow payload".to_string(),
                 ));
             };
@@ -1072,11 +1126,17 @@ impl APIClient {
         } else {
             self.decode_response(&body)?
         };
-        if let Some(submitted_id) = submitted_id {
+        // Values that later requests send back are recorded only if valid.
+        // The error for an invalid one is raised by the caller through
+        // `check_response_fields`, after the state that depends on this
+        // response (ownership, session, node id, password change) is applied.
+        let id_valid = is_header_value(&resp.id);
+        let node_id = resp.node_id.clone().filter(|n| is_header_value(n));
+        if let (Some(submitted_id), true) = (submitted_id, id_valid) {
             let outcome = if resp.error.is_none() && resp.next_uri.is_some() {
                 FirstOutcome::Running {
                     query_id: &resp.id,
-                    node_id: resp.node_id.clone(),
+                    node_id: node_id.clone(),
                 }
             } else {
                 FirstOutcome::Finished
@@ -1101,22 +1161,86 @@ impl APIClient {
                             // stays owned since it may still run.
                             self.owned_queries.lock().result_released(&resp.id);
                         }
-                        return Err(Error::Decode(format!("failed to decode arrow batch: {e}")));
+                        return Err(Error::Protocol(format!(
+                            "failed to decode arrow batch: {e}"
+                        )));
                     }
                 }
             }
         }
+        if is_first && resp.node_id.is_some() && node_id.is_none() {
+            // Do not keep routing this session to the previous node. Set this
+            // before the new session is published: a request that reads the
+            // new session under its lock then always sees the guard.
+            self.sticky_node_invalid.store(true, Ordering::Relaxed);
+        }
+        if is_first && resp.error.is_none() {
+            // Likewise publish a valid new node before the session that needs
+            // it, so no request pairs the new transaction with the old node.
+            if let Some(node_id) = &node_id {
+                self.set_last_node_id(node_id.clone());
+            }
+        }
         self.handle_session(&resp.session).await;
+        // A definitive SQL error wins over a malformed routing field.
         if let Some(err) = &resp.error {
             return Err(self.auth.sanitize_error(Error::QueryFailed(err.clone())));
         }
         if is_first {
             self.handle_warnings(&resp);
-            if let Some(node_id) = &resp.node_id {
-                self.set_last_node_id(node_id.clone());
-            }
         }
         Ok((resp, batches))
+    }
+
+    /// Report a query response field that later requests cannot send back.
+    /// The message names the field but not its value, which may echo
+    /// credentials.
+    pub(crate) fn check_response_fields(&self, resp: &QueryResponse) -> Result<()> {
+        self.check_fields(resp, true)
+    }
+
+    fn check_fields(&self, resp: &QueryResponse, uses_session: bool) -> Result<()> {
+        match self.invalid_response_field(resp, uses_session) {
+            Some(field) => Err(Error::Protocol(format!(
+                "invalid {field} in query response"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The first query response field that later requests cannot send back:
+    /// the query id, node id or warehouse as a header, or `next_uri` as an
+    /// HTTP(S) URL. The warehouse matters only if the response session is
+    /// applied.
+    fn invalid_response_field(
+        &self,
+        resp: &QueryResponse,
+        uses_session: bool,
+    ) -> Option<&'static str> {
+        let warehouse = resp
+            .session
+            .as_ref()
+            .and_then(|session| session.settings.as_ref())
+            .and_then(|settings| settings.get("warehouse"));
+        if !is_header_value(&resp.id) {
+            Some("id")
+        } else if resp.node_id.as_deref().is_some_and(|n| !is_header_value(n)) {
+            Some("node_id")
+        } else if uses_session && warehouse.is_some_and(|w| !is_header_value(w)) {
+            Some("warehouse")
+        } else if let Some(Err(_)) = resp.next_uri.as_deref().map(|u| self.page_endpoint(u)) {
+            Some("next_uri")
+        } else {
+            None
+        }
+    }
+
+    fn page_endpoint(&self, next_uri: &str) -> std::result::Result<Url, String> {
+        let endpoint = self.endpoint.join(next_uri).map_err(|e| e.to_string())?;
+        if !matches!(endpoint.scheme(), "http" | "https") {
+            return Err(format!("unsupported scheme {}", endpoint.scheme()));
+        }
+        Ok(endpoint)
     }
 
     pub(crate) fn accepts_arrow(&self) -> bool {
@@ -1129,8 +1253,11 @@ impl APIClient {
         next_uri: &str,
         node_id: &Option<String>,
     ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
-        self.query_page_inner(query_id, next_uri, node_id, self.accepts_arrow(), None)
-            .await
+        let (resp, batches) = self
+            .query_page_inner(query_id, next_uri, node_id, self.accepts_arrow(), None)
+            .await?;
+        self.check_response_fields(&resp)?;
+        Ok((resp, batches))
     }
 
     pub(crate) async fn query_page_inner(
@@ -1156,23 +1283,30 @@ impl APIClient {
         pending_password: Option<&SensitiveString>,
     ) -> Result<HttpResponseData> {
         info!("query page: {next_uri}");
-        let endpoint = self.endpoint.join(next_uri)?;
-        let mut headers = self.make_headers(Some(query_id))?;
+        // Values from responses were checked when they arrived, so a failure
+        // here comes from a caller of the public page API.
+        let endpoint = self
+            .page_endpoint(next_uri)
+            .map_err(|e| Error::BadArgument(format!("invalid next_uri: {e}")))?;
+        let mut headers = self.make_headers(None)?;
+        headers.insert(HEADER_QUERY_ID, header_value(HEADER_QUERY_ID, query_id)?);
         if accept_arrow {
             headers.insert(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_ARROW_OR_JSON));
         }
+        if let Some(node_id) = node_id {
+            headers.insert(HEADER_STICKY_NODE, sticky_node_header(node_id)?);
+        }
         let builder = || {
-            let mut builder = self
-                .cli
+            self.cli
                 .get(endpoint.clone())
                 .headers(headers.clone())
-                .timeout(self.page_request_timeout);
-            if let Some(node_id) = node_id {
-                builder = builder.header(HEADER_STICKY_NODE, node_id);
-            }
-            builder
+                .timeout(self.page_request_timeout)
         };
-        let request = self.auth.wrap(builder())?.build()?;
+        let request = self
+            .auth
+            .wrap(builder())?
+            .build()
+            .map_err(Error::from_build)?;
         let mut response = self
             .query_request_helper(
                 request,
@@ -1186,7 +1320,10 @@ impl APIClient {
             (response.status, pending_password, self.auth.as_basic())
         {
             if endpoint.origin() == self.endpoint.origin() {
-                let request = auth.wrap_with_password(builder(), password).build()?;
+                let request = auth
+                    .wrap_with_password(builder(), password)
+                    .build()
+                    .map_err(Error::from_build)?;
                 response = self
                     .query_request_helper(request, false, RequestKind::QueryPage)
                     .await?;
@@ -1303,13 +1440,14 @@ impl APIClient {
         let req = QueryRequest::new(sql).with_session(Some(session));
         let query_id = self.gen_query_id();
         let headers = self.make_headers(Some(&query_id))?;
-        let builder = self.cli.post(self.endpoint.join("v1/query")?).json(&req);
+        let builder = self.cli.post(self.join_endpoint("v1/query")?).json(&req);
         let request = self
             .auth
             .wrap(builder)?
             .headers(headers)
             .timeout(self.page_request_timeout)
-            .build()?;
+            .build()
+            .map_err(Error::from_build)?;
         let response = self
             .query_request_helper_with_replay(request, true, RequestKind::QueryStart, None, false)
             .await?;
@@ -1341,6 +1479,11 @@ impl APIClient {
         if let Some(err) = resp.error {
             return Err(self.auth.sanitize_error(Error::QueryFailed(err)));
         }
+        // The detached session is never applied, and a terminal response
+        // needs no paging or cleanup. Check only what later requests send back.
+        if resp.next_uri.is_some() {
+            self.check_fields(&resp, false)?;
+        }
         Ok(resp)
     }
 
@@ -1360,7 +1503,7 @@ impl APIClient {
             ("final", RequestKind::QueryFinal)
         };
         let uri = format!("/v1/query/{query_id}/{method}");
-        let endpoint = self.endpoint.join(&uri)?;
+        let endpoint = self.join_endpoint(&uri)?;
         let headers = self.make_headers(Some(query_id))?;
 
         info!("{method} query: {uri}");
@@ -1369,14 +1512,15 @@ impl APIClient {
             .cli
             .request(self.transport.end_query_method(is_kill), endpoint.clone());
         if let Some(node_id) = node_id {
-            builder = builder.header(HEADER_STICKY_NODE, node_id)
+            builder = builder.header(HEADER_STICKY_NODE, sticky_node_header(node_id)?)
         }
         let builder = self.auth.wrap(builder)?;
         if self.transport.retry_query_termination() {
             let request = builder
                 .headers(headers)
                 .timeout(self.page_request_timeout)
-                .build()?;
+                .build()
+                .map_err(Error::from_build)?;
             let response = self
                 .query_request_helper(request, true, request_kind.clone())
                 .await?;
@@ -1388,11 +1532,18 @@ impl APIClient {
             }
             return Ok(());
         }
-        let resp = builder.headers(headers).send().await?;
+        let resp = builder
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| Error::from_send(e, false))?;
         if resp.status() != 200 {
             return Err(self
                 .auth
-                .sanitize_error(Error::response_error(resp.status(), &resp.bytes().await?))
+                .sanitize_error(Error::response_error(
+                    resp.status(),
+                    &resp.bytes().await.map_err(Error::from_body)?,
+                ))
                 .with_context(request_kind)
                 .with_query_id(query_id));
         }
@@ -1454,16 +1605,22 @@ impl APIClient {
     fn make_headers(&self, query_id: Option<&str>) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         if let Some(tenant) = &self.tenant {
-            headers.insert(HEADER_TENANT, tenant.parse()?);
+            headers.insert(HEADER_TENANT, header_value(HEADER_TENANT, tenant)?);
         }
         let warehouse = self.warehouse.lock().clone();
         if let Some(warehouse) = warehouse {
-            headers.insert(self.transport.warehouse_header(), warehouse.parse()?);
+            headers.insert(
+                self.transport.warehouse_header(),
+                header_value("warehouse", &warehouse)?,
+            );
         }
         let route_hint = self.route_hint.current();
-        headers.insert(HEADER_ROUTE_HINT, route_hint.parse()?);
+        headers.insert(
+            HEADER_ROUTE_HINT,
+            header_value(HEADER_ROUTE_HINT, &route_hint)?,
+        );
         if let Some(query_id) = query_id {
-            headers.insert(HEADER_QUERY_ID, query_id.parse()?);
+            headers.insert(HEADER_QUERY_ID, header_value(HEADER_QUERY_ID, query_id)?);
         }
         Ok(headers)
     }
@@ -1501,30 +1658,35 @@ impl APIClient {
         let sql = format!("PRESIGN UPLOAD {stage}");
         let resp = self.query_all_inner(&sql, true, None).await?;
         if resp.data.len() != 1 {
-            return Err(Error::Decode(
+            return Err(Error::Protocol(
                 "Empty response from server for presigned request".to_string(),
             ));
         }
         if resp.data[0].len() != 3 {
-            return Err(Error::Decode(
+            return Err(Error::Protocol(
                 "Invalid response from server for presigned request".to_string(),
             ));
         }
         // resp.data[0]: [ "PUT", "{\"host\":\"s3.us-east-2.amazonaws.com\"}", "https://s3.us-east-2.amazonaws.com/query-storage-xxxxx/tnxxxxx/stage/user/xxxx/xxx?" ]
         let method = resp.data[0][0].clone().unwrap_or_default();
         if method != "PUT" {
-            return Err(Error::Decode(format!(
+            return Err(Error::Protocol(format!(
                 "Invalid method for presigned upload request: {method}"
             )));
         }
         let headers: BTreeMap<String, String> =
-            serde_json::from_str(resp.data[0][1].clone().unwrap_or("{}".to_string()).as_str())?;
+            serde_json::from_str(resp.data[0][1].clone().unwrap_or("{}".to_string()).as_str())
+                .map_err(|e| {
+                    Error::Protocol(format!("invalid headers for presigned upload request: {e}"))
+                })?;
         let url = resp.data[0][2].clone().unwrap_or_default();
-        Ok(PresignedResponse {
+        let presigned = PresignedResponse {
             method,
             headers,
             url,
-        })
+        };
+        presigned.validate_from_server()?;
+        Ok(presigned)
     }
 
     pub async fn upload_to_stage(
@@ -1557,21 +1719,32 @@ impl APIClient {
         size: u64,
     ) -> Result<()> {
         info!("upload to stage with stream: {stage}, size: {size}");
-        let endpoint = self.endpoint.join("v1/upload_to_stage")?;
+        let endpoint = self.join_endpoint("v1/upload_to_stage")?;
         let location = StageLocation::try_from(stage)?;
         let query_id = self.gen_query_id();
         let mut headers = self.make_headers(Some(&query_id))?;
-        headers.insert(HEADER_STAGE_NAME, location.name.parse()?);
+        headers.insert(
+            HEADER_STAGE_NAME,
+            header_value(HEADER_STAGE_NAME, &location.name)?,
+        );
         let stream = Body::wrap_stream(ReaderStream::new(data));
         let part = Part::stream_with_length(stream, size).file_name(location.path);
         let form = Form::new().part("upload", part);
         let builder = self.auth.wrap(self.cli.put(endpoint))?;
-        let resp = builder.headers(headers).multipart(form).send().await?;
+        let resp = builder
+            .headers(headers)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| Error::from_send(e, false))?;
         let status = resp.status();
         if status != 200 {
-            return Err(Error::response_error(status, &resp.bytes().await?)
-                .with_context(RequestKind::UploadToStage)
-                .with_query_id(query_id));
+            return Err(Error::response_error(
+                status,
+                &resp.bytes().await.map_err(Error::from_body)?,
+            )
+            .with_context(RequestKind::UploadToStage)
+            .with_query_id(query_id));
         }
         Ok(())
     }
@@ -1610,16 +1783,24 @@ impl APIClient {
         self.transport.validate_upload(UploadKind::Streaming)?;
         let body = Body::wrap_stream(ReaderStream::new(data));
         let part = Part::stream(body).file_name(file_name.to_string());
-        let endpoint = self.endpoint.join("v1/streaming_load")?;
+        let endpoint = self.join_endpoint("v1/streaming_load")?;
         let builder = self.auth.wrap(self.cli.put(endpoint))?;
         let query_id = self.gen_query_id();
         let mut headers = self.make_headers(Some(&query_id))?;
-        headers.insert(HEADER_SQL, sql.parse()?);
+        headers.insert(HEADER_SQL, header_value(HEADER_SQL, sql)?);
         let session = serde_json::to_string(&*self.session_state.lock())
             .expect("serialize session state should not fail");
-        headers.insert(HEADER_QUERY_CONTEXT, session.parse()?);
+        headers.insert(
+            HEADER_QUERY_CONTEXT,
+            header_value(HEADER_QUERY_CONTEXT, &session)?,
+        );
         let form = Form::new().part("upload", part);
-        let resp = builder.headers(headers).multipart(form).send().await?;
+        let resp = builder
+            .headers(headers)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| Error::from_send(e, false))?;
         let status = resp.status();
         if let Some(value) = resp.headers().get(HEADER_QUERY_CONTEXT) {
             let decoded = value
@@ -1630,26 +1811,38 @@ impl APIClient {
                         .map_err(|e| e.to_string())
                 });
             match decoded {
-                Ok(session) => *self.session_state.lock() = session,
+                Ok(session) => *self.session_state.lock() = without_invalid_warehouse(session),
                 Err(e) => {
                     error!("Error decoding session state when loading data: {e}");
                 }
             }
         };
         if status != 200 {
-            return Err(Error::response_error(status, &resp.bytes().await?)
-                .with_context(RequestKind::StreamingLoad)
-                .with_query_id(query_id));
+            return Err(Error::response_error(
+                status,
+                &resp.bytes().await.map_err(Error::from_body)?,
+            )
+            .with_context(RequestKind::StreamingLoad)
+            .with_query_id(query_id));
         }
-        let resp = resp.json::<LoadResponse>().await?;
-        Ok(resp)
+        // A failed body read means the outcome is unknown; an undecodable
+        // body is a protocol error. The message leaves out the body.
+        let body = resp.bytes().await.map_err(Error::from_body)?;
+        serde_json::from_slice(&body).map_err(|e| {
+            Error::Protocol(format!(
+                "fail to decode streaming load response: {:?} error at line {} column {}",
+                e.classify(),
+                e.line(),
+                e.column()
+            ))
+        })
     }
 
     async fn login(&mut self) -> Result<()> {
         if self.transport.is_cloud_webapi() {
             return Ok(());
         }
-        let endpoint = self.endpoint.join("/v1/session/login")?;
+        let endpoint = self.join_endpoint("/v1/session/login")?;
         let headers = self.make_headers(None)?;
         let body = LoginRequest::from(&*self.session_state.lock());
         // Keep capability negotiation without asking the server to issue tokens.
@@ -1663,7 +1856,8 @@ impl APIClient {
             .wrap(builder)?
             .headers(headers)
             .timeout(self.connect_timeout.saturating_add(Duration::from_secs(10)))
-            .build()?;
+            .build()
+            .map_err(Error::from_build)?;
         let response = self
             .query_request_helper(request, true, RequestKind::Login)
             .await?;
@@ -1701,7 +1895,7 @@ impl APIClient {
         if !self.transport.can_use_session_lifecycle() {
             return Ok(());
         }
-        let endpoint = self.endpoint.join("/v1/session/heartbeat")?;
+        let endpoint = self.join_endpoint("/v1/session/heartbeat")?;
         let queries = self.queries_need_heartbeat.lock().clone();
         let mut node_to_queries = HashMap::<String, Vec<String>>::new();
         let now = Instant::now();
@@ -1732,8 +1926,8 @@ impl APIClient {
         if self.transport.is_cloud_webapi()
             && self.session_state.lock().need_sticky.unwrap_or(false)
         {
-            if let Some(node_id) = self.last_node_id() {
-                headers.insert(HEADER_STICKY_NODE, node_id.parse()?);
+            if let Some(node) = self.sticky_node()? {
+                headers.insert(HEADER_STICKY_NODE, node);
             }
         }
         let builder = self.cli.post(endpoint).json(&body).headers(headers);
@@ -1742,7 +1936,11 @@ impl APIClient {
         } else {
             builder
         };
-        let request = self.auth.wrap(builder)?.build()?;
+        let request = self
+            .auth
+            .wrap(builder)?
+            .build()
+            .map_err(Error::from_build)?;
         let response = self
             .query_request_helper(request, true, RequestKind::Heartbeat)
             .await?;
@@ -1782,14 +1980,14 @@ impl APIClient {
     }
 
     fn build_log_out_request(&self) -> Result<Request> {
-        let endpoint = self.endpoint.join("/v1/session/logout")?;
+        let endpoint = self.join_endpoint("/v1/session/logout")?;
 
         let session_state = self.session_state();
         let need_sticky = session_state.need_sticky.unwrap_or(false);
         let mut headers = self.make_headers(None)?;
         if need_sticky {
-            if let Some(node_id) = self.last_node_id() {
-                headers.insert(HEADER_STICKY_NODE, node_id.parse()?);
+            if let Some(node) = self.sticky_node()? {
+                headers.insert(HEADER_STICKY_NODE, node);
             }
         }
         let builder = self.cli.post(endpoint).headers(headers);
@@ -1798,7 +1996,11 @@ impl APIClient {
         } else {
             builder
         };
-        let mut req = self.auth.wrap(builder)?.build()?;
+        let mut req = self
+            .auth
+            .wrap(builder)?
+            .build()
+            .map_err(Error::from_build)?;
         // Logout uses the existing direct-send close path rather than the query
         // helper, so attach the current opaque Cloud session explicitly.
         self.transport.prepare_request(&mut req, &self.endpoint)?;
@@ -1843,6 +2045,9 @@ impl APIClient {
         let mut retries = 0;
         let max_retries = self.retry_count;
         let retry_delay = Duration::from_secs(self.retry_delay_secs);
+        // Whether an earlier attempt of this request may have reached the
+        // server; a final connect failure then does not make it safe.
+        let mut maybe_sent = false;
 
         loop {
             // Use the latest Cloud session header on retries, even if the
@@ -1855,19 +2060,24 @@ impl APIClient {
                 .map(QuerySubmission::begin_attempt)
                 .unwrap_or(false);
             let response = match self.cli.execute(req).await {
-                Ok(response) => response,
+                Ok(response) => {
+                    maybe_sent = true;
+                    response
+                }
                 Err(err) => {
                     if err.is_connect() {
                         if let Some(state) = submission.as_mut() {
                             state.attempt_not_sent(previously_may_have_reached_server);
                         }
+                    } else if !err.is_builder() {
+                        maybe_sent = true;
                     }
                     if let Some(reason) = Self::retry_reason_for_reqwest(&err)
                         .filter(|_| allow_replay || err.is_connect())
                     {
                         if retries >= max_retries.saturating_sub(1) {
                             return Err(Self::with_request_context(
-                                err,
+                                Error::from_send(err, maybe_sent),
                                 &request_kind,
                                 &request,
                                 Some(retries),
@@ -1887,7 +2097,7 @@ impl APIClient {
                         continue;
                     }
                     return Err(Self::with_request_context(
-                        err,
+                        Error::from_send(err, maybe_sent),
                         &request_kind,
                         &request,
                         Some(retries),
@@ -1909,7 +2119,7 @@ impl APIClient {
                     {
                         if retries >= max_retries.saturating_sub(1) {
                             return Err(Self::with_request_context(
-                                err,
+                                Error::from_body(err),
                                 &request_kind,
                                 &request,
                                 Some(retries),
@@ -1929,7 +2139,7 @@ impl APIClient {
                         continue;
                     }
                     return Err(Self::with_request_context(
-                        err,
+                        Error::from_body(err),
                         &request_kind,
                         &request,
                         Some(retries),
@@ -1964,7 +2174,11 @@ impl APIClient {
                 retries += 1;
                 request.headers_mut().remove(reqwest::header::AUTHORIZATION);
                 let builder = RequestBuilder::from_parts(self.cli.clone(), request);
-                request = self.auth.wrap(builder)?.build()?;
+                request = self
+                    .auth
+                    .wrap(builder)?
+                    .build()
+                    .map_err(Error::from_build)?;
                 warn!(
                     "retry {}/{} for {} due to: authentication token reloaded, retrying after {} seconds",
                     retries,
@@ -2138,12 +2352,53 @@ fn sql_string_literal(value: &str) -> Result<String> {
     ))
 }
 
+/// Header values built from what the caller supplied: DSN, SQL, stage
+/// names or ids generated by the client.
+fn header_value(name: &str, value: &str) -> Result<HeaderValue> {
+    HeaderValue::from_str(value)
+        .map_err(|e| Error::BadArgument(format!("invalid value for header {name}: {e}")))
+}
+
+fn is_header_value(value: &str) -> bool {
+    HeaderValue::from_str(value).is_ok()
+}
+
+/// Drop a session warehouse that cannot be sent back as a header, so the
+/// rejected value is neither cached nor echoed in later request bodies.
+fn without_invalid_warehouse(mut session: SessionState) -> SessionState {
+    if let Some(settings) = session.settings.as_mut() {
+        if settings
+            .get("warehouse")
+            .is_some_and(|w| !is_header_value(w))
+        {
+            settings.remove("warehouse");
+        }
+    }
+    session
+}
+
+/// Node ids reach this point only after `invalid_response_field` accepted
+/// them, or from a caller of the public API.
+fn sticky_node_header(node_id: &str) -> Result<HeaderValue> {
+    header_value(HEADER_STICKY_NODE, node_id)
+}
+
+fn parse_dsn_option<T>(key: &str, value: &str) -> Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    value
+        .parse()
+        .map_err(|e| Error::BadArgument(format!("invalid value for DSN option {key}: {e}")))
+}
+
 fn json_from_slice<'a, T>(body: &'a [u8]) -> Result<T>
 where
     T: Deserialize<'a>,
 {
     serde_json::from_slice::<T>(body).map_err(|e| {
-        Error::Decode(format!(
+        Error::Protocol(format!(
             "fail to decode JSON response: {e}, body: {}",
             String::from_utf8_lossy(body)
         ))
@@ -2174,6 +2429,7 @@ impl Default for APIClient {
             presign: Mutex::new(PresignMode::Auto),
             route_hint: RouteHintGenerator::new(),
             last_node_id: Default::default(),
+            sticky_node_invalid: AtomicBool::new(false),
             disable_server_side_params: false,
             disable_login: false,
             query_result_format: "json".to_string(),
@@ -2269,7 +2525,10 @@ mod test {
         let dsn = "databend://username:password@app.databend.com/test?wait_time_secs=10&max_rows_in_buffer=5000000&max_rows_per_page=10000&warehouse=wh&sslmode=disable";
         let client = APIClient::from_dsn(dsn).await?;
         assert_eq!(client.host, "app.databend.com");
-        assert_eq!(client.endpoint, Url::parse("http://app.databend.com:80")?);
+        assert_eq!(
+            client.endpoint,
+            Url::parse("http://app.databend.com:80").unwrap()
+        );
         assert_eq!(client.wait_time_secs, Some(10));
         assert_eq!(client.max_rows_in_buffer, Some(5000000));
         assert_eq!(client.max_rows_per_page, Some(10000));
@@ -2290,7 +2549,7 @@ mod test {
         assert_eq!(client.current_database(), Some("db1".to_string()));
         let session_state = client.session_state();
         assert!(session_state.settings.is_none());
-        let request = serde_json::to_value(&session_state)?;
+        let request = serde_json::to_value(&session_state).unwrap();
         assert_eq!(request["catalog"], "iceberg");
         assert_eq!(request["database"], "db1");
 
@@ -2357,8 +2616,9 @@ mod test {
 
         let request = client
             .auth
-            .wrap(client.cli.get(client.endpoint.join("v1/query")?))?
-            .build()?;
+            .wrap(client.cli.get(client.endpoint.join("v1/query").unwrap()))?
+            .build()
+            .map_err(Error::from_build)?;
         assert_eq!(
             request
                 .headers()

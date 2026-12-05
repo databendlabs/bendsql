@@ -12,14 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::{collections::BTreeMap, path::Path};
 
 use log::info;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH};
 use reqwest::{Body, Client as HttpClient, StatusCode};
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWriteExt;
 use tokio_stream::StreamExt;
 use tokio_util::io::ReaderStream;
+
+use url::Url;
 
 use crate::error::{Error, Result};
 
@@ -39,31 +44,89 @@ pub struct PresignedResponse {
     pub url: String,
 }
 
+impl PresignedResponse {
+    /// Check a PRESIGN result received from the server. The upload and
+    /// download helpers report the same problems as `BadArgument`, since they
+    /// also accept caller-built values.
+    pub fn validate_from_server(&self) -> Result<()> {
+        parse_presigned(self, self.method.eq_ignore_ascii_case("PUT"))
+            .map(|_| ())
+            .map_err(|e| Error::Protocol(format!("{e} in PRESIGN result")))
+    }
+}
+
+/// Parses the URL and headers of a presigned request. The caller maps the
+/// error: these helpers take caller-built values (`BadArgument`), while the
+/// client checks a PRESIGN result as server data (`Protocol`). Messages leave
+/// out the values because presigned URLs and headers carry credentials.
+/// Uploads skip `Content-Length` and send the actual size instead; downloads
+/// keep it, since a signature may cover it.
+fn parse_presigned(
+    presigned: &PresignedResponse,
+    upload: bool,
+) -> std::result::Result<(Url, HeaderMap), String> {
+    let url = Url::parse(&presigned.url).map_err(|e| format!("invalid presigned url: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "invalid presigned url: unsupported scheme {}",
+            url.scheme()
+        ));
+    }
+    let mut headers = HeaderMap::new();
+    for (k, v) in &presigned.headers {
+        if upload && k.eq_ignore_ascii_case(CONTENT_LENGTH.as_str()) {
+            continue;
+        }
+        let name = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|e| format!("invalid presigned header name {k:?}: {e}"))?;
+        let value = HeaderValue::from_str(v)
+            .map_err(|e| format!("invalid presigned header value for {k:?}: {e}"))?;
+        headers.append(name, value);
+    }
+    Ok((url, headers))
+}
+
+/// Object stores may redirect presigned requests, so redirects are followed.
+/// The flag records whether one was: the first hop then already received the
+/// request, and a later connect failure is not safe to retry.
+fn presign_client() -> Result<(HttpClient, Arc<AtomicBool>)> {
+    let redirected = Arc::new(AtomicBool::new(false));
+    let flag = redirected.clone();
+    let client = HttpClient::builder()
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() > 10 {
+                attempt.error("too many redirects")
+            } else {
+                flag.store(true, Ordering::Relaxed);
+                attempt.follow()
+            }
+        }))
+        .build()
+        .map_err(Error::from_build)?;
+    Ok((client, redirected))
+}
+
 pub async fn presign_upload_to_stage(
     presigned: PresignedResponse,
     data: Reader,
     size: u64,
 ) -> Result<()> {
     info!("upload to stage with presigned url, size: {size}");
-    let client = HttpClient::new();
-    let mut builder = client.put(presigned.url);
-    for (k, v) in presigned.headers {
-        if k.to_lowercase() == "content-length" {
-            continue;
-        }
-        builder = builder.header(k, v);
-    }
-    builder = builder.header("Content-Length", size.to_string());
+    let (url, mut headers) = parse_presigned(&presigned, true).map_err(Error::BadArgument)?;
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(size));
+    let (client, redirected) = presign_client()?;
+    let builder = client.put(url).headers(headers);
     let stream = Body::wrap_stream(ReaderStream::new(data));
-    let resp = builder.body(stream).send().await?;
+    let resp = builder
+        .body(stream)
+        .send()
+        .await
+        .map_err(|e| Error::from_send(e, redirected.load(Ordering::Relaxed)))?;
     let status = resp.status();
-    let body = resp.bytes().await?;
+    let body = resp.bytes().await.map_err(Error::from_body)?;
     match status {
         StatusCode::OK => Ok(()),
-        _ => Err(Error::IO(format!(
-            "Upload with presigned url failed: {}",
-            String::from_utf8_lossy(&body)
-        ))),
+        _ => Err(Error::response_error(status, &body)),
     }
 }
 
@@ -74,27 +137,108 @@ pub async fn presign_download_from_stage(
     if let Some(p) = local_path.parent() {
         tokio::fs::create_dir_all(p).await?;
     }
-    let client = HttpClient::new();
-    let mut builder = client.get(presigned.url);
-    for (k, v) in presigned.headers {
-        builder = builder.header(k, v);
-    }
-
-    let resp = builder.send().await?;
+    let (url, headers) = parse_presigned(&presigned, false).map_err(Error::BadArgument)?;
+    let (client, redirected) = presign_client()?;
+    let resp = client
+        .get(url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| Error::from_send(e, redirected.load(Ordering::Relaxed)))?;
     let status = resp.status();
     match status {
         StatusCode::OK => {
             let mut file = tokio::fs::File::create(local_path).await?;
             let mut body = resp.bytes_stream();
             while let Some(chunk) = body.next().await {
-                file.write_all(&chunk?).await?;
+                file.write_all(&chunk.map_err(Error::from_body)?).await?;
             }
             file.flush().await?;
             let metadata = file.metadata().await?;
             Ok(metadata.len())
         }
-        _ => Err(Error::IO(format!(
-            "Download with presigned url failed: {status}"
-        ))),
+        _ => Err(Error::response_error(status, b"")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    fn presigned(url: &str, headers: &[(&str, &str)]) -> PresignedResponse {
+        PresignedResponse {
+            method: "PUT".to_string(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            url: url.to_string(),
+        }
+    }
+
+    #[test]
+    fn content_length_is_replaced_on_upload_and_kept_on_download() {
+        let p = presigned("https://s3.example.com/key", &[("Content-LENGTH", "0")]);
+        let (_, upload) = parse_presigned(&p, true).unwrap();
+        assert!(upload.get(CONTENT_LENGTH).is_none());
+        let (_, download) = parse_presigned(&p, false).unwrap();
+        assert_eq!(download[CONTENT_LENGTH], "0");
+        // A malformed value does not block an upload, which never sends it.
+        let p = presigned("https://s3.example.com/key", &[("content-length", "x\n")]);
+        assert!(parse_presigned(&p, true).is_ok());
+    }
+
+    async fn closed_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    async fn upload(url: String) -> Error {
+        let data: Reader = Box::new(std::io::Cursor::new(b"abc".to_vec()));
+        presign_upload_to_stage(presigned(&url, &[]), data, 3)
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn upload_is_safe_to_retry_only_if_never_sent() {
+        let closed = closed_port().await;
+        let err = upload(format!("http://127.0.0.1:{closed}/key")).await;
+        assert!(matches!(err, Error::ConnectFailed { .. }), "{err:?}");
+
+        // The first hop receives the whole PUT, then redirects to a closed
+        // port or to an unsupported scheme.
+        for location in [
+            format!("http://127.0.0.1:{closed}/key"),
+            "ftp://127.0.0.1/key".to_string(),
+        ] {
+            let err = upload_redirected_to(location).await;
+            assert!(matches!(err, Error::OutcomeUnknown { .. }), "{err:?}");
+        }
+    }
+
+    async fn upload_redirected_to(location: String) -> Error {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\nabc") {
+                let mut chunk = [0_u8; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(n, 0);
+                request.extend_from_slice(&chunk[..n]);
+            }
+            let reply = format!(
+                "HTTP/1.1 303 See Other\r\nLocation: {location}\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let err = upload(format!("http://127.0.0.1:{port}/key")).await;
+        server.await.unwrap();
+        err
     }
 }

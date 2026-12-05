@@ -17,9 +17,78 @@
   `From<tonic::Status>` / `From<tonic::transport::Error>` conversions for
   `databend_driver_core::Error`. Remove `features = ["flight-sql"]` from
   `Cargo.toml`.
-- The `Protocol` and `Transport` variants of `databend_driver_core::Error`
-  have been removed; only Flight SQL produced them. Delete match arms that
-  name them.
+- The `Transport` variant of `databend_driver_core::Error` has been removed;
+  only Flight SQL produced it. Delete match arms that name it. `Protocol` is
+  kept with a new meaning; see "Errors" below.
+
+### Errors
+
+Errors are now classified by where the problem is, so a mistyped DSN no longer
+looks like a broken server response.
+
+- New `Protocol` variant (driver) and `databend_client::Error::Protocol`
+  (renamed from `Decode`): the server sent data the client cannot understand,
+  such as invalid JSON or Arrow, a malformed type, a result value that does
+  not match its type, an invalid protocol header, a query id, node id or
+  warehouse in a query response that cannot be sent back as a header, a
+  `next_uri` or presigned URL that is not HTTP(S), a presigned header that is
+  not valid HTTP, or an undecodable streaming load response. This points to
+  a bug or a client/server version mismatch. Messages start with
+  `ProtocolError:` instead of `DecodeError:` or `ParseError:`.
+- The driver's `Parsing` and `InvalidResponse` variants have been removed.
+  Their errors are now `Protocol` (malformed server data), `BadArgument` or
+  `Convert`; match on those instead.
+- An invalid DSN, DSN option value (for example `wait_time_secs=abc`),
+  unsupported scheme, local file URL or file pattern is now `BadArgument`
+  instead of `Decode` or `Parsing`.
+- `databend_client::Error::Request(String)` is split by whether the request
+  may have reached the server:
+  - `ConnectFailed { message, source }`: the connection could not be
+    established (DNS, TCP, TLS handshake or connect timeout), and no earlier
+    attempt of the same request was sent. Safe to retry.
+  - `OutcomeUnknown { message, source }`: a timeout, dropped connection or
+    failed body read after the request may have been sent. Whether a retry is
+    safe depends on the request kind; a lost password change is reported
+    here too.
+
+  Messages start with `ConnectFailed:` or `OutcomeUnknown:`. `source` keeps the
+  underlying error, and both `databend_client::Error` and
+  `databend_driver::Error` return it from `std::error::Error::source()`.
+- A `reqwest::Error` raised while building a request or the HTTP client, an
+  invalid header value, or an unreadable or invalid `tls_ca_file` is now
+  `BadArgument` instead of `Request` or `IO`.
+- A non-200 response from the object store during a presigned upload or
+  download is now `Response { status, .. }` instead of `IO`.
+- The native HTTP client no longer follows redirects, matching Cloud WebAPI.
+  A followed redirect could hide that the first hop already received the
+  request, so a later connect failure was not safe to retry.
+- Presigned uploads and downloads still follow object store redirects; a
+  connect failure or an unsupported redirect target after a followed redirect
+  is `OutcomeUnknown`, not `ConnectFailed` or `BadArgument`. Downloads now keep a presigned `Content-Length` header;
+  uploads still replace it with the actual size.
+- Query response fields that are sent back on later requests (`id`,
+  `node_id`, session `warehouse`, `next_uri`) are checked when the response
+  arrives. An invalid field is a `Protocol` error that names the field but not
+  its value. It is raised only after the rest of the response is applied: a
+  SQL error is still `QueryFailed`, a confirmed password change still updates
+  the credentials, and valid ids, node ids and session state are still
+  recorded. An invalid warehouse is dropped from the session as well. If a
+  later page is rejected this way, the server result is still released with
+  `/final`. After the server sends an invalid node id, sticky requests fail
+  locally with a `Protocol` error asking to reconnect, instead of being routed
+  to the previous node. A later node id, such as a late response to an earlier
+  query, does not lift this. Invalid values passed directly to `query_page`,
+  `presign_upload_to_stage` or `presign_download_from_stage` are
+  `BadArgument`.
+- Converting a row into a caller-provided type with `TryFrom<Row>` now fails
+  with `Convert` instead of `Parsing`. The result decoders (JSON and Arrow)
+  no longer return `Convert` or `IO` for malformed server values, including
+  nested numbers, decimals, bitmaps and Arrow arrays of the wrong physical
+  type; those are `Protocol` too.
+- Python: protocol and Arrow decoding errors raise `InterfaceError` instead of
+  `DataError`, and a malformed result value raises `InterfaceError` instead
+  of `ProgrammingError`. An invalid DSN raises `ProgrammingError` instead of
+  `DataError`.
 
 ### Types
 

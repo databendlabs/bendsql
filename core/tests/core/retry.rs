@@ -378,6 +378,8 @@ async fn password_change_failure_and_other_user_keep_old_credentials() {
                 assert_eq!(req.path, poll_uri);
                 let mut response = password_change_response("Failed", None);
                 response["error"] = json!({"code": 1006, "message": "password rejected"});
+                // A malformed routing field must not hide the rejection.
+                response["node_id"] = json!("bad\nnode");
                 response.to_string()
             }
             2 | 3 => password_change_response("Succeeded", None).to_string(),
@@ -406,6 +408,129 @@ async fn password_change_failure_and_other_user_keep_old_credentials() {
     client.query_all("SELECT 1", None).await.unwrap();
     assert_eq!(requests.lock().unwrap().len(), 5);
     server.abort();
+}
+
+#[tokio::test]
+async fn confirmed_password_change_survives_invalid_routing_field() {
+    let poll_uri = "/v1/query/query-id/page/1";
+    for on_first_page in [true, false] {
+        let handler: Arc<ResponseHandler> = Arc::new(move |idx, req| {
+            let mut succeeded = password_change_response("Succeeded", None);
+            succeeded["node_id"] = json!("bad\nnode");
+            let (password, body) = match (on_first_page, idx) {
+                (true, 0) => ("old", succeeded),
+                (false, 0) => ("old", password_change_response("Running", Some(poll_uri))),
+                (false, 1) => ("old", succeeded),
+                _ => return (200, "application/json", ok_query_response("1")),
+            };
+            assert_basic_password(req, password);
+            (200, "application/json", body.to_string())
+        });
+        let (port, requests, server) = spawn_test_server(handler);
+        let client = APIClient::new(&password_change_dsn(port), None)
+            .await
+            .unwrap();
+        let result = client
+            .query_all("ALTER USER USER() IDENTIFIED BY 'new'", None)
+            .await;
+        let err = result.err().unwrap();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        // The change was confirmed, so the next statement uses the new password.
+        client.query_all("SELECT 1", None).await.unwrap();
+        let requests = requests.lock().unwrap();
+        assert_basic_password(requests.last().unwrap(), "new");
+        drop(requests);
+        server.abort();
+    }
+}
+
+fn query_response(node_id: Option<&str>, session: Value, next_uri: Option<&str>) -> Value {
+    let mut response: Value = serde_json::from_str(&ok_query_response("1")).unwrap();
+    response["node_id"] = json!(node_id);
+    response["session"] = session;
+    response["next_uri"] = json!(next_uri);
+    if next_uri.is_some() {
+        response["state"] = json!("Running");
+    }
+    response
+}
+
+#[tokio::test]
+async fn invalid_sticky_node_never_routes_a_transaction_to_the_old_node() {
+    let handler: Arc<ResponseHandler> = Arc::new(|idx, _| {
+        let body = match idx {
+            0 => query_response(Some("old-node"), Value::Null, None),
+            1 => query_response(
+                Some("bad\nnode"),
+                json!({"txn_state": "Active", "need_sticky": true}),
+                None,
+            ),
+            _ => panic!("a sticky request without a trusted node must not be sent"),
+        };
+        (200, "application/json", body.to_string())
+    });
+    let (port, requests, server) = spawn_test_server(handler);
+    let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+    client.query_all("SELECT 1", None).await.unwrap();
+    let err = client.query_all("BEGIN", None).await.err().unwrap();
+    assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+    let err = client.query_all("SELECT 2", None).await.err().unwrap();
+    assert!(err.to_string().contains("reconnect"), "{err}");
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn invalid_later_page_releases_the_server_result_once() {
+    let handler: Arc<ResponseHandler> = Arc::new(|_, req| {
+        let body = match req.path.as_str() {
+            "/v1/query" => {
+                query_response(Some("n1"), Value::Null, Some("/v1/query/query-id/page/1"))
+            }
+            "/v1/query/query-id/page/1" => query_response(
+                Some("n1"),
+                json!({"settings": {"warehouse": "bad\nwh"}}),
+                Some("/v1/query/query-id/page/2"),
+            ),
+            "/v1/query/query-id/final" => query_response(None, Value::Null, None),
+            path => panic!("unexpected request {path}"),
+        };
+        (200, "application/json", body.to_string())
+    });
+    for use_query_all in [true, false] {
+        let (port, requests, server) = spawn_test_server(handler.clone());
+        let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+        // query_all reads the pages without registering heartbeats.
+        let err = if use_query_all {
+            client.query_all("SELECT 1", None).await.err().unwrap()
+        } else {
+            let pages = client.start_query("SELECT 1", false, None).await.unwrap();
+            let (mut pages, _, _) = pages.wait_for_schema(false).await.unwrap();
+            pages.next().await.unwrap().unwrap();
+            pages.next().await.unwrap().err().unwrap()
+        };
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        let paths = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let paths: Vec<String> = requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.path.clone())
+                    .collect();
+                if paths.len() >= 3 {
+                    return paths;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        assert_eq!(paths[2], "/v1/query/query-id/final");
+        server.abort();
+    }
 }
 
 #[tokio::test]

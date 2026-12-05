@@ -508,6 +508,128 @@ async fn corrupt_arrow_batch_still_records_the_server_query_id() {
     assert_eq!(owned.is_reading("server-id"), Some(false));
 }
 
+#[tokio::test]
+async fn invalid_warehouse_keeps_the_server_query_id() {
+    let mut reply = running_reply("server-id");
+    reply["session"] = json!({"settings": {"warehouse": "bad\nwh"}});
+    reply["session"]["txn_state"] = json!("Active");
+    reply["session"]["need_sticky"] = json!(true);
+    let client = Arc::new(APIClient::default());
+    let submission = QuerySubmission::new(&client, "client-id".into());
+    let response = HttpResponseData {
+        status: StatusCode::OK,
+        headers: HeaderMap::new(),
+        body: Bytes::from(reply.to_string()),
+    };
+    let (resp, batches) = client
+        .handle_page(response, Some("client-id"))
+        .await
+        .unwrap();
+    drop(submission);
+    let err = Pages::new_for_submission(client.clone(), resp, batches, false, false, None)
+        .err()
+        .unwrap();
+    assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+    // The rejected warehouse is neither cached nor sent back in the session.
+    assert!(client.current_warehouse().is_none());
+    let session = client.session_state();
+    assert!(session
+        .settings
+        .as_ref()
+        .unwrap()
+        .get("warehouse")
+        .is_none());
+    // The valid fields still apply: the transaction stays routed to its node.
+    assert_eq!(session.txn_state.as_deref(), Some("Active"));
+    assert_eq!(client.last_node_id().as_deref(), Some("n1"));
+    assert_eq!(client.last_query_id().as_deref(), Some("server-id"));
+    let owned = client.owned_queries.lock();
+    let target = owned.kill_target("server-id").unwrap();
+    assert_eq!(target.node_id.as_deref(), Some("n1"));
+    assert!(owned.kill_target("client-id").is_none());
+    assert_eq!(owned.is_reading("server-id"), Some(false));
+}
+
+#[tokio::test]
+async fn detached_kill_checks_only_the_fields_it_uses() {
+    let final_uri = json!("/v1/query/k1/final");
+    for (next_uri, id, node_id, ok) in [
+        (final_uri.clone(), "k1", "n1", true),
+        (json!("ftp://x/final"), "k1", "n1", false),
+        // A terminal response sends nothing back, so its routing fields are unused.
+        (Value::Null, "bad\nid", "bad\nnode", true),
+        // Cleanup sends the id and node back.
+        (final_uri, "k1", "bad\nnode", false),
+    ] {
+        let next = next_uri.clone();
+        let server = MockServer::new(move |request| match request.path.as_str() {
+            "/v1/query" => {
+                let mut reply = kill_statement_reply(None);
+                // Never applied by a detached statement.
+                reply["session"] = json!({"settings": {"warehouse": "bad\nwh"}});
+                reply["id"] = json!(id);
+                reply["node_id"] = json!(node_id);
+                reply["next_uri"] = next.clone();
+                if next.is_null() {
+                    reply["state"] = json!("Succeeded");
+                }
+                MockReply::json(reply)
+            }
+            _ => ok_reply(),
+        })
+        .await;
+        let client = query_id_client(&server, false).await;
+        let result = client.kill_query("q1").await;
+        if ok {
+            result.unwrap();
+        } else {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("in query response"), "{err}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn late_response_does_not_lift_the_invalid_sticky_node_guard() {
+    let client = APIClient::default();
+    let response = |reply: Value| HttpResponseData {
+        status: StatusCode::OK,
+        headers: HeaderMap::new(),
+        body: Bytes::from(reply.to_string()),
+    };
+    // BEGIN starts a sticky transaction but names an invalid node.
+    let mut begin = query_reply();
+    begin["id"] = json!("begin");
+    begin["node_id"] = json!("bad\nnode");
+    begin["session"] = json!({"txn_state": "Active", "need_sticky": true});
+    begin["next_uri"] = Value::Null;
+    let submission = QuerySubmission::new(&client, "begin".into());
+    client
+        .handle_page(response(begin), Some("begin"))
+        .await
+        .unwrap();
+    drop(submission);
+    // An earlier SELECT answers late with the old node and no session.
+    let mut late = query_reply();
+    late["id"] = json!("select");
+    late["node_id"] = json!("old-node");
+    late["session"] = Value::Null;
+    late["next_uri"] = Value::Null;
+    let submission = QuerySubmission::new(&client, "select".into());
+    client
+        .handle_page(response(late), Some("select"))
+        .await
+        .unwrap();
+    drop(submission);
+    // The next statement fails before anything is sent to the old node.
+    let err = client
+        .start_query_inner("SELECT 2", None, false, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+    assert!(err.to_string().contains("reconnect"), "{err}");
+}
+
 /// Start a query whose first response is held back by `gate`.
 async fn pending_submission(
     server: &MockServer,

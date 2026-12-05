@@ -126,7 +126,15 @@ impl Pages {
             result_timeout_secs: first_response.result_timeout_secs,
             last_access_time: Arc::new(Mutex::new(Instant::now())),
         };
+        // Settle a confirmed password change before reporting an unrelated
+        // invalid routing field.
         s.handle_password_change_response(&first_response)?;
+        if let Err(error) = s.client.check_response_fields(&first_response) {
+            return Err(match s.password_change.take() {
+                Some(change) => change.finish_error(error),
+                None => error,
+            });
+        }
         s.first_page = Some(Page::from_response(first_response, record_batches));
         Ok(s)
     }
@@ -138,7 +146,7 @@ impl Pages {
             }
         } else if response.next_uri.is_none() {
             if let Some(change) = self.password_change.take() {
-                return Err(change.finish_error(Error::Decode(
+                return Err(change.finish_error(Error::Protocol(
                     "password change ended without a terminal query response".into(),
                 )));
             }
@@ -168,11 +176,12 @@ impl Pages {
                     let arrow_schema = page.batches[0].schema().clone();
                     arrow_schema
                         .try_into()
-                        .map_err(|e| Error::Decode(format!("fail to decode arrow schema: {e}")))?
+                        .map_err(|e| Error::Protocol(format!("fail to decode arrow schema: {e}")))?
                 } else {
                     let s = page.raw_schema.clone();
-                    s.try_into()
-                        .map_err(|e| Error::Decode(format!("fail to decode string schema: {e}")))?
+                    s.try_into().map_err(|e| {
+                        Error::Protocol(format!("fail to decode string schema: {e}"))
+                    })?
                 };
                 let settings = ResultFormatSettings::try_from(&page.settings)?;
 
@@ -223,6 +232,22 @@ impl Stream for Pages {
                         self.client.forget_owned_query(&self.query_id);
                     }
                     if let Err(error) = self.handle_password_change_response(&resp) {
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                    if let Err(error) = self.client.check_response_fields(&resp) {
+                        // Stop paging, but release a still running result with
+                        // the query id and node validated on the first page,
+                        // not this page. Heartbeat registration is not needed.
+                        let running = self.next_uri.take().is_some();
+                        self.client.unregister_query_for_heartbeat(&self.query_id);
+                        if running {
+                            self.client
+                                .final_query_in_background(&self.query_id, self.node_id.clone());
+                        }
+                        let error = match self.password_change.take() {
+                            Some(change) => change.finish_error(error),
+                            None => error,
+                        };
                         return Poll::Ready(Some(Err(error)));
                     }
                     if resp.data.is_empty() && !self.need_progress {

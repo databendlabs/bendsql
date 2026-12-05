@@ -229,8 +229,8 @@ pub fn map_error_to_exception(error: CoreError) -> PyErr {
     let error_msg = error.to_string();
 
     match error {
-        // Parsing errors - syntax, invalid SQL, etc.
-        CoreError::Parsing(_) => ProgrammingError::new_err(error_msg),
+        // The server sent data the driver cannot understand (bug or version mismatch)
+        CoreError::Protocol(_) => InterfaceError::new_err(error_msg),
 
         // IO errors - file system operations, etc.
         CoreError::IO(_) => OperationalError::new_err(error_msg),
@@ -238,17 +238,14 @@ pub fn map_error_to_exception(error: CoreError) -> PyErr {
         // Bad argument errors - client-side programming errors
         CoreError::BadArgument(_) => ProgrammingError::new_err(error_msg),
 
-        // Invalid response errors - data format issues
-        CoreError::InvalidResponse(_) => DataError::new_err(error_msg),
-
         // API errors - delegate to the API error type
         CoreError::Api(api_error) => map_api_error_to_exception(&api_error, error_msg),
 
         // Convert errors - data type conversion failures
         CoreError::Convert(_) => DataError::new_err(error_msg),
 
-        // Arrow errors - data processing issues
-        CoreError::Arrow(_) => DataError::new_err(error_msg),
+        // Arrow errors - failed to decode result batches sent by the server
+        CoreError::Arrow(_) => InterfaceError::new_err(error_msg),
     }
 }
 
@@ -262,10 +259,11 @@ fn map_api_error_to_exception(api_error: &databend_client::Error, error_msg: Str
         databend_client::Error::IO(_) => OperationalError::new_err(error_msg),
 
         // Request errors are operational issues (network, connectivity)
-        databend_client::Error::Request(_) => OperationalError::new_err(error_msg),
+        databend_client::Error::ConnectFailed { .. }
+        | databend_client::Error::OutcomeUnknown { .. } => OperationalError::new_err(error_msg),
 
-        // Decode errors are typically data-related
-        databend_client::Error::Decode(_) => DataError::new_err(error_msg),
+        // The server sent data the driver cannot understand (bug or version mismatch)
+        databend_client::Error::Protocol(_) => InterfaceError::new_err(error_msg),
 
         // Query execution failures - categorize by error code
         databend_client::Error::QueryFailed(error_code) => {

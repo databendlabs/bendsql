@@ -474,7 +474,7 @@ async fn cloud_login_is_skipped_without_importing_manage_capabilities() {
 
 #[tokio::test]
 async fn cloud_missing_header_does_not_mask_http_decode_or_sql_errors() {
-    for failure in ["http", "decode", "sql"] {
+    for failure in ["http", "decode", "sql", "field"] {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
         let server = MockServer::new(move |_| {
@@ -488,6 +488,12 @@ async fn cloud_missing_header_does_not_mask_http_decode_or_sql_errors() {
                     let mut body = query_reply();
                     body["error"] = json!({"code":5100, "message":TOKEN});
                     MockReply::json(body).without_session()
+                }
+                "field" => {
+                    let mut body = query_reply();
+                    body["node_id"] = json!(format!("{TOKEN}\n"));
+                    // Keep the session header: this case is about the field.
+                    MockReply::json(body)
                 }
                 _ => unreachable!(),
             }
@@ -504,7 +510,7 @@ async fn cloud_missing_header_does_not_mask_http_decode_or_sql_errors() {
         assert!(!format!("{error:?}").contains(TOKEN));
         match failure {
             "http" => assert_eq!(error.status_code(), Some(StatusCode::FORBIDDEN)),
-            "decode" => assert!(matches!(error, Error::Decode(_))),
+            "decode" | "field" => assert!(matches!(error, Error::Protocol(_))),
             "sql" => assert!(matches!(error, Error::QueryFailed(_))),
             _ => unreachable!(),
         }
@@ -1220,7 +1226,7 @@ async fn cloud_rejects_invalid_response_session_headers_without_overwriting_stat
         let error = client.transport.observe_response(&headers).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "DecodeError: invalid Cloud session response header"
+            "ProtocolError: invalid Cloud session response header"
         );
         let mut request = client.cli.get(server.url.clone()).build().unwrap();
         client
