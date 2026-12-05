@@ -551,6 +551,35 @@ async fn invalid_warehouse_keeps_the_server_query_id() {
 }
 
 #[tokio::test]
+async fn detached_kill_checks_only_the_fields_it_uses() {
+    for (next_uri, ok) in [
+        (json!("/v1/query/k1/final"), true),
+        (json!("ftp://x/final"), false),
+    ] {
+        let next = next_uri.clone();
+        let server = MockServer::new(move |request| match request.path.as_str() {
+            "/v1/query" => {
+                let mut reply = kill_statement_reply(None);
+                // Never applied by a detached statement.
+                reply["session"] = json!({"settings": {"warehouse": "bad\nwh"}});
+                reply["next_uri"] = next.clone();
+                MockReply::json(reply)
+            }
+            _ => ok_reply(),
+        })
+        .await;
+        let client = query_id_client(&server, false).await;
+        let result = client.kill_query("q1").await;
+        if ok {
+            result.unwrap();
+        } else {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("next_uri"), "{err}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn late_response_does_not_lift_the_invalid_sticky_node_guard() {
     let client = APIClient::default();
     let response = |reply: Value| HttpResponseData {

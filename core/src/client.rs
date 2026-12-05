@@ -1168,20 +1168,26 @@ impl APIClient {
                 }
             }
         }
-        self.handle_session(&resp.session).await;
         if is_first && resp.node_id.is_some() && node_id.is_none() {
-            // Do not keep routing this session to the previous node.
+            // Do not keep routing this session to the previous node. Set this
+            // before the new session is published: a request that reads the
+            // new session under its lock then always sees the guard.
             self.sticky_node_invalid.store(true, Ordering::Relaxed);
         }
+        if is_first && resp.error.is_none() {
+            // Likewise publish a valid new node before the session that needs
+            // it, so no request pairs the new transaction with the old node.
+            if let Some(node_id) = &node_id {
+                self.set_last_node_id(node_id.clone());
+            }
+        }
+        self.handle_session(&resp.session).await;
         // A definitive SQL error wins over a malformed routing field.
         if let Some(err) = &resp.error {
             return Err(self.auth.sanitize_error(Error::QueryFailed(err.clone())));
         }
         if is_first {
             self.handle_warnings(&resp);
-            if let Some(node_id) = node_id {
-                self.set_last_node_id(node_id);
-            }
         }
         Ok((resp, batches))
     }
@@ -1190,7 +1196,11 @@ impl APIClient {
     /// The message names the field but not its value, which may echo
     /// credentials.
     pub(crate) fn check_response_fields(&self, resp: &QueryResponse) -> Result<()> {
-        match self.invalid_response_field(resp) {
+        self.check_fields(resp, true)
+    }
+
+    fn check_fields(&self, resp: &QueryResponse, uses_session: bool) -> Result<()> {
+        match self.invalid_response_field(resp, uses_session) {
             Some(field) => Err(Error::Protocol(format!(
                 "invalid {field} in query response"
             ))),
@@ -1200,8 +1210,13 @@ impl APIClient {
 
     /// The first query response field that later requests cannot send back:
     /// the query id, node id or warehouse as a header, or `next_uri` as an
-    /// HTTP(S) URL.
-    fn invalid_response_field(&self, resp: &QueryResponse) -> Option<&'static str> {
+    /// HTTP(S) URL. The warehouse matters only if the response session is
+    /// applied.
+    fn invalid_response_field(
+        &self,
+        resp: &QueryResponse,
+        uses_session: bool,
+    ) -> Option<&'static str> {
         let warehouse = resp
             .session
             .as_ref()
@@ -1211,7 +1226,7 @@ impl APIClient {
             Some("id")
         } else if resp.node_id.as_deref().is_some_and(|n| !is_header_value(n)) {
             Some("node_id")
-        } else if warehouse.is_some_and(|w| !is_header_value(w)) {
+        } else if uses_session && warehouse.is_some_and(|w| !is_header_value(w)) {
             Some("warehouse")
         } else if let Some(Err(_)) = resp.next_uri.as_deref().map(|u| self.page_endpoint(u)) {
             Some("next_uri")
@@ -1464,7 +1479,9 @@ impl APIClient {
         if let Some(err) = resp.error {
             return Err(self.auth.sanitize_error(Error::QueryFailed(err)));
         }
-        self.check_response_fields(&resp)?;
+        // The detached session is never applied; check only what paging and
+        // cleanup send back.
+        self.check_fields(&resp, false)?;
         Ok(resp)
     }
 
