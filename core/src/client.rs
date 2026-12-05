@@ -1479,9 +1479,11 @@ impl APIClient {
         if let Some(err) = resp.error {
             return Err(self.auth.sanitize_error(Error::QueryFailed(err)));
         }
-        // The detached session is never applied; check only what paging and
-        // cleanup send back.
-        self.check_fields(&resp, false)?;
+        // The detached session is never applied, and a terminal response
+        // needs no paging or cleanup. Check only what later requests send back.
+        if resp.next_uri.is_some() {
+            self.check_fields(&resp, false)?;
+        }
         Ok(resp)
     }
 
