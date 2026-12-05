@@ -306,9 +306,16 @@ impl Error {
     pub(crate) fn from_send(e: reqwest::Error, maybe_sent: bool) -> Self {
         let e = e.without_url();
         let message = describe_reqwest_error(&e);
-        if e.is_builder() {
+        if maybe_sent {
+            // Includes builder errors raised by a response, such as a
+            // redirect to an unsupported scheme after the first hop.
+            Error::OutcomeUnknown {
+                message,
+                source: Some(Box::new(e)),
+            }
+        } else if e.is_builder() {
             Error::BadArgument(message)
-        } else if e.is_connect() && !maybe_sent {
+        } else if e.is_connect() {
             Error::ConnectFailed {
                 message,
                 source: Some(Box::new(e)),

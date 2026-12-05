@@ -208,7 +208,18 @@ mod tests {
         let err = upload(format!("http://127.0.0.1:{closed}/key")).await;
         assert!(matches!(err, Error::ConnectFailed { .. }), "{err:?}");
 
-        // The first hop receives the whole PUT, then redirects to a closed port.
+        // The first hop receives the whole PUT, then redirects to a closed
+        // port or to an unsupported scheme.
+        for location in [
+            format!("http://127.0.0.1:{closed}/key"),
+            "ftp://127.0.0.1/key".to_string(),
+        ] {
+            let err = upload_redirected_to(location).await;
+            assert!(matches!(err, Error::OutcomeUnknown { .. }), "{err:?}");
+        }
+    }
+
+    async fn upload_redirected_to(location: String) -> Error {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -221,13 +232,13 @@ mod tests {
                 request.extend_from_slice(&chunk[..n]);
             }
             let reply = format!(
-                "HTTP/1.1 303 See Other\r\nLocation: http://127.0.0.1:{closed}/key\r\n\
+                "HTTP/1.1 303 See Other\r\nLocation: {location}\r\n\
                  Content-Length: 0\r\nConnection: close\r\n\r\n"
             );
             stream.write_all(reply.as_bytes()).await.unwrap();
         });
         let err = upload(format!("http://127.0.0.1:{port}/key")).await;
-        assert!(matches!(err, Error::OutcomeUnknown { .. }), "{err:?}");
         server.await.unwrap();
+        err
     }
 }
