@@ -552,9 +552,14 @@ async fn invalid_warehouse_keeps_the_server_query_id() {
 
 #[tokio::test]
 async fn detached_kill_checks_only_the_fields_it_uses() {
-    for (next_uri, ok) in [
-        (json!("/v1/query/k1/final"), true),
-        (json!("ftp://x/final"), false),
+    let final_uri = json!("/v1/query/k1/final");
+    for (next_uri, id, node_id, ok) in [
+        (final_uri.clone(), "k1", "n1", true),
+        (json!("ftp://x/final"), "k1", "n1", false),
+        // A terminal response sends nothing back, so its routing fields are unused.
+        (Value::Null, "bad\nid", "bad\nnode", true),
+        // Cleanup sends the id and node back.
+        (final_uri, "k1", "bad\nnode", false),
     ] {
         let next = next_uri.clone();
         let server = MockServer::new(move |request| match request.path.as_str() {
@@ -562,7 +567,12 @@ async fn detached_kill_checks_only_the_fields_it_uses() {
                 let mut reply = kill_statement_reply(None);
                 // Never applied by a detached statement.
                 reply["session"] = json!({"settings": {"warehouse": "bad\nwh"}});
+                reply["id"] = json!(id);
+                reply["node_id"] = json!(node_id);
                 reply["next_uri"] = next.clone();
+                if next.is_null() {
+                    reply["state"] = json!("Succeeded");
+                }
                 MockReply::json(reply)
             }
             _ => ok_reply(),
@@ -574,7 +584,7 @@ async fn detached_kill_checks_only_the_fields_it_uses() {
             result.unwrap();
         } else {
             let err = result.unwrap_err();
-            assert!(err.to_string().contains("next_uri"), "{err}");
+            assert!(err.to_string().contains("in query response"), "{err}");
         }
     }
 }
