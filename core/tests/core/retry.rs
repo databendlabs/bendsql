@@ -497,34 +497,40 @@ async fn invalid_later_page_releases_the_server_result_once() {
         };
         (200, "application/json", body.to_string())
     });
-    let (port, requests, server) = spawn_test_server(handler);
-    let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
-    let pages = client.start_query("SELECT 1", false, None).await.unwrap();
-    let (mut pages, _, _) = pages.wait_for_schema(false).await.unwrap();
-    pages.next().await.unwrap().unwrap();
-    let err = pages.next().await.unwrap().err().unwrap();
-    assert!(matches!(err, Error::Protocol(_)), "{err:?}");
-    drop(pages);
-    let paths = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let paths: Vec<String> = requests
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|r| r.path.clone())
-                .collect();
-            if paths.len() >= 3 {
-                return paths;
+    for use_query_all in [true, false] {
+        let (port, requests, server) = spawn_test_server(handler.clone());
+        let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+        // query_all reads the pages without registering heartbeats.
+        let err = if use_query_all {
+            client.query_all("SELECT 1", None).await.err().unwrap()
+        } else {
+            let pages = client.start_query("SELECT 1", false, None).await.unwrap();
+            let (mut pages, _, _) = pages.wait_for_schema(false).await.unwrap();
+            pages.next().await.unwrap().unwrap();
+            pages.next().await.unwrap().err().unwrap()
+        };
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        let paths = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let paths: Vec<String> = requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.path.clone())
+                    .collect();
+                if paths.len() >= 3 {
+                    return paths;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert_eq!(requests.lock().unwrap().len(), 3);
-    assert_eq!(paths[2], "/v1/query/query-id/final");
-    server.abort();
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        assert_eq!(paths[2], "/v1/query/query-id/final");
+        server.abort();
+    }
 }
 
 #[tokio::test]

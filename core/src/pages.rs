@@ -235,11 +235,15 @@ impl Stream for Pages {
                         return Poll::Ready(Some(Err(error)));
                     }
                     if let Err(error) = self.client.check_response_fields(&resp) {
-                        // Stop paging, but release the server result with the
-                        // query id and node recorded earlier, not this page.
-                        self.next_uri = None;
-                        self.client.finalize_query(&self.query_id);
+                        // Stop paging, but release a still running result with
+                        // the query id and node validated on the first page,
+                        // not this page. Heartbeat registration is not needed.
+                        let running = self.next_uri.take().is_some();
                         self.client.unregister_query_for_heartbeat(&self.query_id);
+                        if running {
+                            self.client
+                                .final_query_in_background(&self.query_id, self.node_id.clone());
+                        }
                         let error = match self.password_change.take() {
                             Some(change) => change.finish_error(error),
                             None => error,
