@@ -235,7 +235,10 @@ impl Stream for Pages {
                         return Poll::Ready(Some(Err(error)));
                     }
                     if let Err(error) = self.client.check_response_fields(&resp) {
+                        // Stop paging, but release the server result with the
+                        // query id and node recorded earlier, not this page.
                         self.next_uri = None;
+                        self.client.finalize_query(&self.query_id);
                         self.client.unregister_query_for_heartbeat(&self.query_id);
                         let error = match self.password_change.take() {
                             Some(change) => change.finish_error(error),

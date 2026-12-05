@@ -314,6 +314,9 @@ pub struct APIClient {
 
     presign: Mutex<PresignMode>,
     last_node_id: Mutex<Option<String>>,
+    /// The server sent an invalid node id. A sticky session can then no
+    /// longer be routed to its node, so sticky requests fail locally.
+    sticky_node_invalid: AtomicBool,
     last_query_id: Mutex<LastQueryId>,
     owned_queries: Mutex<OwnedQueries>,
 
@@ -862,7 +865,22 @@ impl APIClient {
     }
 
     pub fn set_last_node_id(&self, node_id: String) {
-        *self.last_node_id.lock() = Some(node_id)
+        *self.last_node_id.lock() = Some(node_id);
+        self.sticky_node_invalid.store(false, Ordering::Relaxed);
+    }
+
+    /// The sticky node header for this session. Never falls back to an older
+    /// node after the server sent an invalid one.
+    fn sticky_node(&self) -> Result<Option<HeaderValue>> {
+        if self.sticky_node_invalid.load(Ordering::Relaxed) {
+            return Err(Error::Protocol(
+                "the server sent an invalid node id for a sticky session; reconnect to continue"
+                    .to_string(),
+            ));
+        }
+        self.last_node_id()
+            .map(|node_id| sticky_node_header(&node_id))
+            .transpose()
     }
 
     pub fn set_last_query_id(&self, query_id: Option<String>) {
@@ -1013,8 +1031,8 @@ impl APIClient {
         }
 
         if need_sticky {
-            if let Some(node_id) = self.last_node_id() {
-                headers.insert(HEADER_STICKY_NODE, sticky_node_header(&node_id)?);
+            if let Some(node) = self.sticky_node()? {
+                headers.insert(HEADER_STICKY_NODE, node);
             }
         }
         let builder = self.cli.post(endpoint).json(&req);
@@ -1143,6 +1161,10 @@ impl APIClient {
             }
         }
         self.handle_session(&resp.session).await;
+        if is_first && resp.node_id.is_some() && node_id.is_none() {
+            // Do not keep routing this session to the previous node.
+            self.sticky_node_invalid.store(true, Ordering::Relaxed);
+        }
         // A definitive SQL error wins over a malformed routing field.
         if let Some(err) = &resp.error {
             return Err(self.auth.sanitize_error(Error::QueryFailed(err.clone())));
@@ -1877,8 +1899,8 @@ impl APIClient {
         if self.transport.is_cloud_webapi()
             && self.session_state.lock().need_sticky.unwrap_or(false)
         {
-            if let Some(node_id) = self.last_node_id() {
-                headers.insert(HEADER_STICKY_NODE, sticky_node_header(&node_id)?);
+            if let Some(node) = self.sticky_node()? {
+                headers.insert(HEADER_STICKY_NODE, node);
             }
         }
         let builder = self.cli.post(endpoint).json(&body).headers(headers);
@@ -1937,8 +1959,8 @@ impl APIClient {
         let need_sticky = session_state.need_sticky.unwrap_or(false);
         let mut headers = self.make_headers(None)?;
         if need_sticky {
-            if let Some(node_id) = self.last_node_id() {
-                headers.insert(HEADER_STICKY_NODE, sticky_node_header(&node_id)?);
+            if let Some(node) = self.sticky_node()? {
+                headers.insert(HEADER_STICKY_NODE, node);
             }
         }
         let builder = self.cli.post(endpoint).headers(headers);
@@ -2020,7 +2042,7 @@ impl APIClient {
                         if let Some(state) = submission.as_mut() {
                             state.attempt_not_sent(previously_may_have_reached_server);
                         }
-                    } else {
+                    } else if !err.is_builder() {
                         maybe_sent = true;
                     }
                     if let Some(reason) = Self::retry_reason_for_reqwest(&err)
@@ -2380,6 +2402,7 @@ impl Default for APIClient {
             presign: Mutex::new(PresignMode::Auto),
             route_hint: RouteHintGenerator::new(),
             last_node_id: Default::default(),
+            sticky_node_invalid: AtomicBool::new(false),
             disable_server_side_params: false,
             disable_login: false,
             query_result_format: "json".to_string(),
