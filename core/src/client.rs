@@ -42,7 +42,7 @@ use log::{debug, error, info, warn};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use percent_encoding::percent_decode_str;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE, LOCATION};
 use reqwest::multipart::{Form, Part};
 use reqwest::{
     Body, Client as HttpClient, Error as ReqwestError, Request, RequestBuilder, StatusCode,
@@ -2107,6 +2107,13 @@ impl APIClient {
 
             let status = response.status();
             let headers = response.headers().clone();
+            // Redirects are not followed. Explain the common one: a server
+            // that requires HTTPS while the DSN has sslmode=disable.
+            if status.is_redirection() {
+                if let Some(hint) = https_redirect_hint(request.url(), &headers) {
+                    return Err(Error::BadArgument(hint).with_context(request_kind.clone()));
+                }
+            }
             self.transport
                 .observe_response(&headers)
                 .map_err(|error| error.with_context(request_kind.clone()))?;
@@ -2359,6 +2366,19 @@ fn header_value(name: &str, value: &str) -> Result<HeaderValue> {
         .map_err(|e| Error::BadArgument(format!("invalid value for header {name}: {e}")))
 }
 
+/// A redirect from plain HTTP to HTTPS on the same host means the server
+/// requires TLS.
+fn https_redirect_hint(url: &Url, headers: &HeaderMap) -> Option<String> {
+    if url.scheme() != "http" {
+        return None;
+    }
+    let location = headers.get(LOCATION)?.to_str().ok()?;
+    let target = url.join(location).ok()?;
+    (target.scheme() == "https" && target.host_str() == url.host_str()).then(|| {
+        "the server redirects plain HTTP to HTTPS; remove sslmode=disable from the DSN".to_string()
+    })
+}
+
 fn is_header_value(value: &str) -> bool {
     HeaderValue::from_str(value).is_ok()
 }
@@ -2556,6 +2576,19 @@ mod test {
         let client = APIClient::from_dsn("databend://app.databend.com/db1").await?;
         assert_eq!(client.current_catalog(), None);
         Ok(())
+    }
+
+    #[test]
+    fn https_redirect_hint_only_for_same_host_upgrade() {
+        let url = Url::parse("http://db.example.com:8000/v1/query").unwrap();
+        let hint = |location: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(LOCATION, HeaderValue::from_str(location).unwrap());
+            https_redirect_hint(&url, &headers)
+        };
+        assert!(hint("https://db.example.com/v1/query").is_some());
+        assert!(hint("https://other.example.com/v1/query").is_none());
+        assert!(hint("/v1/other").is_none());
     }
 
     #[tokio::test]

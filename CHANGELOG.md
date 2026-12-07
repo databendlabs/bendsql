@@ -61,7 +61,9 @@ looks like a broken server response.
   download is now `Response { status, .. }` instead of `IO`.
 - The native HTTP client no longer follows redirects, matching Cloud WebAPI.
   A followed redirect could hide that the first hop already received the
-  request, so a later connect failure was not safe to retry.
+  request, so a later connect failure was not safe to retry. A redirect from
+  `http` to `https` on the same host is reported as `BadArgument` with a hint
+  to remove `sslmode=disable`; other redirects are `Response` errors.
 - Presigned uploads and downloads still follow object store redirects; a
   connect failure or an unsupported redirect target after a followed redirect
   is `OutcomeUnknown`, not `ConnectFailed` or `BadArgument`. Downloads now keep a presigned `Content-Length` header;
