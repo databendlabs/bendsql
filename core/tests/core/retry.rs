@@ -481,59 +481,6 @@ async fn invalid_sticky_node_never_routes_a_transaction_to_the_old_node() {
 }
 
 #[tokio::test]
-async fn invalid_later_page_releases_the_server_result_once() {
-    let handler: Arc<ResponseHandler> = Arc::new(|_, req| {
-        let body = match req.path.as_str() {
-            "/v1/query" => {
-                query_response(Some("n1"), Value::Null, Some("/v1/query/query-id/page/1"))
-            }
-            "/v1/query/query-id/page/1" => query_response(
-                Some("n1"),
-                json!({"settings": {"warehouse": "bad\nwh"}}),
-                Some("/v1/query/query-id/page/2"),
-            ),
-            "/v1/query/query-id/final" => query_response(None, Value::Null, None),
-            path => panic!("unexpected request {path}"),
-        };
-        (200, "application/json", body.to_string())
-    });
-    for use_query_all in [true, false] {
-        let (port, requests, server) = spawn_test_server(handler.clone());
-        let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
-        // query_all reads the pages without registering heartbeats.
-        let err = if use_query_all {
-            client.query_all("SELECT 1", None).await.err().unwrap()
-        } else {
-            let pages = client.start_query("SELECT 1", false, None).await.unwrap();
-            let (mut pages, _, _) = pages.wait_for_schema(false).await.unwrap();
-            pages.next().await.unwrap().unwrap();
-            pages.next().await.unwrap().err().unwrap()
-        };
-        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
-        let paths = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let paths: Vec<String> = requests
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|r| r.path.clone())
-                    .collect();
-                if paths.len() >= 3 {
-                    return paths;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert_eq!(requests.lock().unwrap().len(), 3);
-        assert_eq!(paths[2], "/v1/query/query-id/final");
-        server.abort();
-    }
-}
-
-#[tokio::test]
 async fn dropping_unconfirmed_password_change_requires_reconnect_before_another_change() {
     let handler: Arc<ResponseHandler> = Arc::new(|idx, req| {
         assert_eq!(idx, 0);

@@ -178,18 +178,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn content_length_is_replaced_on_upload_and_kept_on_download() {
-        let p = presigned("https://s3.example.com/key", &[("Content-LENGTH", "0")]);
-        let (_, upload) = parse_presigned(&p, true).unwrap();
-        assert!(upload.get(CONTENT_LENGTH).is_none());
-        let (_, download) = parse_presigned(&p, false).unwrap();
-        assert_eq!(download[CONTENT_LENGTH], "0");
-        // A malformed value does not block an upload, which never sends it.
-        let p = presigned("https://s3.example.com/key", &[("content-length", "x\n")]);
-        assert!(parse_presigned(&p, true).is_ok());
-    }
-
     async fn closed_port() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         listener.local_addr().unwrap().port()

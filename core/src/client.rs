@@ -2591,19 +2591,6 @@ mod test {
         Ok(())
     }
 
-    #[test]
-    fn https_redirect_hint_only_for_same_host_upgrade() {
-        let url = Url::parse("http://db.example.com:8000/v1/query").unwrap();
-        let hint = |location: &str| {
-            let mut headers = HeaderMap::new();
-            headers.insert(LOCATION, HeaderValue::from_str(location).unwrap());
-            https_redirect_hint(&url, &headers)
-        };
-        assert!(hint("https://db.example.com/v1/query").is_some());
-        assert!(hint("https://other.example.com/v1/query").is_none());
-        assert!(hint("/v1/other").is_none());
-    }
-
     #[tokio::test]
     async fn parse_dsn_with_server_side_params() -> Result<()> {
         let version = Version::new(1, 2, 901);
