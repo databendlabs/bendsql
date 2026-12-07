@@ -1502,11 +1502,18 @@ impl APIClient {
         } else {
             ("final", RequestKind::QueryFinal)
         };
-        let uri = format!("/v1/query/{query_id}/{method}");
-        let endpoint = self.join_endpoint(&uri)?;
+        // Encode the id as one path segment, so `/` or `?` in it cannot
+        // change the target.
+        let mut endpoint = self.join_endpoint("/v1/query/")?;
+        endpoint
+            .path_segments_mut()
+            .map_err(|_| Error::BadArgument("endpoint URL cannot have a path".to_string()))?
+            .pop_if_empty()
+            .push(query_id)
+            .push(method);
         let headers = self.make_headers(Some(query_id))?;
 
-        info!("{method} query: {uri}");
+        info!("{method} query: {}", endpoint.path());
 
         let mut builder = self
             .cli
@@ -1686,7 +1693,7 @@ impl APIClient {
             headers,
             url,
         };
-        presigned.validate_from_server()?;
+        presigned.validate_from_server(true)?;
         Ok(presigned)
     }
 

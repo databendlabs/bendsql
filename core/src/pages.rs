@@ -130,6 +130,12 @@ impl Pages {
         // invalid routing field.
         s.handle_password_change_response(&first_response)?;
         if let Err(error) = s.client.check_response_fields(&first_response) {
+            // A running result is not registered for heartbeats yet, so
+            // `Drop` would not release it.
+            if s.next_uri.take().is_some() {
+                s.client
+                    .final_query_in_background(&s.query_id, s.node_id.clone());
+            }
             return Err(match s.password_change.take() {
                 Some(change) => change.finish_error(error),
                 None => error,

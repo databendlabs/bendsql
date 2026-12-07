@@ -48,8 +48,17 @@ impl PresignedResponse {
     /// Check a PRESIGN result received from the server. The upload and
     /// download helpers report the same problems as `BadArgument`, since they
     /// also accept caller-built values.
-    pub fn validate_from_server(&self) -> Result<()> {
-        parse_presigned(self, self.method.eq_ignore_ascii_case("PUT"))
+    /// `upload` is the operation that was requested, not the method the
+    /// server reported.
+    pub fn validate_from_server(&self, upload: bool) -> Result<()> {
+        let expected = if upload { "PUT" } else { "GET" };
+        if !self.method.eq_ignore_ascii_case(expected) {
+            return Err(Error::Protocol(format!(
+                "unexpected method {:?} in PRESIGN result, expected {expected}",
+                self.method
+            )));
+        }
+        parse_presigned(self, upload)
             .map(|_| ())
             .map_err(|e| Error::Protocol(format!("{e} in PRESIGN result")))
     }

@@ -141,7 +141,7 @@ pub trait IConnection: Send + Sync {
             headers,
             url,
         };
-        presigned.validate_from_server()?;
+        presigned.validate_from_server(operation.eq_ignore_ascii_case("UPLOAD"))?;
         Ok(presigned)
     }
 
