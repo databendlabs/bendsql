@@ -1537,6 +1537,7 @@ impl APIClient {
             .send()
             .await
             .map_err(|e| Error::from_send(e, false))?;
+        check_https_redirect(&resp)?;
         if resp.status() != 200 {
             return Err(self
                 .auth
@@ -1737,6 +1738,7 @@ impl APIClient {
             .send()
             .await
             .map_err(|e| Error::from_send(e, false))?;
+        check_https_redirect(&resp)?;
         let status = resp.status();
         if status != 200 {
             return Err(Error::response_error(
@@ -1801,6 +1803,7 @@ impl APIClient {
             .send()
             .await
             .map_err(|e| Error::from_send(e, false))?;
+        check_https_redirect(&resp)?;
         let status = resp.status();
         if let Some(value) = resp.headers().get(HEADER_QUERY_CONTEXT) {
             let decoded = value
@@ -2364,6 +2367,16 @@ fn sql_string_literal(value: &str) -> Result<String> {
 fn header_value(name: &str, value: &str) -> Result<HeaderValue> {
     HeaderValue::from_str(value)
         .map_err(|e| Error::BadArgument(format!("invalid value for header {name}: {e}")))
+}
+
+/// The hint for requests sent directly, outside the retry helper.
+fn check_https_redirect(resp: &reqwest::Response) -> Result<()> {
+    if resp.status().is_redirection() {
+        if let Some(hint) = https_redirect_hint(resp.url(), resp.headers()) {
+            return Err(Error::BadArgument(hint));
+        }
+    }
+    Ok(())
 }
 
 /// A redirect from plain HTTP to HTTPS on the same host means the server
