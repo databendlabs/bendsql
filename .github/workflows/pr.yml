@@ -1,13 +1,17 @@
 name: PR Assistant
 
 on:
-  pull_request_target:
+  pull_request:
     branches:
       - main
     types:
       - opened
       - edited
       - synchronize
+      - reopened
+
+permissions:
+  pull-requests: read
 
 jobs:
   title:
