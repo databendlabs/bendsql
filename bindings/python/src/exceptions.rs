@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use databend_driver::{Error as DriverError, ErrorKind};
+
+use crate::async_runtime::attach_guarded;
 use pyo3::{create_exception, exceptions::PyException, prelude::*};
 
 // PEP-249 compliant exception hierarchy
@@ -258,7 +260,10 @@ pub fn map_error_to_exception(error: DriverError) -> PyErr {
         },
         _ => DatabaseError::new_err(error_msg),
     };
-    Python::attach(|py| {
+    // Async calls convert errors on a Tokio worker: attach only while the
+    // interpreter is not shutting down. The attributes are then skipped, and
+    // the result is not delivered anyway.
+    attach_guarded(|py| {
         let value = exception.value(py);
         // Setting attributes on a fresh exception instance cannot fail.
         let _ = value.setattr("code", error.code());
