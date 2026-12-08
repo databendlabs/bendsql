@@ -14,7 +14,6 @@
 
 mod cursor_ext;
 pub mod error;
-pub mod raw_rows;
 pub mod rows;
 pub mod value;
 

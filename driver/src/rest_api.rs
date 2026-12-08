@@ -15,7 +15,6 @@
 use async_trait::async_trait;
 use log::info;
 use std::collections::{BTreeMap, VecDeque};
-use std::marker::PhantomData;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -31,7 +30,6 @@ use databend_client::schema::{Schema, SchemaRef};
 use databend_client::Pages;
 use databend_client::{mask_secrets, APIClient, ResultFormatSettings};
 use databend_driver_core::error::{Error, Result};
-use databend_driver_core::raw_rows::{RawRow, RawRowIterator, RawRowWithStats};
 use databend_driver_core::rows::{
     Row, RowIterator, RowStatsIterator, RowWithStats, Rows, ServerStats,
 };
@@ -202,7 +200,7 @@ impl IConnection for RestAPIConnection {
     async fn query_iter_ext(&self, sql: &str) -> Result<RowStatsIterator> {
         info!("query iter ext: {}", mask_secrets(sql));
         let pages = self.client.start_query(sql, true, None).await?;
-        let (schema, rows) = RestAPIRows::<RowWithStats>::from_pages(pages).await?;
+        let (schema, rows) = RestAPIRows::from_pages(pages).await?;
         Ok(RowStatsIterator::new(Arc::new(schema), Box::pin(rows)))
     }
 
@@ -224,16 +222,8 @@ impl IConnection for RestAPIConnection {
     ) -> Result<RowStatsIterator> {
         info!("query iter ext with params: {}", mask_secrets(sql));
         let pages = self.client.start_query(sql, true, params).await?;
-        let (schema, rows) = RestAPIRows::<RowWithStats>::from_pages(pages).await?;
+        let (schema, rows) = RestAPIRows::from_pages(pages).await?;
         Ok(RowStatsIterator::new(Arc::new(schema), Box::pin(rows)))
-    }
-
-    // raw data response query, only for test
-    async fn query_raw_iter(&self, sql: &str) -> Result<RawRowIterator> {
-        info!("query raw iter: {}", mask_secrets(sql));
-        let pages = self.client.start_query(sql, true, None).await?;
-        let (schema, rows) = RestAPIRows::<RawRowWithStats>::from_pages(pages).await?;
-        Ok(RawRowIterator::new(Arc::new(schema), Box::pin(rows)))
     }
 
     async fn upload_to_stage(&self, stage: &str, data: Reader, size: u64) -> Result<()> {
@@ -352,7 +342,7 @@ impl<'o> RestAPIConnection {
     }
 }
 
-pub struct RestAPIRows<T> {
+pub struct RestAPIRows {
     pages: Pages,
 
     schema: SchemaRef,
@@ -360,13 +350,9 @@ pub struct RestAPIRows<T> {
 
     data: VecDeque<Vec<Option<String>>>,
     rows: VecDeque<Row>,
-
-    stats: Option<ServerStats>,
-
-    _phantom: std::marker::PhantomData<T>,
 }
 
-impl<T> RestAPIRows<T> {
+impl RestAPIRows {
     async fn from_pages(pages: Pages) -> Result<(Schema, Self)> {
         let (pages, schema, settings) = pages.wait_for_schema(true).await?;
         let rows = Self {
@@ -375,31 +361,24 @@ impl<T> RestAPIRows<T> {
             settings,
             data: Default::default(),
             rows: Default::default(),
-            stats: None,
-            _phantom: PhantomData,
         };
         Ok((schema, rows))
     }
 }
 
-impl<T: FromRowStats + std::marker::Unpin> Stream for RestAPIRows<T> {
-    type Item = Result<T>;
+impl Stream for RestAPIRows {
+    type Item = Result<RowWithStats>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(ss) = self.stats.take() {
-            return Poll::Ready(Some(Ok(T::from_stats(ss))));
-        }
-        // Skip to fetch next page if there is only one row left in buffer.
-        // Therefore, we could guarantee the `/final` called before the last row.
+        // With one row left, poll `pages` first so it can finalize before the last row.
         if self.data.len() > 1 {
-            if let Some(row) = self.data.pop_front() {
-                let row = T::try_from_raw_row(row, self.schema.clone(), &self.settings)?;
-                return Poll::Ready(Some(Ok(row)));
+            if let Some(data) = self.data.pop_front() {
+                let row = Row::try_from((self.schema.clone(), data, &self.settings))?;
+                return Poll::Ready(Some(Ok(RowWithStats::Row(row))));
             }
         } else if self.rows.len() > 1 {
             if let Some(row) = self.rows.pop_front() {
-                let row = T::from_row(row);
-                return Poll::Ready(Some(Ok(row)));
+                return Poll::Ready(Some(Ok(RowWithStats::Row(row))));
             }
         }
 
@@ -421,67 +400,20 @@ impl<T: FromRowStats + std::marker::Unpin> Stream for RestAPIRows<T> {
                         self.rows.extend(rows);
                     }
                 }
-                Poll::Ready(Some(Ok(T::from_stats(page.stats.into()))))
+                Poll::Ready(Some(Ok(RowWithStats::Stats(page.stats.into()))))
             }
             Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e.into()))),
             Poll::Ready(None) => {
                 if let Some(row) = self.rows.pop_front() {
-                    let row = T::from_row(row);
-                    Poll::Ready(Some(Ok(row)))
-                } else if let Some(row) = self.data.pop_front() {
-                    let row = T::try_from_raw_row(row, self.schema.clone(), &self.settings)?;
-                    Poll::Ready(Some(Ok(row)))
+                    Poll::Ready(Some(Ok(RowWithStats::Row(row))))
+                } else if let Some(data) = self.data.pop_front() {
+                    let row = Row::try_from((self.schema.clone(), data, &self.settings))?;
+                    Poll::Ready(Some(Ok(RowWithStats::Row(row))))
                 } else {
                     Poll::Ready(None)
                 }
             }
             Poll::Pending => Poll::Pending,
         }
-    }
-}
-
-trait FromRowStats: Send + Sync + Clone {
-    fn from_stats(stats: ServerStats) -> Self;
-    fn try_from_raw_row(
-        row: Vec<Option<String>>,
-        schema: SchemaRef,
-        tz: &ResultFormatSettings,
-    ) -> Result<Self>;
-    fn from_row(row: Row) -> Self;
-}
-
-impl FromRowStats for RowWithStats {
-    fn from_stats(stats: ServerStats) -> Self {
-        RowWithStats::Stats(stats)
-    }
-
-    fn try_from_raw_row(
-        row: Vec<Option<String>>,
-        schema: SchemaRef,
-        settings: &ResultFormatSettings,
-    ) -> Result<Self> {
-        Ok(RowWithStats::Row(Row::try_from((schema, row, settings))?))
-    }
-    fn from_row(row: Row) -> Self {
-        RowWithStats::Row(row)
-    }
-}
-
-impl FromRowStats for RawRowWithStats {
-    fn from_stats(stats: ServerStats) -> Self {
-        RawRowWithStats::Stats(stats)
-    }
-
-    fn try_from_raw_row(
-        row: Vec<Option<String>>,
-        schema: SchemaRef,
-        tz: &ResultFormatSettings,
-    ) -> Result<Self> {
-        let rows = Row::try_from((schema, row.clone(), tz))?;
-        Ok(RawRowWithStats::Row(RawRow::new(rows, row)))
-    }
-
-    fn from_row(row: Row) -> Self {
-        RawRowWithStats::Row(RawRow::from(row))
     }
 }

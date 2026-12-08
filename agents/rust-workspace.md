@@ -1,6 +1,6 @@
 # Rust Workspace
 
-Use this guide for work in `cli/`, `core/`, `driver/`, `sql/`, `macros/`, and `ttc/`.
+Use this guide for work in `cli/`, `core/`, `driver/`, `sql/`, and `macros/`.
 
 ## Ownership
 
@@ -9,7 +9,6 @@ Use this guide for work in `cli/`, `core/`, `driver/`, `sql/`, `macros/`, and `t
 - `driver/`: public Rust driver API, query execution, parameter binding
 - `sql/`: shared SQL parsing/value decoding/encoding logic
 - `macros/`: proc-macro behavior
-- `ttc/`: test-container utilities; touch only when the task is explicitly about TTC
 
 ## Change Routing
 
