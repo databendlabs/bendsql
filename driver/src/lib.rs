@@ -32,7 +32,7 @@ pub use params::Params;
 pub use databend_client::schema::{
     DataType, DecimalSize, Field, NumberDataType, Schema, SchemaRef,
 };
-pub use databend_driver_core::error::{Error, Result};
+pub use databend_driver_core::error::{Error, ErrorKind, Result};
 pub use databend_driver_core::rows::{
     Row, RowIterator, RowStatsIterator, RowWithStats, ServerStats,
 };

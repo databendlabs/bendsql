@@ -396,7 +396,10 @@ async fn password_change_failure_and_other_user_keep_old_credentials() {
     let result = client
         .query_all("ALTER USER USER() IDENTIFIED BY 'bad'", None)
         .await;
-    assert!(matches!(result, Err(Error::QueryFailed(_))));
+    assert!(matches!(
+        result.as_ref().map_err(Error::innermost),
+        Err(Error::QueryFailed(_))
+    ));
     client
         .query_all("ALTER USER bob IDENTIFIED BY 'new'", None)
         .await

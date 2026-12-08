@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use databend_driver_core::error::Error as CoreError;
-use http::StatusCode;
+use databend_driver::{Error as DriverError, ErrorKind};
 use pyo3::{create_exception, exceptions::PyException, prelude::*};
 
 // PEP-249 compliant exception hierarchy
@@ -224,99 +223,49 @@ fn map_error_code_to_exception(error_code: u16, error_msg: String) -> PyErr {
     }
 }
 
-/// Map Databend driver errors to PEP-249 compliant exceptions based on the actual enum variants
-pub fn map_error_to_exception(error: CoreError) -> PyErr {
+/// Map a driver error to a PEP-249 exception carrying `code`, `sqlstate`
+/// and `query_id` attributes.
+pub fn map_error_to_exception(error: DriverError) -> PyErr {
     let error_msg = error.to_string();
-
-    match error {
+    let status = error.http_status();
+    let exception = match error.kind() {
         // The server sent data the driver cannot understand (bug or version mismatch)
-        CoreError::Protocol(_) => InterfaceError::new_err(error_msg),
-
-        // IO errors - file system operations, etc.
-        CoreError::IO(_) => OperationalError::new_err(error_msg),
-
-        // Bad argument errors - client-side programming errors
-        CoreError::BadArgument(_) => ProgrammingError::new_err(error_msg),
-
-        // API errors - delegate to the API error type
-        CoreError::Api(api_error) => map_api_error_to_exception(&api_error, error_msg),
-
-        // Convert errors - data type conversion failures
-        CoreError::Convert(_) => DataError::new_err(error_msg),
-
-        // Arrow errors - failed to decode result batches sent by the server
-        CoreError::Arrow(_) => InterfaceError::new_err(error_msg),
-    }
-}
-
-/// Map databend_client::Error to PEP-249 exceptions
-fn map_api_error_to_exception(api_error: &databend_client::Error, error_msg: String) -> PyErr {
-    match api_error {
-        // BadArgument errors are programming errors
-        databend_client::Error::BadArgument(_) => ProgrammingError::new_err(error_msg),
-
-        // IO errors are operational issues
-        databend_client::Error::IO(_) => OperationalError::new_err(error_msg),
-
-        // Request errors are operational issues (network, connectivity)
-        databend_client::Error::ConnectFailed { .. }
-        | databend_client::Error::OutcomeUnknown { .. } => OperationalError::new_err(error_msg),
-
-        // The server sent data the driver cannot understand (bug or version mismatch)
-        databend_client::Error::Protocol(_) => InterfaceError::new_err(error_msg),
-
-        // Query execution failures - categorize by error code
-        databend_client::Error::QueryFailed(error_code) => {
-            map_error_code_to_exception(error_code.code, error_msg)
-        }
-
-        // Logic errors with status codes
-        databend_client::Error::Logic(status, error_code) => {
-            match status {
-                // Authentication/Authorization errors
-                &StatusCode::UNAUTHORIZED | &StatusCode::FORBIDDEN => {
-                    OperationalError::new_err(error_msg)
-                }
-                // Bad request - typically programming errors
-                &StatusCode::BAD_REQUEST => ProgrammingError::new_err(error_msg),
-                // Not found errors
-                &StatusCode::NOT_FOUND => ProgrammingError::new_err(error_msg),
-                // Method not allowed - not supported operations
-                &StatusCode::METHOD_NOT_ALLOWED => NotSupportedError::new_err(error_msg),
-                // Unprocessable entity - data errors
-                &StatusCode::UNPROCESSABLE_ENTITY => DataError::new_err(error_msg),
-                // Server errors
-                status if status.is_server_error() => InternalError::new_err(error_msg),
-                // For other status codes, use error code for categorization
-                _ => map_error_code_to_exception(error_code.code, error_msg),
-            }
-        }
-
-        // HTTP response errors
-        databend_client::Error::Response { status, .. } => match status {
-            // Authentication errors
-            &StatusCode::UNAUTHORIZED | &StatusCode::FORBIDDEN => {
-                OperationalError::new_err(error_msg)
-            }
-            // Client errors are typically programming issues
-            status if status.is_client_error() => ProgrammingError::new_err(error_msg),
-            // Server errors are internal
-            status if status.is_server_error() => InternalError::new_err(error_msg),
-            // Default to operational error
+        ErrorKind::Protocol => InterfaceError::new_err(error_msg),
+        ErrorKind::BadArgument => ProgrammingError::new_err(error_msg),
+        ErrorKind::Convert => DataError::new_err(error_msg),
+        ErrorKind::Io
+        | ErrorKind::ConnectFailed
+        | ErrorKind::OutcomeUnknown
+        | ErrorKind::Authentication => OperationalError::new_err(error_msg),
+        ErrorKind::Server => match status {
+            Some(401 | 403) => OperationalError::new_err(error_msg),
+            Some(400 | 404) => ProgrammingError::new_err(error_msg),
+            Some(405) => NotSupportedError::new_err(error_msg),
+            Some(422) => DataError::new_err(error_msg),
+            Some(500..) => InternalError::new_err(error_msg),
+            // A SQL error, or another status: categorize by error code
+            _ => match error.code() {
+                Some(code) => map_error_code_to_exception(code, error_msg),
+                None => DatabaseError::new_err(error_msg),
+            },
+        },
+        ErrorKind::Response => match status {
+            Some(401 | 403) => OperationalError::new_err(error_msg),
+            Some(400..=499) => ProgrammingError::new_err(error_msg),
+            Some(500..) => InternalError::new_err(error_msg),
+            // Including a query that no longer exists
             _ => OperationalError::new_err(error_msg),
         },
-
-        // Query not found - session expired, connection issues
-        databend_client::Error::QueryNotFound(_) => OperationalError::new_err(error_msg),
-
-        // Authentication failures
-        databend_client::Error::AuthFailure(_) => OperationalError::new_err(error_msg),
-
-        // Wrapped errors - unwrap and recurse
-        databend_client::Error::WithContext { inner, .. } => {
-            map_api_error_to_exception(inner, error_msg)
-        }
-    }
+        _ => DatabaseError::new_err(error_msg),
+    };
+    Python::attach(|py| {
+        let value = exception.value(py);
+        // Setting attributes on a fresh exception instance cannot fail.
+        let _ = value.setattr("code", error.code());
+        let _ = value.setattr("sqlstate", error.sql_state());
+        let _ = value.setattr("query_id", error.query_id());
+    });
+    exception
 }
 
 /// Register all exceptions with the Python module

@@ -103,6 +103,28 @@ await otherConn.killQuery(id);
   This requires a Databend server newer than v1.2.965. Error `1053` means the
   query was not found or already finished; `1063` means permission denied.
 
+### Errors
+
+A failed call rejects with an `Error` (typed as `DatabendError`) that has:
+
+- `errorCode`: the Databend error code, if the server reported the error.
+- `sqlState`: the SQLSTATE. Newer servers send it; for older ones the driver
+  maps it from `errorCode`. Errors raised by the driver use, for example,
+  `08001` when the connection cannot be established and `22023` for an
+  invalid argument.
+- `queryId`: the ID of the query the error belongs to, if known.
+
+`RowIterator.next()` and `RowIteratorExt.next()` resolve to such an `Error`
+instead of rejecting.
+
+```javascript
+try {
+  await conn.exec("SELECT * FROM missing");
+} catch (err) {
+  console.log(err.errorCode, err.sqlState, err.queryId); // 1025 42P01 ...
+}
+```
+
 ## Type Mapping
 
 [Databend Types](https://docs.databend.com/sql/sql-reference/data-types/)

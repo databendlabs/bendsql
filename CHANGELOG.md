@@ -109,6 +109,35 @@ looks like a broken server response.
   of `ProgrammingError`. An invalid DSN raises `ProgrammingError` instead of
   `DataError`.
 
+### Error code, SQLSTATE and query ID
+
+Every error now reports its Databend error code, SQLSTATE and query ID, in
+Rust, Python and Node.js.
+
+- `databend_driver::Error` is now an opaque struct. Match on `err.kind()`
+  (`ErrorKind`: `BadArgument`, `ConnectFailed`, `OutcomeUnknown`, `Protocol`,
+  `Io`, `Convert`, `Authentication`, `Server`, `Response`) instead of the
+  variants. Build one with `Error::bad_argument`, `Error::protocol` or
+  `Error::io`. `code()`, `sql_state()`, `query_id()` and `http_status()`
+  return the details.
+- SQLSTATE comes from the server (`sql_state` in the error, sent since
+  databendlabs/databend#21349). For older servers it is mapped from the error
+  code with the server's table; unknown codes map to `XX000`. Errors raised
+  by the client use `22023` (invalid argument), `08001` (connection not
+  established), `08007` (outcome unknown), `08P01` (protocol), `58030` (I/O),
+  `22000` (conversion), `55000` (query no longer exists), `28000` (HTTP 401
+  or 403) and `58000` (other HTTP errors).
+- `databend_client::Error` has `code()`, `sql_state()`, `query_id()` and
+  `server_error()`, and `ErrorCode` has `sql_state`. A SQL error now carries
+  the query ID, so its message includes `query_id=...`.
+- Python: every `databend_driver.Error` has `code`, `sqlstate` and
+  `query_id`.
+- Node.js: errors have `errorCode`, `sqlState` and `queryId`, typed as
+  `DatabendError`. This applies to rejected calls and to the errors that
+  `RowIterator.next()` resolves to.
+- The CLI treats an authentication failure wrapped with request context as
+  one, and no longer checks Flight SQL error messages.
+
 ### Types
 
 - Decode Databend's `TIMESTAMP_NTZ` (a wall-clock timestamp without a

@@ -69,7 +69,7 @@ impl FromStr for LoadMethod {
         match s.to_lowercase().as_str() {
             "stage" => Ok(LoadMethod::Stage),
             "streaming" => Ok(LoadMethod::Streaming),
-            _ => Err(Error::BadArgument(format!("invalid load method: {s}"))),
+            _ => Err(Error::bad_argument(format!("invalid load method: {s}"))),
         }
     }
 }
@@ -99,14 +99,14 @@ impl Client {
 
     pub async fn get_conn(&self) -> Result<Connection> {
         let u =
-            Url::parse(&self.dsn).map_err(|e| Error::BadArgument(format!("invalid DSN: {e}")))?;
+            Url::parse(&self.dsn).map_err(|e| Error::bad_argument(format!("invalid DSN: {e}")))?;
         let has_org = u.query_pairs().any(|(key, _)| key == "org");
         if !has_org
             && (u.query_pairs().any(|(key, _)| key == "cloud_api_token")
                 || u.host_str().is_some_and(is_cloud_webapi_host))
         {
-            return Err(Error::BadArgument(
-                "Cloud WebAPI requires org (Organization ID); cloud_api_token alone does not select Cloud mode".into(),
+            return Err(Error::bad_argument(
+                "Cloud WebAPI requires org (Organization ID); cloud_api_token alone does not select Cloud mode",
             ));
         }
         match u.scheme() {
@@ -116,7 +116,7 @@ impl Client {
                     inner: Box::new(conn),
                 })
             }
-            _ => Err(Error::BadArgument(format!(
+            _ => Err(Error::bad_argument(format!(
                 "Unsupported scheme: {}",
                 u.scheme()
             ))),

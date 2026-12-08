@@ -372,7 +372,7 @@ async fn failed_response_retains_submitted_query_id() {
                 .unwrap_err();
             let sent_id = received_query_id(&server).await;
             if fault == "sql" {
-                assert!(matches!(error, Error::QueryFailed(_)));
+                assert!(matches!(error.innermost(), Error::QueryFailed(_)));
                 assert_ne!(sent_id, "server-failed-query-id");
                 assert_eq!(
                     client.last_query_id().as_deref(),
@@ -511,7 +511,7 @@ async fn cloud_missing_header_does_not_mask_http_decode_or_sql_errors() {
         match failure {
             "http" => assert_eq!(error.status_code(), Some(StatusCode::FORBIDDEN)),
             "decode" | "field" => assert!(matches!(error, Error::Protocol(_))),
-            "sql" => assert!(matches!(error, Error::QueryFailed(_))),
+            "sql" => assert!(matches!(error.innermost(), Error::QueryFailed(_))),
             _ => unreachable!(),
         }
         client
@@ -659,7 +659,7 @@ async fn missing_stats_defaults_do_not_hide_malformed_rows_or_query_errors() {
         .await
         .err()
         .unwrap();
-    assert!(matches!(err, Error::QueryFailed(_)));
+    assert!(matches!(err.innermost(), Error::QueryFailed(_)));
     assert!(!format!("{err:?}").contains(TOKEN));
     assert_eq!(server.requests.lock().len(), 1);
 }

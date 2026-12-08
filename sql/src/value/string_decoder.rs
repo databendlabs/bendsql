@@ -47,9 +47,7 @@ impl TryFrom<(&DataType, Option<String>, &ResultFormatSettings)> for Value {
             None => match t {
                 DataType::Null => Ok(Self::Null),
                 DataType::Nullable(_) => Ok(Self::Null),
-                _ => Err(Error::Protocol(
-                    "NULL value for non-nullable field".to_string(),
-                )),
+                _ => Err(Error::protocol("NULL value for non-nullable field")),
             },
         }
     }
@@ -573,7 +571,7 @@ fn parse_binary_value(value: &str, settings: &ResultFormatSettings) -> Result<Ve
         BinaryFormat::Hex => Ok(hex::decode(value).map_err(Error::protocol)?),
         BinaryFormat::Base64 => BASE64_STANDARD
             .decode(value)
-            .map_err(|error| Error::Protocol(error.to_string())),
+            .map_err(|error| Error::protocol(error.to_string())),
         BinaryFormat::Utf8 | BinaryFormat::Utf8Lossy => Ok(value.as_bytes().to_vec()),
     }
 }
@@ -600,7 +598,7 @@ fn parse_timestamp(ts_string: &str, tz: &TimeZone) -> Result<Value> {
             .and_then(|(_, offset)| offset.fix().from_local_datetime(&local).single())
             .map(|dt| dt.with_timezone(tz)),
     }
-    .ok_or_else(|| Error::Protocol(format!("time {ts_string} not exists in timezone {tz}")))?;
+    .ok_or_else(|| Error::protocol(format!("time {ts_string} not exists in timezone {tz}")))?;
     Ok(Value::Timestamp(dt))
 }
 

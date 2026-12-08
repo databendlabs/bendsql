@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::sql_state::server_sql_state;
 use serde::Deserialize;
 use std::fmt::{Display, Formatter};
 
@@ -20,6 +21,20 @@ pub struct ErrorCode {
     pub code: u16,
     pub message: String,
     pub detail: Option<String>,
+    /// Sent by servers since databendlabs/databend#21349.
+    #[serde(default)]
+    pub sql_state: Option<String>,
+}
+
+impl ErrorCode {
+    /// The SQLSTATE sent by the server, or the one of `code` for older
+    /// servers.
+    pub fn sql_state(&self) -> &str {
+        match &self.sql_state {
+            Some(state) if state.len() == 5 => state,
+            _ => server_sql_state(self.code),
+        }
+    }
 }
 
 /// try to decode to this when status code is not 200.
@@ -37,5 +52,20 @@ impl Display for ErrorCode {
             }
             _ => write!(f, "[{}]{}", self.code, self.message,),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ErrorCode;
+
+    #[test]
+    fn sql_state_prefers_the_server_value() {
+        let decode = |json: &str| serde_json::from_str::<ErrorCode>(json).unwrap();
+        // Older servers send no SQLSTATE: map it from the code.
+        let old = decode(r#"{"code": 1025, "message": "Unknown table"}"#);
+        assert_eq!(old.sql_state(), "42P01");
+        let new = decode(r#"{"code": 1025, "message": "Unknown table", "sql_state": "XXXXX"}"#);
+        assert_eq!(new.sql_state(), "XXXXX");
     }
 }

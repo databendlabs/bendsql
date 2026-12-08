@@ -143,11 +143,11 @@ impl Value {
                             let unix_ts = v as u64 as i64;
                             let offset = (v >> 64) as i32;
                             let offset = FixedOffset::east_opt(offset).ok_or_else(|| {
-                                Error::Protocol(format!("invalid offset: {offset}"))
+                                Error::protocol(format!("invalid offset: {offset}"))
                             })?;
                             let timestamp =
                                 DateTime::from_timestamp_micros(unix_ts).ok_or_else(|| {
-                                    Error::Protocol(format!("Invalid timestamp_micros {unix_ts}"))
+                                    Error::protocol(format!("Invalid timestamp_micros {unix_ts}"))
                                 })?;
                             Ok(Value::TimestampTz(timestamp.with_timezone(&offset)))
                         }
@@ -163,7 +163,7 @@ impl Value {
                         Some(array) => {
                             let ts = array.value(seq);
                             let dt = DateTime::from_timestamp_micros(ts).ok_or_else(|| {
-                                Error::Protocol(format!("Invalid timestamp_micros {ts}"))
+                                Error::protocol(format!("Invalid timestamp_micros {ts}"))
                             })?;
                             Ok(Value::TimestampNtz(dt.naive_utc()))
                         }
@@ -410,7 +410,7 @@ impl Value {
                             None => {
                                 let timestamp =
                                     DateTime::from_timestamp_micros(ts).ok_or_else(|| {
-                                        Error::Protocol(format!("Invalid timestamp_micros {ts}"))
+                                        Error::protocol(format!("Invalid timestamp_micros {ts}"))
                                     })?;
                                 let dt = timestamp.with_timezone(&settings.timezone);
                                 Ok(Value::Timestamp(dt))

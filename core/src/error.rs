@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::error_code::ErrorCode;
+use crate::sql_state;
 use reqwest::StatusCode;
 use std::error::Error as StdError;
 
@@ -241,6 +242,61 @@ impl Error {
         }
     }
 
+    /// The Databend error code, for errors the server reported.
+    pub fn code(&self) -> Option<u16> {
+        self.server_error().map(|ec| ec.code)
+    }
+
+    /// The SQLSTATE of this error. Server errors use the one the server
+    /// sent, or the one of their code for older servers. Errors raised by
+    /// the client use the constants in [`crate::sql_state`].
+    pub fn sql_state(&self) -> &str {
+        if let Some(ec) = self.server_error() {
+            return ec.sql_state();
+        }
+        match self.innermost() {
+            Self::BadArgument(_) => sql_state::INVALID_PARAMETER_VALUE,
+            Self::IO(_) => sql_state::IO_ERROR,
+            Self::ConnectFailed { .. } => sql_state::CONNECTION_NOT_ESTABLISHED,
+            Self::OutcomeUnknown { .. } => sql_state::OUTCOME_UNKNOWN,
+            Self::Protocol(_) => sql_state::PROTOCOL_VIOLATION,
+            Self::QueryNotFound(_) => sql_state::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            Self::Response { status, .. }
+                if *status == StatusCode::UNAUTHORIZED || *status == StatusCode::FORBIDDEN =>
+            {
+                sql_state::INVALID_AUTHORIZATION
+            }
+            Self::Response { .. } => sql_state::SYSTEM_ERROR,
+            Self::QueryFailed(_)
+            | Self::Logic(..)
+            | Self::AuthFailure(_)
+            | Self::WithContext { .. } => sql_state::INTERNAL_ERROR,
+        }
+    }
+
+    /// The ID of the query the error belongs to, if known.
+    pub fn query_id(&self) -> Option<&str> {
+        let mut current = self;
+        while let Self::WithContext {
+            inner, query_id, ..
+        } = current
+        {
+            if let Some(query_id) = query_id {
+                return Some(query_id);
+            }
+            current = inner;
+        }
+        None
+    }
+
+    /// The error the server reported, with its code and message.
+    pub fn server_error(&self) -> Option<&ErrorCode> {
+        match self.innermost() {
+            Self::QueryFailed(ec) | Self::Logic(_, ec) | Self::AuthFailure(ec) => Some(ec),
+            _ => None,
+        }
+    }
+
     pub fn status_code(&self) -> Option<StatusCode> {
         match self {
             Self::Logic(status, ..) => Some(*status),
@@ -270,19 +326,19 @@ impl std::fmt::Display for Error {
                 query_id,
                 retry_times,
             } => {
-                write!(f, "[")?;
+                let mut fields = vec![];
                 if let Some(v) = request_kind {
-                    write!(f, "request_kind={v}")?;
+                    fields.push(format!("request_kind={v}"));
                 }
                 if let Some(v) = query_id {
-                    write!(f, " query_id={v}")?;
+                    fields.push(format!("query_id={v}"));
                 }
                 if let Some(v) = retry_times {
                     if *v > 1 {
-                        write!(f, " retry_times={v}")?;
+                        fields.push(format!("retry_times={v}"));
                     }
                 }
-                write!(f, "]: {inner}")
+                write!(f, "[{}]: {inner}", fields.join(" "))
             }
         }
     }

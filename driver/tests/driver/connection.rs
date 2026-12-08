@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use databend_driver::Client;
+use databend_driver::{Client, ErrorKind};
 
 use crate::common::DEFAULT_DSN;
 
@@ -37,4 +37,19 @@ async fn trait_with_clone() {
     let row = row.unwrap();
     let (val,): (String,) = row.try_into().unwrap();
     assert_eq!(val, "world");
+}
+
+#[tokio::test]
+async fn sql_error_reports_code_sql_state_and_query_id() {
+    let dsn = option_env!("TEST_DATABEND_DSN").unwrap_or(DEFAULT_DSN);
+    let conn = Client::new(dsn.to_string()).get_conn().await.unwrap();
+    let err = conn
+        .exec("SELECT * FROM missing_table_for_error_attributes")
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Server, "{err}");
+    assert_eq!(err.code(), Some(1025), "{err}");
+    assert_eq!(err.sql_state(), "42P01", "{err}");
+    assert_eq!(err.query_id(), conn.last_query_id().as_deref(), "{err}");
+    assert!(err.query_id().is_some(), "{err}");
 }

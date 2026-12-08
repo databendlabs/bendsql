@@ -369,6 +369,19 @@ class NotSupportedError(DatabaseError): ...
 
 These exceptions are automatically mapped from Databend error codes to appropriate PEP 249 exception types based on the nature of the error.
 
+Every `databend_driver.Error` also has these attributes:
+
+- `code`: the Databend error code, or `None` if the error did not come from the server.
+- `sqlstate`: the SQLSTATE. Newer servers send it; for older ones the driver maps it from `code`. Errors raised by the driver use, for example, `08001` when the connection cannot be established and `22023` for an invalid argument.
+- `query_id`: the ID of the query the error belongs to, or `None` if unknown.
+
+```python
+try:
+    conn.exec("SELECT * FROM missing")
+except databend_driver.Error as e:
+    print(e.code, e.sqlstate, e.query_id)  # 1025 42P01 ...
+```
+
 Note: `stream_load` and `load_file` support an optional `method` parameter, it accepts two string values:
 - stage: Data is first uploaded to a temporary stage and then loaded. This is the default behavior.
 - streaming: Data is directly streamed to the Databend server.

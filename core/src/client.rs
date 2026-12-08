@@ -251,7 +251,7 @@ impl PasswordChange {
     }
 
     pub(crate) fn finish_error(mut self, error: Error) -> Error {
-        if matches!(&error, Error::QueryFailed(_)) {
+        if matches!(error.innermost(), Error::QueryFailed(_)) {
             self.may_have_reached_server = false;
         }
         if self.may_have_reached_server {
@@ -1184,7 +1184,12 @@ impl APIClient {
         self.handle_session(&resp.session).await;
         // A definitive SQL error wins over a malformed routing field.
         if let Some(err) = &resp.error {
-            return Err(self.auth.sanitize_error(Error::QueryFailed(err.clone())));
+            let error = self.auth.sanitize_error(Error::QueryFailed(err.clone()));
+            return Err(if id_valid {
+                error.with_query_id(resp.id.clone())
+            } else {
+                error
+            });
         }
         if is_first {
             self.handle_warnings(&resp);

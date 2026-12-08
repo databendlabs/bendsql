@@ -45,7 +45,7 @@ impl RestAPIConnection {
     fn gen_temp_stage_location(&self) -> Result<String> {
         let now = chrono::Utc::now()
             .timestamp_nanos_opt()
-            .ok_or_else(|| Error::IO("Failed to get current timestamp".to_string()))?;
+            .ok_or_else(|| Error::io("Failed to get current timestamp"))?;
         Ok(format!("@~/client/load/{now}"))
     }
 
@@ -254,7 +254,7 @@ impl IConnection for RestAPIConnection {
                     .load_data_with_options(sql, data, size, None, None)
                     .await;
             }
-            (false, true) => return Err(Error::BadArgument(
+            (false, true) => return Err(Error::bad_argument(
                 "Please upgrade your server to >= 1.2.781 to support insert from @_databend_load"
                     .to_string(),
             )),
@@ -304,9 +304,9 @@ impl IConnection for RestAPIConnection {
         let mut wtr = csv::WriterBuilder::new().from_writer(vec![]);
         for row in data {
             wtr.write_record(row)
-                .map_err(|e| Error::BadArgument(e.to_string()))?;
+                .map_err(|e| Error::bad_argument(e.to_string()))?;
         }
-        let bytes = wtr.into_inner().map_err(|e| Error::IO(e.to_string()))?;
+        let bytes = wtr.into_inner().map_err(|e| Error::io(e.to_string()))?;
         let size = bytes.len() as u64;
         let reader = Box::new(std::io::Cursor::new(bytes));
         let stats = if self.client.capability().streaming_load {

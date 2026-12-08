@@ -334,18 +334,9 @@ pub async fn main() -> Result<()> {
                 return Err(err);
             }
             if let Some(error) = err.downcast_ref::<databend_driver::Error>() {
-                match error {
-                    databend_driver::Error::Api(databend_client::Error::AuthFailure(_)) => {
-                        println!("Authenticate failed wrong password user {user}");
-                        return Ok(());
-                    }
-                    databend_driver::Error::Arrow(arrow::error::ArrowError::IpcError(ipc_err))
-                        if ipc_err.contains("Unauthenticated") =>
-                    {
-                        println!("Authenticate failed wrong password user {user}");
-                        return Ok(());
-                    }
-                    _ => {}
+                if error.kind() == databend_driver::ErrorKind::Authentication {
+                    println!("Authenticate failed wrong password user {user}");
+                    return Ok(());
                 }
             }
             return Err(err);

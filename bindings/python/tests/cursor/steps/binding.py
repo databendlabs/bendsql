@@ -426,6 +426,11 @@ def _(context):
     print("SKIP ")
 
 
+@then("SQL error should report code, SQLSTATE and query ID")
+def _(context):
+    print("SKIP")
+
+
 @then("killQuery should return error for non-existent query ID")
 def _(context):
     print("SKIP")

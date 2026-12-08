@@ -34,6 +34,7 @@ mod stage;
 
 pub mod schema;
 mod settings;
+pub mod sql_state;
 
 pub use auth::SensitiveString;
 pub use client::APIClient;

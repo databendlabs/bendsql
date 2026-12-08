@@ -34,6 +34,19 @@ export type {
   ValueOptions,
 } from "./native";
 
+/**
+ * Properties of the `Error` that a driver call rejects with, or that
+ * `RowIterator.next()` resolves to.
+ */
+export interface DatabendError extends Error {
+  /** Databend error code, for errors the server reported. */
+  errorCode?: number;
+  /** SQLSTATE: sent by the server, or mapped from `errorCode` for older servers. */
+  sqlState: string;
+  /** ID of the query the error belongs to, if known. */
+  queryId?: string;
+}
+
 // Augment the native type so queryIter() sees the methods installed by index.js.
 declare module "./native" {
   interface RowIterator {

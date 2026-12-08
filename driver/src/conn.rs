@@ -62,7 +62,7 @@ pub trait IConnection: Send + Sync {
         let row = self.query_row("SELECT version()").await?;
         let version = match row {
             Some(row) => {
-                let (version,): (String,) = row.try_into().map_err(Error::Protocol)?;
+                let (version,): (String,) = row.try_into().map_err(Error::protocol)?;
                 version
             }
             None => "".to_string(),
@@ -115,13 +115,14 @@ pub trait IConnection: Send + Sync {
     async fn get_presigned_url(&self, operation: &str, stage: &str) -> Result<PresignedResponse> {
         info!("get presigned url: {} {}", operation, stage);
         let sql = format!("PRESIGN {operation} {stage}");
-        let row = self.query_row(&sql).await?.ok_or_else(|| {
-            Error::Protocol("Empty response from server for presigned request".to_string())
-        })?;
+        let row = self
+            .query_row(&sql)
+            .await?
+            .ok_or_else(|| Error::protocol("Empty response from server for presigned request"))?;
         let (method, headers, url): (String, String, String) =
-            row.try_into().map_err(Error::Protocol)?;
+            row.try_into().map_err(Error::protocol)?;
         let headers: BTreeMap<String, String> = serde_json::from_str(&headers)
-            .map_err(|e| Error::Protocol(format!("invalid headers for presigned request: {e}")))?;
+            .map_err(|e| Error::protocol(format!("invalid headers for presigned request: {e}")))?;
         let presigned = PresignedResponse {
             method,
             headers,
@@ -170,8 +171,9 @@ pub trait IConnection: Send + Sync {
     async fn put_files(&self, local_file: &str, stage: &str) -> Result<RowStatsIterator> {
         let mut total_count: usize = 0;
         let mut total_size: usize = 0;
-        let local_dsn = url::Url::parse(local_file)
-            .map_err(|e| Error::BadArgument(format!("invalid local file URL {local_file}: {e}")))?;
+        let local_dsn = url::Url::parse(local_file).map_err(|e| {
+            Error::bad_argument(format!("invalid local file URL {local_file}: {e}"))
+        })?;
         validate_local_scheme(local_dsn.scheme())?;
         let entries = expand_local_glob(local_dsn.path())?;
         let mut results = Vec::new();
@@ -180,9 +182,11 @@ pub trait IConnection: Send + Sync {
         for entry in entries {
             let filename = entry
                 .file_name()
-                .ok_or_else(|| Error::BadArgument(format!("Invalid local file path: {entry:?}")))?
+                .ok_or_else(|| Error::bad_argument(format!("Invalid local file path: {entry:?}")))?
                 .to_str()
-                .ok_or_else(|| Error::BadArgument(format!("Invalid local file path: {entry:?}")))?;
+                .ok_or_else(|| {
+                    Error::bad_argument(format!("Invalid local file path: {entry:?}"))
+                })?;
             let stage_file = stage_location.file_path(filename);
             let (fname, status, size) = if entry.is_dir() {
                 (
@@ -238,8 +242,9 @@ pub trait IConnection: Send + Sync {
     async fn get_files(&self, stage: &str, local_file: &str) -> Result<RowStatsIterator> {
         let mut total_count: usize = 0;
         let mut total_size: usize = 0;
-        let local_dsn = url::Url::parse(local_file)
-            .map_err(|e| Error::BadArgument(format!("invalid local file URL {local_file}: {e}")))?;
+        let local_dsn = url::Url::parse(local_file).map_err(|e| {
+            Error::bad_argument(format!("invalid local file URL {local_file}: {e}"))
+        })?;
         validate_local_scheme(local_dsn.scheme())?;
         ensure_local_destination_dir(local_dsn.path())?;
         let location = StageLocation::try_from(stage)?;
@@ -250,13 +255,13 @@ pub trait IConnection: Send + Sync {
         let schema = Arc::new(put_get_schema());
         while let Some(row) = response.next().await {
             let (name, _, _, _, _): (String, u64, Option<String>, String, Option<String>) =
-                row?.try_into().map_err(Error::Protocol)?;
+                row?.try_into().map_err(Error::protocol)?;
             if let Some(file) = normalize_stage_list_entry(&location, &name)? {
                 files.push(file);
             }
         }
         if files.is_empty() {
-            return Err(Error::BadArgument(format!(
+            return Err(Error::bad_argument(format!(
                 "No stage files matched: {stage}"
             )));
         }
@@ -304,10 +309,10 @@ struct StageFile {
 
 fn expand_local_glob(pattern: &str) -> Result<Vec<PathBuf>> {
     let entries = glob::glob(pattern)
-        .map_err(|e| Error::BadArgument(format!("invalid file pattern {pattern}: {e}")))?
+        .map_err(|e| Error::bad_argument(format!("invalid file pattern {pattern}: {e}")))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if entries.is_empty() {
-        return Err(Error::BadArgument(format!(
+        return Err(Error::bad_argument(format!(
             "No local files matched: {pattern}"
         )));
     }
@@ -317,7 +322,7 @@ fn expand_local_glob(pattern: &str) -> Result<Vec<PathBuf>> {
 fn ensure_local_destination_dir(path: &str) -> Result<()> {
     let local_path = Path::new(path);
     if local_path.exists() && !local_path.is_dir() {
-        return Err(Error::BadArgument(format!(
+        return Err(Error::bad_argument(format!(
             "Local destination is not a directory: {path}"
         )));
     }
@@ -343,7 +348,7 @@ fn normalize_stage_list_entry(
     let basename = Path::new(relative)
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| Error::BadArgument(format!("Invalid stage file path: {listed_name}")))?
+        .ok_or_else(|| Error::bad_argument(format!("Invalid stage file path: {listed_name}")))?
         .to_string();
     let stage_file = if listed_name.starts_with(&stage_prefix) {
         format!("@{listed_name}")
@@ -361,7 +366,7 @@ fn ensure_unique_basenames(files: &[StageFile]) -> Result<()> {
     let mut seen = BTreeSet::new();
     for file in files {
         if !seen.insert(file.basename.clone()) {
-            return Err(Error::BadArgument(format!(
+            return Err(Error::bad_argument(format!(
                 "Duplicate local file basename in GET results: {}",
                 file.basename
             )));
@@ -390,8 +395,6 @@ fn put_get_schema() -> Schema {
 fn validate_local_scheme(scheme: &str) -> Result<()> {
     match scheme {
         "file" | "fs" => Ok(()),
-        _ => Err(Error::BadArgument(
-            "Supported schemes: file:// or fs://".to_string(),
-        )),
+        _ => Err(Error::bad_argument("Supported schemes: file:// or fs://")),
     }
 }

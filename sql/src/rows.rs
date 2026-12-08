@@ -307,7 +307,7 @@ impl RowIterator {
             }
             Ok(ret)
         } else {
-            Err(Error::BadArgument("RowIterator already closed".to_owned()))
+            Err(Error::bad_argument("RowIterator already closed"))
         }
     }
 
@@ -323,9 +323,7 @@ impl Stream for RowIterator {
         if let Some(it) = self.it.as_mut() {
             Pin::new(it).poll_next(cx)
         } else {
-            Poll::Ready(Some(Err(Error::BadArgument(
-                "RowIterator already closed".to_owned(),
-            ))))
+            Poll::Ready(Some(Err(Error::bad_argument("RowIterator already closed"))))
         }
     }
 }
@@ -359,7 +357,7 @@ impl RowStatsIterator {
             });
             Ok(RowIterator::new(self.schema, Box::pin(it)))
         } else {
-            Err(Error::BadArgument("RowIterator already closed".to_owned()))
+            Err(Error::bad_argument("RowIterator already closed"))
         }
     }
 
@@ -375,8 +373,8 @@ impl Stream for RowStatsIterator {
         if let Some(it) = self.it.as_mut() {
             Pin::new(it).poll_next(cx)
         } else {
-            Poll::Ready(Some(Err(Error::BadArgument(
-                "RowStatsIterator already closed".to_owned(),
+            Poll::Ready(Some(Err(Error::bad_argument(
+                "RowStatsIterator already closed",
             ))))
         }
     }
