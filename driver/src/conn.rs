@@ -30,7 +30,6 @@ use databend_client::schema::{DataType, Field, NumberDataType, Schema};
 use databend_client::StageLocation;
 use databend_client::{presign_download_from_stage, PresignedResponse};
 use databend_driver_core::error::{Error, Result};
-use databend_driver_core::raw_rows::{RawRow, RawRowIterator};
 use databend_driver_core::rows::{Row, RowIterator, RowStatsIterator, RowWithStats, ServerStats};
 use databend_driver_core::value::{NumberValue, Value};
 
@@ -108,19 +107,6 @@ pub trait IConnection: Send + Sync {
 
     async fn query_all(&self, sql: &str) -> Result<Vec<Row>> {
         let rows = self.query_iter(sql).await?;
-        rows.collect().await
-    }
-
-    // raw data response query, only for test
-    async fn query_raw_iter(&self, _sql: &str) -> Result<RawRowIterator> {
-        Err(Error::BadArgument(
-            "Unsupported implement query_raw_iter".to_string(),
-        ))
-    }
-
-    // raw data response query, only for test
-    async fn query_raw_all(&self, sql: &str) -> Result<Vec<RawRow>> {
-        let rows = self.query_raw_iter(sql).await?;
         rows.collect().await
     }
 

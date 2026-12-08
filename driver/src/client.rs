@@ -29,7 +29,6 @@ use crate::Params;
 use databend_client::{is_cloud_webapi_host, PresignedResponse};
 use databend_common_ast::ast::Statement;
 use databend_driver_core::error::{ConvertError, Error, Result};
-use databend_driver_core::raw_rows::{RawRow, RawRowIterator};
 use databend_driver_core::rows::{Row, RowIterator, RowStatsIterator, ServerStats};
 use databend_driver_core::value::Value;
 use tokio_stream::StreamExt;
@@ -187,16 +186,6 @@ impl Connection {
 
     pub async fn query_all(&self, sql: &str) -> Result<Vec<Row>> {
         QueryBuilder::new(self, sql).all().await
-    }
-
-    // raw data response query, only for test
-    pub async fn query_raw_iter(&self, sql: &str) -> Result<RawRowIterator> {
-        self.inner.query_raw_iter(sql).await
-    }
-
-    // raw data response query, only for test
-    pub async fn query_raw_all(&self, sql: &str) -> Result<Vec<RawRow>> {
-        self.inner.query_raw_all(sql).await
     }
 
     /// Get presigned url for a given operation and stage location.
