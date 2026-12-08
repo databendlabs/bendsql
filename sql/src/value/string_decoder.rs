@@ -47,7 +47,7 @@ impl TryFrom<(&DataType, Option<String>, &ResultFormatSettings)> for Value {
             None => match t {
                 DataType::Null => Ok(Self::Null),
                 DataType::Nullable(_) => Ok(Self::Null),
-                _ => Err(Error::InvalidResponse(
+                _ => Err(Error::Protocol(
                     "NULL value for non-nullable field".to_string(),
                 )),
             },
@@ -59,6 +59,12 @@ impl TryFrom<(&DataType, String, &ResultFormatSettings)> for Value {
     type Error = Error;
 
     fn try_from((t, v, settings): (&DataType, String, &ResultFormatSettings)) -> Result<Self> {
+        Self::decode_text(t, v, settings).map_err(Error::into_protocol)
+    }
+}
+
+impl Value {
+    fn decode_text(t: &DataType, v: String, settings: &ResultFormatSettings) -> Result<Self> {
         match t {
             DataType::Null => Ok(Self::Null),
             DataType::EmptyArray => Ok(Self::EmptyArray),
@@ -67,34 +73,34 @@ impl TryFrom<(&DataType, String, &ResultFormatSettings)> for Value {
             DataType::Binary => Ok(Self::Binary(parse_binary_value(&v, settings)?)),
             DataType::String => Ok(Self::String(v)),
             DataType::Number(NumberDataType::Int8) => {
-                Ok(Self::Number(NumberValue::Int8(v.parse()?)))
+                Ok(Self::Number(NumberValue::Int8(parse_number(&v)?)))
             }
             DataType::Number(NumberDataType::Int16) => {
-                Ok(Self::Number(NumberValue::Int16(v.parse()?)))
+                Ok(Self::Number(NumberValue::Int16(parse_number(&v)?)))
             }
             DataType::Number(NumberDataType::Int32) => {
-                Ok(Self::Number(NumberValue::Int32(v.parse()?)))
+                Ok(Self::Number(NumberValue::Int32(parse_number(&v)?)))
             }
             DataType::Number(NumberDataType::Int64) => {
-                Ok(Self::Number(NumberValue::Int64(v.parse()?)))
+                Ok(Self::Number(NumberValue::Int64(parse_number(&v)?)))
             }
             DataType::Number(NumberDataType::UInt8) => {
-                Ok(Self::Number(NumberValue::UInt8(v.parse()?)))
+                Ok(Self::Number(NumberValue::UInt8(parse_number(&v)?)))
             }
             DataType::Number(NumberDataType::UInt16) => {
-                Ok(Self::Number(NumberValue::UInt16(v.parse()?)))
+                Ok(Self::Number(NumberValue::UInt16(parse_number(&v)?)))
             }
             DataType::Number(NumberDataType::UInt32) => {
-                Ok(Self::Number(NumberValue::UInt32(v.parse()?)))
+                Ok(Self::Number(NumberValue::UInt32(parse_number(&v)?)))
             }
             DataType::Number(NumberDataType::UInt64) => {
-                Ok(Self::Number(NumberValue::UInt64(v.parse()?)))
+                Ok(Self::Number(NumberValue::UInt64(parse_number(&v)?)))
             }
             DataType::Number(NumberDataType::Float32) => {
-                Ok(Self::Number(NumberValue::Float32(v.parse()?)))
+                Ok(Self::Number(NumberValue::Float32(parse_number(&v)?)))
             }
             DataType::Number(NumberDataType::Float64) => {
-                Ok(Self::Number(NumberValue::Float64(v.parse()?)))
+                Ok(Self::Number(NumberValue::Float64(parse_number(&v)?)))
             }
             DataType::Decimal(DecimalDataType::Decimal64(size)) => {
                 let d = parse_decimal(v.as_str(), *size)?;
@@ -110,15 +116,18 @@ impl TryFrom<(&DataType, String, &ResultFormatSettings)> for Value {
             }
             DataType::Timestamp => parse_timestamp(v.as_str(), &settings.timezone),
             DataType::TimestampTz => {
-                let t = DateTime::parse_from_str(v.as_str(), TIMESTAMP_TIMEZONE_FORMAT)?;
+                let t = DateTime::parse_from_str(v.as_str(), TIMESTAMP_TIMEZONE_FORMAT)
+                    .map_err(Error::protocol)?;
                 Ok(Self::TimestampTz(t))
             }
-            DataType::TimestampNtz => Ok(Self::TimestampNtz(NaiveDateTime::parse_from_str(
-                v.as_str(),
-                TIMESTAMP_FORMAT,
-            )?)),
+            DataType::TimestampNtz => Ok(Self::TimestampNtz(
+                NaiveDateTime::parse_from_str(v.as_str(), TIMESTAMP_FORMAT)
+                    .map_err(Error::protocol)?,
+            )),
             DataType::Date => Ok(Self::Date(
-                NaiveDate::parse_from_str(v.as_str(), "%Y-%m-%d")?.num_days_from_ce()
+                NaiveDate::parse_from_str(v.as_str(), "%Y-%m-%d")
+                    .map_err(Error::protocol)?
+                    .num_days_from_ce()
                     - DAYS_FROM_CE,
             )),
             DataType::Bitmap => Ok(Self::Bitmap(v)),
@@ -297,7 +306,7 @@ impl ValueDecoder {
         // parser decimal need fractional part.
         // 10.00 and 10 is different value.
         let (n_in, _) = collect_number(buf);
-        let v = std::str::from_utf8(&buf[..n_in])?;
+        let v = std::str::from_utf8(&buf[..n_in]).map_err(Error::protocol)?;
         let d = parse_decimal(v, *size)?;
         reader.consume(n_in);
         Ok(Value::Number(d))
@@ -308,14 +317,16 @@ impl ValueDecoder {
         if reader.read_quoted_text(&mut buf, b'"').is_err() {
             reader.read_quoted_text(&mut buf, b'\'')?;
         }
-        Ok(Value::String(String::from_utf8(buf)?))
+        Ok(Value::String(
+            String::from_utf8(buf).map_err(Error::protocol)?,
+        ))
     }
 
     fn read_binary<R: AsRef<[u8]>>(&mut self, reader: &mut Cursor<R>) -> Result<Value> {
         if let Some(quote @ (b'"' | b'\'')) = reader.peek_byte() {
             self.scratch.clear();
             reader.read_quoted_text(&mut self.scratch, quote)?;
-            let text = std::str::from_utf8(&self.scratch)?;
+            let text = std::str::from_utf8(&self.scratch).map_err(Error::protocol)?;
             return Ok(Value::Binary(parse_binary_value(text, &self.settings)?));
         }
 
@@ -324,7 +335,7 @@ impl ValueDecoder {
         if n == 0 {
             return Err(ConvertError::new("binary", String::from_utf8_lossy(buf).into()).into());
         }
-        let text = std::str::from_utf8(&buf[..n])?;
+        let text = std::str::from_utf8(&buf[..n]).map_err(Error::protocol)?;
         let result = parse_binary_value(text, &self.settings);
         reader.consume(n);
         Ok(Value::Binary(result?))
@@ -343,31 +354,33 @@ impl ValueDecoder {
 
     fn read_date<R: AsRef<[u8]>>(&mut self, reader: &mut Cursor<R>) -> Result<Value> {
         self.read_quoted_text_into_scratch(reader)?;
-        let v = std::str::from_utf8(&self.scratch)?;
-        let days = NaiveDate::parse_from_str(v, "%Y-%m-%d")?.num_days_from_ce() - DAYS_FROM_CE;
+        let v = std::str::from_utf8(&self.scratch).map_err(Error::protocol)?;
+        let days = NaiveDate::parse_from_str(v, "%Y-%m-%d")
+            .map_err(Error::protocol)?
+            .num_days_from_ce()
+            - DAYS_FROM_CE;
         Ok(Value::Date(days))
     }
 
     fn read_timestamp<R: AsRef<[u8]>>(&mut self, reader: &mut Cursor<R>) -> Result<Value> {
         self.read_quoted_text_into_scratch(reader)?;
-        let v = std::str::from_utf8(&self.scratch)?;
+        let v = std::str::from_utf8(&self.scratch).map_err(Error::protocol)?;
         parse_timestamp(v, &self.settings.timezone)
     }
 
     fn read_timestamp_tz<R: AsRef<[u8]>>(&mut self, reader: &mut Cursor<R>) -> Result<Value> {
         self.read_quoted_text_into_scratch(reader)?;
-        let v = std::str::from_utf8(&self.scratch)?;
-        let t = DateTime::parse_from_str(v, TIMESTAMP_TIMEZONE_FORMAT)?;
+        let v = std::str::from_utf8(&self.scratch).map_err(Error::protocol)?;
+        let t = DateTime::parse_from_str(v, TIMESTAMP_TIMEZONE_FORMAT).map_err(Error::protocol)?;
         Ok(Value::TimestampTz(t))
     }
 
     fn read_timestamp_ntz<R: AsRef<[u8]>>(&mut self, reader: &mut Cursor<R>) -> Result<Value> {
         self.read_quoted_text_into_scratch(reader)?;
-        let v = std::str::from_utf8(&self.scratch)?;
-        Ok(Value::TimestampNtz(NaiveDateTime::parse_from_str(
-            v,
-            TIMESTAMP_FORMAT,
-        )?))
+        let v = std::str::from_utf8(&self.scratch).map_err(Error::protocol)?;
+        Ok(Value::TimestampNtz(
+            NaiveDateTime::parse_from_str(v, TIMESTAMP_FORMAT).map_err(Error::protocol)?,
+        ))
     }
 
     fn read_interval<R: AsRef<[u8]>>(&self, reader: &mut Cursor<R>) -> Result<Value> {
@@ -375,7 +388,9 @@ impl ValueDecoder {
         if reader.read_quoted_text(&mut buf, b'"').is_err() {
             reader.read_quoted_text(&mut buf, b'\'')?;
         }
-        Ok(Value::Interval(String::from_utf8(buf)?))
+        Ok(Value::Interval(
+            String::from_utf8(buf).map_err(Error::protocol)?,
+        ))
     }
 
     fn read_bitmap<R: AsRef<[u8]>>(&self, reader: &mut Cursor<R>) -> Result<Value> {
@@ -383,7 +398,9 @@ impl ValueDecoder {
         if reader.read_quoted_text(&mut buf, b'"').is_err() {
             reader.read_quoted_text(&mut buf, b'\'')?;
         }
-        Ok(Value::Bitmap(String::from_utf8(buf)?))
+        Ok(Value::Bitmap(
+            String::from_utf8(buf).map_err(Error::protocol)?,
+        ))
     }
 
     fn read_variant<R: AsRef<[u8]>>(&self, reader: &mut Cursor<R>) -> Result<Value> {
@@ -392,7 +409,9 @@ impl ValueDecoder {
         } else {
             let mut buf = Vec::new();
             reader.read_quoted_text(&mut buf, b'\'')?;
-            Ok(Value::Variant(String::from_utf8(buf)?))
+            Ok(Value::Variant(
+                String::from_utf8(buf).map_err(Error::protocol)?,
+            ))
         }
     }
 
@@ -405,7 +424,7 @@ impl ValueDecoder {
         if reader.read_quoted_text(&mut buf, b'"').is_ok()
             || reader.read_quoted_text(&mut buf, b'\'').is_ok()
         {
-            let s = String::from_utf8(buf)?;
+            let s = String::from_utf8(buf).map_err(Error::protocol)?;
             GeoValue::from_string(s, self.settings.geometry_output_format)
         } else {
             let val = self.read_json(reader)?;
@@ -534,18 +553,27 @@ impl ValueDecoder {
         let start = reader.position() as usize;
         let data = reader.get_ref().as_ref();
         let mut deserializer = Deserializer::from_slice(&data[start..]);
-        let raw: Box<RawValue> = Box::<RawValue>::deserialize(&mut deserializer)?;
+        let raw: Box<RawValue> =
+            Box::<RawValue>::deserialize(&mut deserializer).map_err(Error::protocol)?;
         reader.set_position((start + raw.get().len()) as u64);
         Ok(raw.to_string())
     }
 }
 
+fn parse_number<T>(value: &str) -> Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    value.parse().map_err(Error::protocol)
+}
+
 fn parse_binary_value(value: &str, settings: &ResultFormatSettings) -> Result<Vec<u8>> {
     match settings.binary_output_format {
-        BinaryFormat::Hex => Ok(hex::decode(value)?),
+        BinaryFormat::Hex => Ok(hex::decode(value).map_err(Error::protocol)?),
         BinaryFormat::Base64 => BASE64_STANDARD
             .decode(value)
-            .map_err(|error| Error::Parsing(error.to_string())),
+            .map_err(|error| Error::Protocol(error.to_string())),
         BinaryFormat::Utf8 | BinaryFormat::Utf8Lossy => Ok(value.as_bytes().to_vec()),
     }
 }
@@ -560,7 +588,8 @@ fn collect_binary_token(buffer: &[u8]) -> usize {
 }
 
 fn parse_timestamp(ts_string: &str, tz: &TimeZone) -> Result<Value> {
-    let local = NaiveDateTime::parse_from_str(ts_string, TIMESTAMP_FORMAT)?;
+    let local =
+        NaiveDateTime::parse_from_str(ts_string, TIMESTAMP_FORMAT).map_err(Error::protocol)?;
     // Preserve Jiff's compatible disambiguation: choose the earlier instant in
     // a fold, and shift forward by the offset change in a gap (not necessarily
     // one hour). HTTP timestamps have no offset to distinguish a fold.
@@ -571,7 +600,7 @@ fn parse_timestamp(ts_string: &str, tz: &TimeZone) -> Result<Value> {
             .and_then(|(_, offset)| offset.fix().from_local_datetime(&local).single())
             .map(|dt| dt.with_timezone(tz)),
     }
-    .ok_or_else(|| Error::Parsing(format!("time {ts_string} not exists in timezone {tz}")))?;
+    .ok_or_else(|| Error::Protocol(format!("time {ts_string} not exists in timezone {tz}")))?;
     Ok(Value::Timestamp(dt))
 }
 
@@ -607,7 +636,7 @@ fn parse_decimal(text: &str, size: DecimalSize) -> Result<NumberValue> {
         (None, None) => (text, "", None),
     };
     let exp = match e_part {
-        Some(s) => s.parse::<i32>()?,
+        Some(s) => s.parse::<i32>().map_err(Error::protocol)?,
         None => 0,
     };
     if i_part.len() as i32 + exp > 76 {
@@ -628,14 +657,14 @@ fn parse_decimal(text: &str, size: DecimalSize) -> Result<NumberValue> {
         };
 
         let precision = std::cmp::min(digits.len(), 76);
-        let digits = std::str::from_utf8(&digits[..precision])?;
+        let digits = std::str::from_utf8(&digits[..precision]).map_err(Error::protocol)?;
 
         let result = if size.precision > 38 {
-            NumberValue::Decimal256(i256::from_str(digits)?, size)
+            NumberValue::Decimal256(i256::from_str(digits).map_err(Error::protocol)?, size)
         } else if size.precision > 19 {
-            NumberValue::Decimal128(digits.parse::<i128>()?, size)
+            NumberValue::Decimal128(digits.parse::<i128>().map_err(Error::protocol)?, size)
         } else {
-            NumberValue::Decimal64(digits.parse::<i64>()?, size)
+            NumberValue::Decimal64(digits.parse::<i64>().map_err(Error::protocol)?, size)
         };
 
         // If the number was negative, negate the result

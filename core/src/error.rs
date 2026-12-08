@@ -122,13 +122,29 @@ pub enum Error {
     /// 2. From(std::io::Error)
     IO(String),
 
-    /// send request error
-    Request(String),
+    /// The connection could not be established (DNS, TCP, TLS handshake or
+    /// connect timeout), so the request never reached the server and can be
+    /// retried safely. `source` keeps the underlying error for
+    /// `Error::source()`; the message already includes the source chain.
+    ConnectFailed {
+        message: String,
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
 
-    /// http handler return 200, but body is invalid
-    /// 1. failed to decode body to Utf8 or JSON
-    /// 2. failed to decode result data
-    Decode(String),
+    /// The request may have reached the server, but no complete response
+    /// arrived: a timeout, a dropped connection or a failed body read. The
+    /// server may or may not have processed it; whether a retry is safe
+    /// depends on the request kind in `WithContext`.
+    OutcomeUnknown {
+        message: String,
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
+
+    /// The server sent data the client cannot understand: an invalid JSON or
+    /// Arrow body, an unknown type, or a missing or malformed protocol header.
+    /// This points to a bug or a client/server version mismatch, not to bad
+    /// user input.
+    Protocol(String),
 
     /// http handler return 200, but query failed (.error != null)
     QueryFailed(ErrorCode),
@@ -216,6 +232,15 @@ impl Error {
         }
     }
 
+    /// The error without its `WithContext` wrappers, for matching on the
+    /// variant.
+    pub fn innermost(&self) -> &Error {
+        match self {
+            Self::WithContext { inner, .. } => inner.innermost(),
+            other => other,
+        }
+    }
+
     pub fn status_code(&self) -> Option<StatusCode> {
         match self {
             Self::Logic(status, ..) => Some(*status),
@@ -229,9 +254,10 @@ impl Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Decode(msg) => write!(f, "DecodeError: {msg}"),
+            Self::Protocol(msg) => write!(f, "ProtocolError: {msg}"),
             Self::BadArgument(msg) => write!(f, "BadArgument: {msg}"),
-            Self::Request(msg) => write!(f, "{msg}"),
+            Self::ConnectFailed { message, .. } => write!(f, "ConnectFailed: {message}"),
+            Self::OutcomeUnknown { message, .. } => write!(f, "OutcomeUnknown: {message}"),
             Self::Response { msg, status } => write!(f, "ResponseError: ({status}){msg}"),
             Self::IO(msg) => write!(f, "IOError: {msg}"),
             Self::Logic(status_code, ec) => write!(f, "BadRequest:({status_code}){ec}"),
@@ -262,71 +288,92 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ConnectFailed { source, .. } | Self::OutcomeUnknown { source, .. } => source
+                .as_deref()
+                .map(|e| e as &(dyn std::error::Error + 'static)),
+            Self::WithContext { inner, .. } => inner.source(),
+            _ => None,
+        }
+    }
+}
 
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
-impl From<url::ParseError> for Error {
-    fn from(e: url::ParseError) -> Self {
-        Error::Decode(e.to_string())
+impl Error {
+    /// Building a request or an HTTP client failed. Only values the caller
+    /// supplied reach the builder: server values are validated when the
+    /// response arrives.
+    pub(crate) fn from_build(e: reqwest::Error) -> Self {
+        Error::BadArgument(describe_reqwest_error(&e.without_url()))
     }
-}
 
-impl From<std::num::ParseIntError> for Error {
-    fn from(e: std::num::ParseIntError) -> Self {
-        Error::Decode(e.to_string())
-    }
-}
-
-/// only used in make_headers
-impl From<reqwest::header::InvalidHeaderValue> for Error {
-    fn from(e: reqwest::header::InvalidHeaderValue) -> Self {
-        Error::BadArgument(e.to_string())
-    }
-}
-
-impl From<serde_json::Error> for Error {
-    fn from(e: serde_json::Error) -> Self {
-        Error::Decode(e.to_string())
-    }
-}
-
-impl From<reqwest::Error> for Error {
-    fn from(e: reqwest::Error) -> Self {
+    /// Sending a request failed. `maybe_sent` says whether this or an
+    /// earlier attempt of the same request may have reached the server.
+    pub(crate) fn from_send(e: reqwest::Error, maybe_sent: bool) -> Self {
         let e = e.without_url();
-        let add_sslmode_hint = suggests_sslmode_disable(&e);
-        let mut source_chain = String::new();
-        let mut current = e.source();
-        if current.is_some() {
-            source_chain.push_str(", source_chain=");
-        }
-        let mut first = true;
-        while let Some(source) = current {
-            if !first {
-                source_chain.push_str(" -> ");
+        let message = describe_reqwest_error(&e);
+        if maybe_sent {
+            // Includes builder errors raised by a response, such as a
+            // redirect to an unsupported scheme after the first hop.
+            Error::OutcomeUnknown {
+                message,
+                source: Some(Box::new(e)),
             }
-            first = false;
-            source_chain.push_str(&source.to_string());
-            current = source.source();
-        }
-        let hint = if add_sslmode_hint {
-            format!(", hint={SSLMODE_DISABLE_HINT}")
+        } else if e.is_builder() {
+            Error::BadArgument(message)
+        } else if e.is_connect() {
+            Error::ConnectFailed {
+                message,
+                source: Some(Box::new(e)),
+            }
         } else {
-            String::new()
-        };
-        Error::Request(format!("reqwest::Error: {}{}{}", e, source_chain, hint))
+            Error::OutcomeUnknown {
+                message,
+                source: Some(Box::new(e)),
+            }
+        }
     }
+
+    /// Reading a response body failed: the request was sent.
+    pub(crate) fn from_body(e: reqwest::Error) -> Self {
+        let e = e.without_url();
+        Error::OutcomeUnknown {
+            message: describe_reqwest_error(&e),
+            source: Some(Box::new(e)),
+        }
+    }
+}
+
+fn describe_reqwest_error(e: &reqwest::Error) -> String {
+    let add_sslmode_hint = suggests_sslmode_disable(e);
+    let mut source_chain = String::new();
+    let mut current = e.source();
+    if current.is_some() {
+        source_chain.push_str(", source_chain=");
+    }
+    let mut first = true;
+    while let Some(source) = current {
+        if !first {
+            source_chain.push_str(" -> ");
+        }
+        first = false;
+        source_chain.push_str(&source.to_string());
+        current = source.source();
+    }
+    let hint = if add_sslmode_hint {
+        format!(", hint={SSLMODE_DISABLE_HINT}")
+    } else {
+        String::new()
+    };
+    format!("reqwest::Error: {}{}{}", e, source_chain, hint)
 }
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::IO(e.to_string())
-    }
-}
-
-impl From<std::str::Utf8Error> for Error {
-    fn from(e: std::str::Utf8Error) -> Self {
-        Error::Decode(e.to_string())
     }
 }
 

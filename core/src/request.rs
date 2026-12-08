@@ -114,7 +114,7 @@ mod test {
                 copy_options: None,
             }));
         assert_eq!(
-            serde_json::to_string(&req)?,
+            serde_json::to_string(&req).unwrap(),
             r#"{"session":{"database":"default"},"sql":"select 1","pagination":{"wait_time_secs":1,"max_rows_in_buffer":1,"max_rows_per_page":1},"stage_attachment":{"location":"@~/my_location"}}"#
         );
         Ok(())
@@ -124,13 +124,16 @@ mod test {
     fn build_request_with_params() -> Result<()> {
         let req = QueryRequest::new("SELECT ? + ?").with_params(Some(serde_json::json!([1, 2])));
         assert_eq!(
-            serde_json::to_string(&req)?,
+            serde_json::to_string(&req).unwrap(),
             r#"{"sql":"SELECT ? + ?","params":[1,2]}"#
         );
 
         // params=None should not appear in serialized output
         let req = QueryRequest::new("SELECT 1").with_params(None);
-        assert_eq!(serde_json::to_string(&req)?, r#"{"sql":"SELECT 1"}"#);
+        assert_eq!(
+            serde_json::to_string(&req).unwrap(),
+            r#"{"sql":"SELECT 1"}"#
+        );
         Ok(())
     }
 }
