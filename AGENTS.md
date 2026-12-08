@@ -16,7 +16,6 @@ This repository is a Rust workspace for BendSQL plus a separate frontend, langua
 - `bindings/python/`: Python client bindings
 - `bindings/nodejs/`: Node.js client bindings
 - `tests/`: Docker-based integration test harness
-- `ttc/`: tcp test container utilities
 
 ## Global Rules
 
