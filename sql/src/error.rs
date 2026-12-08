@@ -15,7 +15,6 @@
 use std::sync::LazyLock;
 
 use databend_client::sql_state;
-use databend_client::Error as ApiError;
 
 static ERROR_VERSION_SUFFIX: LazyLock<bool> =
     LazyLock::new(|| std::env::var("BENDSQL_ERROR_NO_VERSION").is_err());
@@ -44,9 +43,9 @@ impl ConvertError {
 
 /// An error from the driver.
 ///
-/// Use [`Error::kind`] to tell what went wrong, [`Error::code`] and
-/// [`Error::sql_state`] to identify it, and [`Error::query_id`] to find
-/// the query on the server.
+/// [`Error::sql_state`] classifies it, [`Error::code`] gives the Databend
+/// error code of server errors, and [`Error::query_id`] finds the query on
+/// the server.
 pub struct Error(Box<Repr>);
 
 #[derive(Debug)]
@@ -57,36 +56,6 @@ enum Repr {
     Api(databend_client::Error),
     Arrow(arrow_schema::ArrowError),
     Convert(ConvertError),
-}
-
-/// What went wrong.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ErrorKind {
-    /// The caller passed an invalid argument, such as a malformed DSN,
-    /// header value, file path or pattern.
-    BadArgument,
-    /// The connection could not be established, so the request never
-    /// reached the server.
-    ConnectFailed,
-    /// The request may have reached the server, but no complete response
-    /// arrived. The server may or may not have processed it.
-    OutcomeUnknown,
-    /// The server sent data the client cannot understand. This points to a
-    /// bug or a client/server version mismatch, not to bad user input.
-    Protocol,
-    /// A local file or network read or write failed.
-    Io,
-    /// A row cannot be converted into the requested type.
-    Convert,
-    /// The server rejected the credentials.
-    Authentication,
-    /// The server reported an error with a Databend error code, such as a
-    /// SQL error.
-    Server,
-    /// The server answered with an HTTP error status and no Databend error
-    /// code, including a query that no longer exists.
-    Response,
 }
 
 impl Error {
@@ -103,26 +72,6 @@ impl Error {
     /// A failed local read or write.
     pub fn io(msg: impl std::fmt::Display) -> Self {
         Repr::IO(msg.to_string()).into()
-    }
-
-    pub fn kind(&self) -> ErrorKind {
-        match &*self.0 {
-            Repr::Protocol(_) | Repr::Arrow(_) => ErrorKind::Protocol,
-            Repr::IO(_) => ErrorKind::Io,
-            Repr::BadArgument(_) => ErrorKind::BadArgument,
-            Repr::Convert(_) => ErrorKind::Convert,
-            Repr::Api(e) => match e.innermost() {
-                ApiError::BadArgument(_) => ErrorKind::BadArgument,
-                ApiError::IO(_) => ErrorKind::Io,
-                ApiError::ConnectFailed { .. } => ErrorKind::ConnectFailed,
-                ApiError::OutcomeUnknown { .. } => ErrorKind::OutcomeUnknown,
-                ApiError::Protocol(_) => ErrorKind::Protocol,
-                ApiError::AuthFailure(_) => ErrorKind::Authentication,
-                ApiError::QueryFailed(_) | ApiError::Logic(..) => ErrorKind::Server,
-                ApiError::Response { .. } | ApiError::QueryNotFound(_) => ErrorKind::Response,
-                ApiError::WithContext { .. } => unreachable!("innermost has no context"),
-            },
-        }
     }
 
     /// The Databend error code, for errors the server reported.
@@ -145,13 +94,6 @@ impl Error {
     /// The ID of the query the error belongs to, if known.
     pub fn query_id(&self) -> Option<&str> {
         self.api().and_then(databend_client::Error::query_id)
-    }
-
-    /// The HTTP status of the response that reported the error, if any.
-    pub fn http_status(&self) -> Option<u16> {
-        self.api()
-            .and_then(databend_client::Error::status_code)
-            .map(|status| status.as_u16())
     }
 
     fn api(&self) -> Option<&databend_client::Error> {

@@ -367,7 +367,7 @@ class ProgrammingError(DatabaseError): ...
 class NotSupportedError(DatabaseError): ...
 ```
 
-These exceptions are automatically mapped from Databend error codes to appropriate PEP 249 exception types based on the nature of the error.
+The exception class follows the SQLSTATE class of the error, as in psycopg: for example `42` (syntax error or access rule violation) raises `ProgrammingError`, `22` (data exception) `DataError`, and `08` (connection exception) `OperationalError`.
 
 Every `databend_driver.Error` also has these attributes:
 

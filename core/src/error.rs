@@ -252,7 +252,15 @@ impl Error {
     /// the client use the constants in [`crate::sql_state`].
     pub fn sql_state(&self) -> &str {
         if let Some(ec) = self.server_error() {
-            return ec.sql_state();
+            let state = ec.sql_state();
+            // Some login failures use codes outside the server's table.
+            if state == sql_state::INTERNAL_ERROR
+                && ec.sql_state.is_none()
+                && matches!(self.innermost(), Self::AuthFailure(_))
+            {
+                return sql_state::INVALID_AUTHORIZATION;
+            }
+            return state;
         }
         match self.innermost() {
             Self::BadArgument(_) => sql_state::INVALID_PARAMETER_VALUE,

@@ -234,13 +234,8 @@ impl Session {
             let version = match conn.version().await {
                 Ok(version) => version,
                 Err(err) => {
-                    use databend_driver::ErrorKind;
-                    if matches!(
-                        err.kind(),
-                        ErrorKind::Authentication
-                            | ErrorKind::ConnectFailed
-                            | ErrorKind::OutcomeUnknown
-                    ) {
+                    // Invalid authorization (28) or connection exception (08).
+                    if matches!(err.sql_state().get(..2), Some("28" | "08")) {
                         return Err(err.into());
                     }
                     "".to_string()

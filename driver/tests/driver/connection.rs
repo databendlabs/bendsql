@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use databend_driver::{Client, ErrorKind};
+use databend_driver::Client;
 
 use crate::common::DEFAULT_DSN;
 
@@ -47,7 +47,6 @@ async fn sql_error_reports_code_sql_state_and_query_id() {
         .exec("SELECT * FROM missing_table_for_error_attributes")
         .await
         .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::Server, "{err}");
     assert_eq!(err.code(), Some(1025), "{err}");
     assert_eq!(err.sql_state(), "42P01", "{err}");
     assert_eq!(err.query_id(), conn.last_query_id().as_deref(), "{err}");

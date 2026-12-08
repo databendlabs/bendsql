@@ -105,8 +105,9 @@ impl Params {
 
     /// Merge `other` into `self`.
     ///
-    /// Returns an [`ErrorKind::BadArgument`](crate::ErrorKind::BadArgument) error when the two params use different binding
-    /// styles (`QuestionParams` vs `NamedParams`); previously this panicked.
+    /// Returns an invalid-argument error (SQLSTATE `22023`) when the two
+    /// params use different binding styles (`QuestionParams` vs
+    /// `NamedParams`); previously this panicked.
     pub fn try_merge(&mut self, other: Params) -> Result<()> {
         match (self, other) {
             (Params::QuestionParams(vec1), Params::QuestionParams(vec2)) => {

@@ -114,15 +114,14 @@ looks like a broken server response.
 Every error now reports its Databend error code, SQLSTATE and query ID, in
 Rust, Python and Node.js.
 
-- `databend_driver::Error` is now an opaque struct. Match on `err.kind()`
-  (`ErrorKind`: `BadArgument`, `ConnectFailed`, `OutcomeUnknown`, `Protocol`,
-  `Io`, `Convert`, `Authentication`, `Server`, `Response`) instead of the
-  variants. Build one with `Error::bad_argument`, `Error::protocol` or
-  `Error::io`. `code()`, `sql_state()`, `query_id()` and `http_status()`
-  return the details.
+- `databend_driver::Error` is now an opaque struct. Classify errors by
+  `sql_state()` instead of matching variants, and build them with
+  `Error::bad_argument`, `Error::protocol` or `Error::io`. `code()` and
+  `query_id()` return the other details.
 - SQLSTATE comes from the server (`sql_state` in the error, sent since
   databendlabs/databend#21349). For older servers it is mapped from the error
-  code with the server's table; unknown codes map to `XX000`. Errors raised
+  code with the server's table; unknown codes map to `XX000`, except
+  login failures, which map to `28000`. Errors raised
   by the client use `22023` (invalid argument), `08001` (connection not
   established), `08007` (outcome unknown), `08P01` (protocol), `58030` (I/O),
   `22000` (conversion), `55000` (query no longer exists), `28000` (HTTP 401
@@ -131,12 +130,20 @@ Rust, Python and Node.js.
   `server_error()`, and `ErrorCode` has `sql_state`. A SQL error now carries
   the query ID, so its message includes `query_id=...`.
 - Python: every `databend_driver.Error` has `code`, `sqlstate` and
-  `query_id`.
+  `query_id`. The exception class now follows the SQLSTATE class, as in
+  psycopg: `22` is `DataError`, `23` `IntegrityError`, `21`, `3D` and `42`
+  `ProgrammingError`, `25` and `XX` `InternalError`, `08`, `28`, `40`, `53`,
+  `54`, `55`, `57` and `58` `OperationalError`, `0A` `NotSupportedError`, anything else
+  `DatabaseError`. Protocol errors (`08P01`) stay `InterfaceError` and invalid
+  arguments (`22023`) stay `ProgrammingError`. Some server errors change
+  class, for example `Unimplemented` (1002, `42000`) is now
+  `ProgrammingError` instead of `NotSupportedError`.
 - Node.js: errors have `errorCode`, `sqlState` and `queryId`, typed as
   `DatabendError`. This applies to rejected calls and to the errors that
   `RowIterator.next()` resolves to.
-- The CLI treats an authentication failure wrapped with request context as
-  one, and no longer checks Flight SQL error messages.
+- The CLI detects login and connection failures by SQLSTATE class (`28`,
+  `08`), including ones wrapped with request context, and no longer checks
+  Flight SQL error messages.
 
 ### Types
 

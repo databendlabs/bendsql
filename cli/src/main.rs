@@ -334,7 +334,8 @@ pub async fn main() -> Result<()> {
                 return Err(err);
             }
             if let Some(error) = err.downcast_ref::<databend_driver::Error>() {
-                if error.kind() == databend_driver::ErrorKind::Authentication {
+                // Invalid authorization specification.
+                if error.sql_state().starts_with("28") {
                     println!("Authenticate failed wrong password user {user}");
                     return Ok(());
                 }
