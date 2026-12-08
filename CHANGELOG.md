@@ -26,8 +26,10 @@
 - `Connection::query_raw_iter` and `Connection::query_raw_all` have been
   removed, together with the `databend_driver_core::raw_rows` module
   (`RawRow`, `RawRows`, `RawRowIterator`, `RawRowWithStats`). They existed
-  only for the TTC test container. Use `query_iter` / `query_all`, and
-  `Value::to_string_with_options` if you need the server's text form.
+  only for the TTC test container. Use `query_iter` / `query_all`.
+- `Value::to_string_with_options` and `databend_driver_core::value::FormatOptions`
+  have been removed; only the raw row path used them. Use `Value`'s
+  `Display` / `to_string()` instead.
 - The TTC test container (`databend-ttc` crate and the
   `ghcr.io/databendlabs/ttc-rust` image) is no longer built or published.
   Existing releases stay available.

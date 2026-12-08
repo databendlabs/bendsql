@@ -14,7 +14,4 @@
 
 mod display;
 mod into_string;
-mod result_encode;
 mod to_sql_string;
-
-pub use result_encode::FormatOptions;
