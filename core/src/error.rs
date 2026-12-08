@@ -232,6 +232,15 @@ impl Error {
         }
     }
 
+    /// The error without its `WithContext` wrappers, for matching on the
+    /// variant.
+    pub fn innermost(&self) -> &Error {
+        match self {
+            Self::WithContext { inner, .. } => inner.innermost(),
+            other => other,
+        }
+    }
+
     pub fn status_code(&self) -> Option<StatusCode> {
         match self {
             Self::Logic(status, ..) => Some(*status),

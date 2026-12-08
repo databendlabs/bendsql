@@ -1544,7 +1544,7 @@ impl APIClient {
             .send()
             .await
             .map_err(|e| Error::from_send(e, false))?;
-        check_https_redirect(&resp)?;
+        check_redirect(&resp)?;
         if resp.status() != 200 {
             return Err(self
                 .auth
@@ -1745,7 +1745,7 @@ impl APIClient {
             .send()
             .await
             .map_err(|e| Error::from_send(e, false))?;
-        check_https_redirect(&resp)?;
+        check_redirect(&resp)?;
         let status = resp.status();
         if status != 200 {
             return Err(Error::response_error(
@@ -1810,7 +1810,7 @@ impl APIClient {
             .send()
             .await
             .map_err(|e| Error::from_send(e, false))?;
-        check_https_redirect(&resp)?;
+        check_redirect(&resp)?;
         let status = resp.status();
         if let Some(value) = resp.headers().get(HEADER_QUERY_CONTEXT) {
             let decoded = value
@@ -1995,8 +1995,10 @@ impl APIClient {
         let session_state = self.session_state();
         let need_sticky = session_state.need_sticky.unwrap_or(false);
         let mut headers = self.make_headers(None)?;
+        // Logout is best effort: without a usable sticky node, send it
+        // unpinned rather than leave the session to the server timeout.
         if need_sticky {
-            if let Some(node) = self.sticky_node()? {
+            if let Ok(Some(node)) = self.sticky_node() {
                 headers.insert(HEADER_STICKY_NODE, node);
             }
         }
@@ -2117,12 +2119,8 @@ impl APIClient {
 
             let status = response.status();
             let headers = response.headers().clone();
-            // Redirects are not followed. Explain the common one: a server
-            // that requires HTTPS while the DSN has sslmode=disable.
-            if status.is_redirection() {
-                if let Some(hint) = https_redirect_hint(request.url(), &headers) {
-                    return Err(Error::BadArgument(hint).with_context(request_kind.clone()));
-                }
+            if let Some(err) = redirect_error(request.url(), status, &headers) {
+                return Err(err.with_context(request_kind.clone()));
             }
             self.transport
                 .observe_response(&headers)
@@ -2376,26 +2374,49 @@ fn header_value(name: &str, value: &str) -> Result<HeaderValue> {
         .map_err(|e| Error::BadArgument(format!("invalid value for header {name}: {e}")))
 }
 
-/// The hint for requests sent directly, outside the retry helper.
-fn check_https_redirect(resp: &reqwest::Response) -> Result<()> {
-    if resp.status().is_redirection() {
-        if let Some(hint) = https_redirect_hint(resp.url(), resp.headers()) {
-            return Err(Error::BadArgument(hint));
-        }
+/// Redirects are not followed, so a direct request fails on any of them.
+fn check_redirect(resp: &reqwest::Response) -> Result<()> {
+    match redirect_error(resp.url(), resp.status(), resp.headers()) {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-/// A redirect from plain HTTP to HTTPS on the same host means the server
-/// requires TLS.
-fn https_redirect_hint(url: &Url, headers: &HeaderMap) -> Option<String> {
-    if url.scheme() != "http" {
+/// The error for a redirect, which is not followed. A redirect from plain
+/// HTTP to HTTPS on the same host means the server requires TLS. For other
+/// redirects, name the target origin so the user can see where the server
+/// wanted to send them.
+fn redirect_error(url: &Url, status: StatusCode, headers: &HeaderMap) -> Option<Error> {
+    if !status.is_redirection() {
         return None;
     }
-    let location = headers.get(LOCATION)?.to_str().ok()?;
-    let target = url.join(location).ok()?;
-    (target.scheme() == "https" && target.host_str() == url.host_str()).then(|| {
-        "the server redirects plain HTTP to HTTPS; remove sslmode=disable from the DSN".to_string()
+    let target = headers
+        .get(LOCATION)
+        .and_then(|location| location.to_str().ok())
+        .and_then(|location| url.join(location).ok());
+    Some(match target {
+        Some(target)
+            if url.scheme() == "http"
+                && target.scheme() == "https"
+                && target.host_str() == url.host_str() =>
+        {
+            Error::BadArgument(
+                "the server redirects plain HTTP to HTTPS; connect with TLS \
+                 (remove sslmode=disable, or use databend+https:// instead of databend+http://)"
+                    .to_string(),
+            )
+        }
+        Some(target) => Error::Response {
+            status,
+            msg: format!(
+                " redirect to {} is not followed",
+                target.origin().ascii_serialization()
+            ),
+        },
+        None => Error::Response {
+            status,
+            msg: " redirect is not followed".to_string(),
+        },
     })
 }
 
@@ -2558,6 +2579,45 @@ mod test {
             "{message}"
         );
         assert!(!message.contains("retry_times="), "{message}");
+    }
+
+    #[tokio::test]
+    async fn redirects_are_reported_not_followed() {
+        async fn connect_with_redirect(location: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = [0_u8; 4096];
+                    let _ = stream.read(&mut request).await;
+                    let location = location.replace("{port}", &port.to_string());
+                    let response = format!(
+                        "HTTP/1.1 308 Permanent Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+            });
+            let dsn =
+                format!("databend://root:@127.0.0.1:{port}/default?sslmode=disable&login=enable");
+            let err = match APIClient::new(&dsn, None).await {
+                Ok(_) => panic!("expected the redirect to fail"),
+                Err(err) => err,
+            };
+            server.abort();
+            err.to_string()
+        }
+
+        let message = connect_with_redirect("https://127.0.0.1:{port}/v1/session/login").await;
+        assert!(
+            message.contains("redirects plain HTTP to HTTPS"),
+            "{message}"
+        );
+        let message = connect_with_redirect("http://other.example/v1/session/login?x=1").await;
+        assert!(
+            message.contains("redirect to http://other.example is not followed"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

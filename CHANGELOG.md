@@ -63,11 +63,13 @@ looks like a broken server response.
   A followed redirect could hide that the first hop already received the
   request, so a later connect failure was not safe to retry. A redirect from
   `http` to `https` on the same host is reported as `BadArgument` with a hint
-  to remove `sslmode=disable`; other redirects are `Response` errors.
+  to connect with TLS; other redirects are `Response` errors that name the
+  target origin.
 - Presigned uploads and downloads still follow object store redirects; a
   connect failure or an unsupported redirect target after a followed redirect
-  is `OutcomeUnknown`, not `ConnectFailed` or `BadArgument`. Downloads now keep a presigned `Content-Length` header;
-  uploads still replace it with the actual size.
+  is `OutcomeUnknown`, not `ConnectFailed` or `BadArgument`. Downloads keep a
+  presigned `Content-Length` header; uploads still replace it with the actual
+  size.
 - Query response fields that are sent back on later requests (`id`,
   `node_id`, session `warehouse`, `next_uri`) are checked when the response
   arrives. An invalid field is a `Protocol` error that names the field but not
@@ -79,9 +81,11 @@ looks like a broken server response.
   `/final`. After the server sends an invalid node id, sticky requests fail
   locally with a `Protocol` error asking to reconnect, instead of being routed
   to the previous node. A later node id, such as a late response to an earlier
-  query, does not lift this. Invalid values passed directly to `query_page`,
+  query, does not lift this. Logout is still sent, without the sticky node. Invalid values passed directly to `query_page`,
   `presign_upload_to_stage` or `presign_download_from_stage` are
   `BadArgument`.
+- `databend_client::Error::innermost()` returns the error without its
+  `WithContext` wrappers, so callers can match on the variant.
 - Converting a row into a caller-provided type with `TryFrom<Row>` now fails
   with `Convert` instead of `Parsing`. The result decoders (JSON and Arrow)
   no longer return `Convert` or `IO` for malformed server values, including
