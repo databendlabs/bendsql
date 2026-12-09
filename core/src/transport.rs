@@ -165,11 +165,11 @@ impl Transport {
         !matches!(kind, RequestKind::QueryStart)
     }
 
+    /// Whether a request may be replayed after a failure that does not prove
+    /// it was not sent. Query submission never is, on any transport: the
+    /// first attempt may have run `INSERT/UPDATE/DELETE`.
     pub(crate) fn allow_replay(&self, kind: &RequestKind) -> bool {
-        match self {
-            Self::Native => true,
-            Self::CloudWebApi { .. } => !matches!(kind, RequestKind::QueryStart),
-        }
+        !matches!(kind, RequestKind::QueryStart)
     }
 
     pub(crate) fn body_error_fallback(&self) -> Option<&'static str> {
@@ -292,7 +292,7 @@ mod tests {
             assert_eq!(mode.end_query_method(true), Method::POST);
             assert_eq!(mode.retry_page_503(), cloud);
             assert_eq!(mode.retry_query_termination(), cloud);
-            assert_eq!(mode.allow_replay(&RequestKind::QueryStart), !cloud);
+            assert!(!mode.allow_replay(&RequestKind::QueryStart));
             assert!(mode.allow_replay(&RequestKind::QueryPage));
             assert!(mode.allow_replay(&RequestKind::QueryFinal));
             // Body-read failures can never prove a submitted statement did not

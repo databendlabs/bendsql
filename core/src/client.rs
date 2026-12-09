@@ -205,9 +205,6 @@ enum PasswordChangeState {
     Unknown,
 }
 
-const EARLIER_ATTEMPT_UNKNOWN: &str =
-    "an earlier attempt may have reached the server, and the retry failed";
-
 const PASSWORD_CHANGE_UNKNOWN: &str =
     "password change outcome is unknown; reconnect with the current password";
 
@@ -1075,10 +1072,12 @@ impl APIClient {
         let response = self
             .query_request_helper_with_replay(
                 request,
-                true,
+                // A 503 that says the submission did not run is retried on
+                // the native transport; password changes are never replayed.
+                !is_password_change && !self.transport.is_cloud_webapi(),
                 RequestKind::QueryStart,
                 Some(&mut submission),
-                !is_password_change && self.transport.allow_replay(&RequestKind::QueryStart),
+                self.transport.allow_replay(&RequestKind::QueryStart),
             )
             .await?;
         // A submission rejected by authentication did not execute. Password
@@ -2088,32 +2087,6 @@ impl APIClient {
         .await
     }
 
-    /// A failed final answer after an attempt that may have taken effect
-    /// leaves the outcome unknown.
-    fn finish_response(
-        &self,
-        response: HttpResponseData,
-        earlier_unknown: bool,
-        request_kind: &RequestKind,
-        request: &Request,
-        retries: u32,
-    ) -> Result<HttpResponseData> {
-        if !earlier_unknown || response.status.is_success() {
-            return Ok(response);
-        }
-        let error = self.status_body_to_error(
-            response.status,
-            &response.body,
-            is_gateway_response(&response.headers),
-        );
-        Err(self.with_request_context(
-            error.with_unknown_outcome(EARLIER_ATTEMPT_UNKNOWN),
-            request_kind,
-            request,
-            Some(retries),
-        ))
-    }
-
     /// `query_request_helper` with an explicit policy for replay after ambiguous
     /// failures. Connect failures and authentication rejections may still be retried.
     async fn query_request_helper_with_replay(
@@ -2130,11 +2103,7 @@ impl APIClient {
         // Whether an earlier attempt of this request may have reached the
         // server; a final connect failure then does not make it safe.
         let mut maybe_sent = false;
-        // Whether an earlier attempt of a submission may have run: a later
-        // answer describes only its own attempt, so it cannot settle the
-        // outcome. Other requests are safe to replay.
         let is_submission = matches!(request_kind, RequestKind::QueryStart);
-        let mut earlier_unknown = false;
 
         loop {
             // Use the latest Cloud session header on retries, even if the
@@ -2170,7 +2139,6 @@ impl APIClient {
                                 Some(retries),
                             ));
                         }
-                        earlier_unknown |= is_submission && !err.is_connect() && !err.is_builder();
                         retries += 1;
                         warn!(
                             "retry {}/{} for {} due to: {} (error: {}), retrying after {} seconds",
@@ -2216,8 +2184,6 @@ impl APIClient {
                                 Some(retries),
                             ));
                         }
-                        // A response arrived, so the request may have run.
-                        earlier_unknown |= is_submission;
                         retries += 1;
                         warn!(
                             "retry {}/{} for {} due to: {} (error: {}), retrying after {} seconds",
@@ -2240,28 +2206,22 @@ impl APIClient {
                 }
             };
 
-            // A submission is replayed on a 503 only if it says the request did
-            // not run: a gateway that lost the warehouse's answer reports an
-            // unknown outcome.
+            // A 503 means the server did not run the request, except from a
+            // gateway that lost the warehouse's answer: a submission is not
+            // replayed then.
             if retry_if_503
-                && allow_replay
                 && status == StatusCode::SERVICE_UNAVAILABLE
-                && !(is_submission
-                    && Error::http_status_from(status, &body, is_gateway_response(&headers))
-                        .is_outcome_unknown())
+                && (allow_replay
+                    || is_submission
+                        && !Error::http_status_from(status, &body, is_gateway_response(&headers))
+                            .is_outcome_unknown())
             {
                 if retries >= max_retries.saturating_sub(1) {
-                    return self.finish_response(
-                        HttpResponseData {
-                            status,
-                            headers,
-                            body,
-                        },
-                        earlier_unknown,
-                        &request_kind,
-                        &request,
-                        retries,
-                    );
+                    return Ok(HttpResponseData {
+                        status,
+                        headers,
+                        body,
+                    });
                 }
                 retries += 1;
                 warn!(
@@ -2301,17 +2261,11 @@ impl APIClient {
             self.transport
                 .validate_query_session(status, &request_kind, &body)
                 .map_err(|error| error.with_request_kind(request_kind.clone()))?;
-            return self.finish_response(
-                HttpResponseData {
-                    status,
-                    headers,
-                    body,
-                },
-                earlier_unknown,
-                &request_kind,
-                &request,
-                retries,
-            );
+            return Ok(HttpResponseData {
+                status,
+                headers,
+                body,
+            });
         }
     }
 

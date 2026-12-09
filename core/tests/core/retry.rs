@@ -761,6 +761,32 @@ async fn start_query_is_not_replayed_after_an_unknown_outcome() {
 }
 
 #[tokio::test]
+async fn start_query_is_not_replayed_after_the_connection_drops() {
+    // Each attempt is read in full, then closed without an answer: the first
+    // one may have run, so the native transport must not send it again.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let attempts = Arc::new(Mutex::new(0usize));
+    let seen = attempts.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            if read_request(&mut stream).await.is_ok() {
+                *seen.lock().unwrap() += 1;
+            }
+        }
+    });
+    let client = APIClient::new(&build_dsn(port, 3, ""), None).await.unwrap();
+    let err = client
+        .query_all("INSERT INTO t VALUES (1)", None)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.is_outcome_unknown(), "{err}");
+    assert_eq!(*attempts.lock().unwrap(), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn gateway_codes_in_http_errors_are_not_databend_codes() {
     for (gateway, code, state) in [(true, None, "XX000"), (false, Some(1004), "3D000")] {
         let handler: Arc<ResponseHandler> = Arc::new(|_, _| {
