@@ -150,6 +150,9 @@ Rust, Python and Node.js.
   `is_connect_failed()` and `is_outcome_unknown()` follow the SQLSTATE
   (`08001`, `08007`), so they also cover the gateway's `NoAvailableInstance`
   and `RequestInterrupted` and Databend's `QuerySubmissionOutcomeUnknown`.
+  A query submission is no longer replayed on a 503 that reports an unknown
+  outcome, and if an earlier attempt may have run, a failed retry reports
+  `08007` instead of the retry's own error.
   Errors raised by the client use `22023` (invalid argument), `08001` (connection not
   established), `08007` (outcome unknown), `08P01` (protocol), `58030` (I/O),
   `22000` (conversion), `55000` (query no longer exists), `28000` (HTTP 401

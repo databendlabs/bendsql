@@ -402,7 +402,7 @@ fn only_query_not_found_404s_are_recognized() {
         ),
         (
             APIClient::default()
-                .status_body_to_error(StatusCode::NOT_FOUND, query_body.as_bytes())
+                .status_body_to_error(StatusCode::NOT_FOUND, query_body.as_bytes(), false)
                 .with_request_kind(RequestKind::QueryKill),
             true,
         ),

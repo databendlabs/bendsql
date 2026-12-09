@@ -291,9 +291,15 @@ impl Error {
     /// A non-2xx response. A body with a Databend or gateway error is
     /// decoded; a gateway error is recognized by its `kind`.
     pub fn http_status(status: StatusCode, body: &[u8]) -> Self {
+        Self::http_status_from(status, body, false)
+    }
+
+    /// Like [`Error::http_status`]; `from_gateway` marks a response the
+    /// gateway answered itself (`X-Databend-Query-Source: gateway`).
+    pub(crate) fn http_status_from(status: StatusCode, body: &[u8], from_gateway: bool) -> Self {
         let error = serde_json::from_slice::<ResponseWithErrorCode>(body)
             .ok()
-            .map(|resp| resp.error.with_origin(false));
+            .map(|resp| resp.error.with_origin(from_gateway));
         Self::new(ErrorKind::HttpStatus {
             status,
             error,
@@ -432,7 +438,8 @@ impl Error {
 
     fn code_is_http_status(&self, ec: &ErrorCode) -> bool {
         matches!(self.kind(), ErrorKind::HttpStatus { status, .. }
-            if ec.sql_state.is_none() && ec.code == Some(status.as_u16()))
+            if !ec.sql_state.as_deref().is_some_and(sql_state::is_valid)
+                && ec.code == Some(status.as_u16()))
     }
 
     pub fn status_code(&self) -> Option<StatusCode> {
@@ -709,6 +716,12 @@ mod tests {
         assert_eq!(
             state(StatusCode::SERVICE_UNAVAILABLE, gateway, None),
             (None, "08001".into())
+        );
+        // An HTTP status in `code`, even with a malformed SQLSTATE.
+        let status_code = r#"{"error":{"code":401,"message":"m","sql_state":"invalid"}}"#;
+        assert_eq!(
+            state(StatusCode::UNAUTHORIZED, status_code, None),
+            (None, "28000".into())
         );
         // Malformed server SQLSTATEs are ignored.
         let bad = r#"{"error":{"code":1025,"message":"Unknown table","sql_state":"42 01"}}"#;

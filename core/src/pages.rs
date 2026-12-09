@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::client::{PasswordChange, QueryState};
+use crate::client::{is_header_value, PasswordChange, QueryState};
 use crate::error::Result;
 use crate::response::QueryResponse;
 use crate::schema::Schema;
@@ -130,6 +130,12 @@ impl Pages {
         // invalid routing field.
         s.handle_password_change_response(&first_response)?;
         if let Err(error) = s.client.check_response_fields(&first_response) {
+            // A valid ID still identifies the query the error belongs to.
+            let error = if is_header_value(&s.query_id) {
+                s.client.sanitize_error(error.or_query_id(&s.query_id))
+            } else {
+                error
+            };
             // A running result is not registered for heartbeats yet, so
             // `Drop` would not release it.
             if s.next_uri.take().is_some() {
@@ -243,6 +249,20 @@ impl Stream for Pages {
     type Item = Result<Page>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // Every error of a later page belongs to this query, whose ID the
+        // first page validated.
+        match self.as_mut().poll_pages(cx) {
+            Poll::Ready(Some(Err(error))) => {
+                let error = error.or_query_id(&self.query_id);
+                Poll::Ready(Some(Err(self.client.sanitize_error(error))))
+            }
+            other => other,
+        }
+    }
+}
+
+impl Pages {
+    fn poll_pages(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Page>>> {
         if let Some(p) = mem::take(&mut self.first_page) {
             return Poll::Ready(Some(Ok(p)));
         };
@@ -275,7 +295,7 @@ impl Stream for Pages {
                         return Poll::Ready(Some(Err(error)));
                     }
                     if resp.data.is_empty() && !self.need_progress {
-                        self.poll_next(cx)
+                        self.poll_pages(cx)
                     } else {
                         let now = Instant::now();
                         *self.last_access_time.lock() = now;
@@ -316,7 +336,7 @@ impl Stream for Pages {
                             )
                             .await
                     }));
-                    self.poll_next(cx)
+                    self.poll_pages(cx)
                 }
                 None => Poll::Ready(None),
             },

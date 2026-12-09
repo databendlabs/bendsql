@@ -681,6 +681,33 @@ async fn schema_decode_errors_carry_the_query_id() {
 }
 
 #[tokio::test]
+async fn later_page_errors_redact_an_echoed_query_id() {
+    let server = MockServer::new(|request| {
+        if request.method == "GET" {
+            return MockReply {
+                status: 404,
+                body: r#"{"error":{"code":404,"message":"gone"}}"#.to_string(),
+                headers: vec![],
+            };
+        }
+        MockReply::json(json!({
+            "id":TOKEN, "schema":[{"name":"n","type":"Int64"}], "data":[["1"]],
+            "state":"Running", "next_uri":format!("/v1/query/{TOKEN}/page/1")
+        }))
+    })
+    .await;
+    let client = Arc::new(client(&server).await);
+    let err = client.query_all("SELECT 1", None).await.err().unwrap();
+    // The page request failed, not the submission.
+    assert!(server.requests.lock().iter().any(|r| r.method == "GET"));
+    assert_eq!(err.sql_state(), "55000", "{err}");
+    assert_eq!(err.query_id(), Some("**REDACTED**"), "{err}");
+    for text in [err.to_string(), format!("{err:?}")] {
+        assert!(!text.contains(TOKEN), "{text}");
+    }
+}
+
+#[tokio::test]
 async fn gateway_pagination_without_stats_preserves_all_metadata_and_rows() {
     for source_header in [false, true] {
         let server = MockServer::new(move |request| {

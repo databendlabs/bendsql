@@ -126,6 +126,14 @@ fn build_dsn(port: u16, retry_count: u32, extra: &str) -> String {
 fn spawn_test_server(
     handler: Arc<ResponseHandler>,
 ) -> (u16, Arc<Mutex<Vec<RecordedRequest>>>, JoinHandle<()>) {
+    spawn_test_server_with_headers(handler, vec![])
+}
+
+/// `headers` are added to every response.
+fn spawn_test_server_with_headers(
+    handler: Arc<ResponseHandler>,
+    headers: Vec<(&'static str, &'static str)>,
+) -> (u16, Arc<Mutex<Vec<RecordedRequest>>>, JoinHandle<()>) {
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     std_listener.set_nonblocking(true).unwrap();
     let port = std_listener.local_addr().unwrap().port();
@@ -143,7 +151,7 @@ fn spawn_test_server(
             requests_for_task.lock().unwrap().push(req.clone());
             let (status, content_type, body) = handler(idx, &req);
             idx += 1;
-            let _ = write_response(&mut stream, status, content_type, &body).await;
+            let _ = write_response(&mut stream, status, content_type, &body, &headers).await;
         }
     });
 
@@ -233,6 +241,7 @@ async fn write_response(
     status: u16,
     content_type: &str,
     body: &str,
+    headers: &[(&str, &str)],
 ) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
@@ -241,8 +250,12 @@ async fn write_response(
         _ => "Unknown",
     };
     let body_bytes = body.as_bytes();
+    let extra: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
         body_bytes.len()
     );
     stream.write_all(head.as_bytes()).await?;
@@ -477,6 +490,8 @@ async fn invalid_sticky_node_never_routes_a_transaction_to_the_old_node() {
     client.query_all("SELECT 1", None).await.unwrap();
     let err = client.query_all("BEGIN", None).await.err().unwrap();
     assert!(matches!(err.kind(), ErrorKind::Protocol { .. }), "{err:?}");
+    // The response ID is valid, so the error still names the query.
+    assert!(err.query_id().is_some(), "{err:?}");
     let err = client.query_all("SELECT 2", None).await.err().unwrap();
     assert!(err.to_string().contains("reconnect"), "{err}");
     assert_eq!(requests.lock().unwrap().len(), 2);
@@ -689,6 +704,91 @@ async fn retry_503_then_success() {
     server.abort();
 }
 
+fn gateway_error_body(kind: &str) -> String {
+    format!(r#"{{"error":{{"kind":"{kind}","message":"gateway"}}}}"#)
+}
+
+#[tokio::test]
+async fn start_query_is_not_replayed_after_an_unknown_outcome() {
+    // The gateway forwarded the first attempt, then lost the answer: the
+    // submission must not run again, and a later answer cannot settle it.
+    let handler: Arc<ResponseHandler> = Arc::new(|idx, _| match idx {
+        0 => (
+            503,
+            "application/json",
+            gateway_error_body("RequestInterrupted"),
+        ),
+        _ => (
+            503,
+            "application/json",
+            gateway_error_body("NoAvailableInstance"),
+        ),
+    });
+    let (port, requests, server) = spawn_test_server(handler);
+    let client = APIClient::new(&build_dsn(port, 3, ""), None).await.unwrap();
+    let err = client
+        .query_all("INSERT INTO t VALUES (1)", None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.sql_state(), "08007", "{err}");
+    assert!(
+        err.is_outcome_unknown() && !err.is_connect_failed(),
+        "{err}"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    server.abort();
+
+    // Never forwarded: retried, and still safe to retry at the end.
+    let handler: Arc<ResponseHandler> = Arc::new(|_, _| {
+        (
+            503,
+            "application/json",
+            gateway_error_body("NoAvailableInstance"),
+        )
+    });
+    let (port, requests, server) = spawn_test_server(handler);
+    let client = APIClient::new(&build_dsn(port, 2, ""), None).await.unwrap();
+    let err = client
+        .query_all("INSERT INTO t VALUES (1)", None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.sql_state(), "08001", "{err}");
+    assert!(err.is_connect_failed(), "{err}");
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn gateway_codes_in_http_errors_are_not_databend_codes() {
+    for (gateway, code, state) in [(true, None, "XX000"), (false, Some(1004), "3D000")] {
+        let handler: Arc<ResponseHandler> = Arc::new(|_, _| {
+            (
+                400,
+                "application/json",
+                logic_error_json_body(1004, "Syntax error"),
+            )
+        });
+        let (port, _requests, server) = spawn_test_server_with_headers(
+            handler,
+            if gateway {
+                vec![("X-Databend-Query-Source", "gateway")]
+            } else {
+                vec![]
+            },
+        );
+        let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+        let err = client
+            .query_all("CREATE WAREHOUSE w", None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!((err.code(), err.sql_state()), (code, state), "{err}");
+        server.abort();
+    }
+}
+
 #[tokio::test]
 async fn retry_401_with_access_token_file_reload_then_success() {
     let token_file = create_temp_token_file("old-token");
@@ -824,6 +924,7 @@ async fn query_page_404_maps_to_query_not_found() {
     };
     assert_eq!(err.sql_state(), "55000", "{err}");
     assert!(err.to_string().contains("query no longer exists"), "{err}");
+    assert_eq!(err.query_id(), Some("query-id"), "{err}");
 
     server.abort();
 }

@@ -205,6 +205,9 @@ enum PasswordChangeState {
     Unknown,
 }
 
+const EARLIER_ATTEMPT_UNKNOWN: &str =
+    "an earlier attempt may have reached the server, and the retry failed";
+
 const PASSWORD_CHANGE_UNKNOWN: &str =
     "password change outcome is unknown; reconnect with the current password";
 
@@ -389,7 +392,10 @@ impl APIClient {
             .map(|v| v.to_string())
     }
 
+    /// Attach the request metadata, then redact credentials: the metadata is
+    /// reported too.
     fn with_request_context(
+        &self,
         error: Error,
         request_kind: &RequestKind,
         request: &Request,
@@ -401,21 +407,25 @@ impl APIClient {
         } else {
             error
         };
-        if let Some(query_id) = Self::request_query_id(request) {
+        let error = if let Some(query_id) = Self::request_query_id(request) {
             error.with_query_id(query_id)
         } else {
             error
-        }
+        };
+        self.auth.sanitize_error(error)
     }
 
-    fn status_body_to_error(&self, status: StatusCode, body: &[u8]) -> Error {
+    /// `from_gateway` comes from the response headers: the gateway answered
+    /// itself, so a `code` in the body is not a Databend code.
+    fn status_body_to_error(&self, status: StatusCode, body: &[u8], from_gateway: bool) -> Error {
         if self.transport.is_org_not_found(status, body) {
             return Error::http_status_message(
                 status,
                 "Organization ID does not exist or has been changed; check org in your DSN or --org <ORG>".into(),
             );
         }
-        self.auth.sanitize_error(Error::http_status(status, body))
+        self.auth
+            .sanitize_error(Error::http_status_from(status, body, from_gateway))
     }
 
     /// Remove credentials from an error the server's data went into.
@@ -1100,7 +1110,11 @@ impl APIClient {
         let is_first = submitted_id.is_some();
         let status = response.status;
         if status != StatusCode::OK {
-            let error = self.status_body_to_error(status, &response.body);
+            let error = self.status_body_to_error(
+                status,
+                &response.body,
+                is_gateway_response(&response.headers),
+            );
             // A 404 on a page means the query is gone; see `is_query_not_found`.
             return Err(if is_first {
                 error
@@ -1487,7 +1501,11 @@ impl APIClient {
 
     fn decode_detached_page(&self, response: HttpResponseData) -> Result<QueryResponse> {
         if response.status != StatusCode::OK {
-            return Err(self.status_body_to_error(response.status, &response.body));
+            return Err(self.status_body_to_error(
+                response.status,
+                &response.body,
+                is_gateway_response(&response.headers),
+            ));
         }
         let from_gateway = is_gateway_response(&response.headers);
         let resp: QueryResponse = self.decode_response(&response.body)?;
@@ -1549,10 +1567,16 @@ impl APIClient {
                 .query_request_helper(request, true, request_kind.clone())
                 .await?;
             if response.status != StatusCode::OK {
-                return Err(self
-                    .status_body_to_error(response.status, &response.body)
+                let error = self
+                    .status_body_to_error(
+                        response.status,
+                        &response.body,
+                        is_gateway_response(&response.headers),
+                    )
                     .with_request_kind(request_kind)
-                    .with_query_id(query_id));
+                    .with_query_id(query_id);
+                // Redact after the metadata is attached: it is reported too.
+                return Err(self.auth.sanitize_error(error));
             }
             return Ok(());
         }
@@ -1563,14 +1587,13 @@ impl APIClient {
             .map_err(|e| Error::from_send(e, false))?;
         check_redirect(&resp)?;
         if resp.status() != 200 {
-            return Err(self
-                .auth
-                .sanitize_error(Error::http_status(
-                    resp.status(),
-                    &resp.bytes().await.map_err(Error::from_body)?,
-                ))
-                .with_request_kind(request_kind)
-                .with_query_id(query_id));
+            let error = Error::http_status(
+                resp.status(),
+                &resp.bytes().await.map_err(Error::from_body)?,
+            )
+            .with_request_kind(request_kind)
+            .with_query_id(query_id);
+            return Err(self.auth.sanitize_error(error));
         }
         Ok(())
     }
@@ -1765,11 +1788,10 @@ impl APIClient {
         check_redirect(&resp)?;
         let status = resp.status();
         if status != 200 {
-            return Err(
-                Error::http_status(status, &resp.bytes().await.map_err(Error::from_body)?)
-                    .with_request_kind(RequestKind::UploadToStage)
-                    .with_query_id(query_id),
-            );
+            let error = Error::http_status(status, &resp.bytes().await.map_err(Error::from_body)?)
+                .with_request_kind(RequestKind::UploadToStage)
+                .with_query_id(query_id);
+            return Err(self.auth.sanitize_error(error));
         }
         Ok(())
     }
@@ -1844,11 +1866,10 @@ impl APIClient {
             }
         };
         if status != 200 {
-            return Err(
-                Error::http_status(status, &resp.bytes().await.map_err(Error::from_body)?)
-                    .with_request_kind(RequestKind::StreamingLoad)
-                    .with_query_id(query_id),
-            );
+            let error = Error::http_status(status, &resp.bytes().await.map_err(Error::from_body)?)
+                .with_request_kind(RequestKind::StreamingLoad)
+                .with_query_id(query_id);
+            return Err(self.auth.sanitize_error(error));
         }
         // A failed body read means the outcome is unknown; an undecodable
         // body is a protocol error. The message leaves out the body.
@@ -1892,7 +1913,11 @@ impl APIClient {
         }
         if response.status != StatusCode::OK {
             return Err(self
-                .status_body_to_error(response.status, &response.body)
+                .status_body_to_error(
+                    response.status,
+                    &response.body,
+                    is_gateway_response(&response.headers),
+                )
                 .with_request_kind(RequestKind::Login));
         }
         let server_version = decode_login_version(&response.body).map_err(|error| {
@@ -1971,7 +1996,11 @@ impl APIClient {
             .await?;
         if response.status != StatusCode::OK {
             return Err(self
-                .status_body_to_error(response.status, &response.body)
+                .status_body_to_error(
+                    response.status,
+                    &response.body,
+                    is_gateway_response(&response.headers),
+                )
                 .with_request_kind(RequestKind::Heartbeat));
         }
         let json: Value = self.decode_response(&response.body)?;
@@ -2059,6 +2088,32 @@ impl APIClient {
         .await
     }
 
+    /// A failed final answer after an attempt that may have taken effect
+    /// leaves the outcome unknown.
+    fn finish_response(
+        &self,
+        response: HttpResponseData,
+        earlier_unknown: bool,
+        request_kind: &RequestKind,
+        request: &Request,
+        retries: u32,
+    ) -> Result<HttpResponseData> {
+        if !earlier_unknown || response.status.is_success() {
+            return Ok(response);
+        }
+        let error = self.status_body_to_error(
+            response.status,
+            &response.body,
+            is_gateway_response(&response.headers),
+        );
+        Err(self.with_request_context(
+            error.with_unknown_outcome(EARLIER_ATTEMPT_UNKNOWN),
+            request_kind,
+            request,
+            Some(retries),
+        ))
+    }
+
     /// `query_request_helper` with an explicit policy for replay after ambiguous
     /// failures. Connect failures and authentication rejections may still be retried.
     async fn query_request_helper_with_replay(
@@ -2075,6 +2130,11 @@ impl APIClient {
         // Whether an earlier attempt of this request may have reached the
         // server; a final connect failure then does not make it safe.
         let mut maybe_sent = false;
+        // Whether an earlier attempt of a submission may have run: a later
+        // answer describes only its own attempt, so it cannot settle the
+        // outcome. Other requests are safe to replay.
+        let is_submission = matches!(request_kind, RequestKind::QueryStart);
+        let mut earlier_unknown = false;
 
         loop {
             // Use the latest Cloud session header on retries, even if the
@@ -2103,13 +2163,14 @@ impl APIClient {
                         .filter(|_| allow_replay || err.is_connect())
                     {
                         if retries >= max_retries.saturating_sub(1) {
-                            return Err(Self::with_request_context(
+                            return Err(self.with_request_context(
                                 Error::from_send(err, maybe_sent),
                                 &request_kind,
                                 &request,
                                 Some(retries),
                             ));
                         }
+                        earlier_unknown |= is_submission && !err.is_connect() && !err.is_builder();
                         retries += 1;
                         warn!(
                             "retry {}/{} for {} due to: {} (error: {}), retrying after {} seconds",
@@ -2123,7 +2184,7 @@ impl APIClient {
                         sleep(jitter(retry_delay)).await;
                         continue;
                     }
-                    return Err(Self::with_request_context(
+                    return Err(self.with_request_context(
                         Error::from_send(err, maybe_sent),
                         &request_kind,
                         &request,
@@ -2148,13 +2209,15 @@ impl APIClient {
                         .filter(|_| self.transport.allow_replay_body(&request_kind))
                     {
                         if retries >= max_retries.saturating_sub(1) {
-                            return Err(Self::with_request_context(
+                            return Err(self.with_request_context(
                                 Error::from_body(err),
                                 &request_kind,
                                 &request,
                                 Some(retries),
                             ));
                         }
+                        // A response arrived, so the request may have run.
+                        earlier_unknown |= is_submission;
                         retries += 1;
                         warn!(
                             "retry {}/{} for {} due to: {} (error: {}), retrying after {} seconds",
@@ -2168,7 +2231,7 @@ impl APIClient {
                         sleep(jitter(retry_delay)).await;
                         continue;
                     }
-                    return Err(Self::with_request_context(
+                    return Err(self.with_request_context(
                         Error::from_body(err),
                         &request_kind,
                         &request,
@@ -2177,13 +2240,28 @@ impl APIClient {
                 }
             };
 
-            if retry_if_503 && allow_replay && status == StatusCode::SERVICE_UNAVAILABLE {
+            // A submission is replayed on a 503 only if it says the request did
+            // not run: a gateway that lost the warehouse's answer reports an
+            // unknown outcome.
+            if retry_if_503
+                && allow_replay
+                && status == StatusCode::SERVICE_UNAVAILABLE
+                && !(is_submission
+                    && Error::http_status_from(status, &body, is_gateway_response(&headers))
+                        .is_outcome_unknown())
+            {
                 if retries >= max_retries.saturating_sub(1) {
-                    return Ok(HttpResponseData {
-                        status,
-                        headers,
-                        body,
-                    });
+                    return self.finish_response(
+                        HttpResponseData {
+                            status,
+                            headers,
+                            body,
+                        },
+                        earlier_unknown,
+                        &request_kind,
+                        &request,
+                        retries,
+                    );
                 }
                 retries += 1;
                 warn!(
@@ -2223,11 +2301,17 @@ impl APIClient {
             self.transport
                 .validate_query_session(status, &request_kind, &body)
                 .map_err(|error| error.with_request_kind(request_kind.clone()))?;
-            return Ok(HttpResponseData {
-                status,
-                headers,
-                body,
-            });
+            return self.finish_response(
+                HttpResponseData {
+                    status,
+                    headers,
+                    body,
+                },
+                earlier_unknown,
+                &request_kind,
+                &request,
+                retries,
+            );
         }
     }
 
@@ -2403,7 +2487,7 @@ fn redirect_error(url: &Url, status: StatusCode, headers: &HeaderMap) -> Option<
     })
 }
 
-fn is_header_value(value: &str) -> bool {
+pub(crate) fn is_header_value(value: &str) -> bool {
     HeaderValue::from_str(value).is_ok()
 }
 
