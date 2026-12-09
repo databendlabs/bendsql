@@ -107,6 +107,8 @@ await otherConn.killQuery(id);
 
 A failed call rejects with an `Error` (typed as `DatabendError`) that has:
 
+- `code`: the SQLSTATE, the same value as `sqlState`, as in node-postgres.
+  In 0.34.x and earlier it was always `"GenericFailure"`.
 - `errorCode`: the Databend error code, if the server reported the error.
 - `sqlState`: the SQLSTATE. Newer servers send it; for older ones the driver
   maps it from `errorCode`. Errors raised by the driver use, for example,
@@ -121,7 +123,7 @@ instead of rejecting.
 try {
   await conn.exec("SELECT * FROM missing");
 } catch (err) {
-  console.log(err.errorCode, err.sqlState, err.queryId); // 1025 42P01 ...
+  console.log(err.code, err.errorCode, err.queryId); // 42P01 1025 ...
 }
 ```
 

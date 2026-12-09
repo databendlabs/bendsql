@@ -177,8 +177,9 @@ Rust, Python and Node.js.
   class, for example `Unimplemented` (1002, `42000`) is now
   `ProgrammingError` instead of `NotSupportedError`.
 - Node.js: errors have `errorCode`, `sqlState` and `queryId`, typed as
-  `DatabendError`. This applies to rejected calls and to the errors that
-  `RowIterator.next()` resolves to.
+  `DatabendError`. `code` is now the SQLSTATE too, as in node-postgres,
+  instead of napi-rs's constant `"GenericFailure"`. This applies to rejected
+  calls and to the errors that `RowIterator.next()` resolves to.
 - The CLI detects login and connection failures by SQLSTATE class (`28`,
   `08`), including errors with request metadata, and no longer checks
   Flight SQL error messages.

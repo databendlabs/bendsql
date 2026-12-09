@@ -39,6 +39,8 @@ export type {
  * `RowIterator.next()` resolves to.
  */
 export interface DatabendError extends Error {
+  /** The SQLSTATE, same as `sqlState` (as in node-postgres). */
+  code: string;
   /** Databend error code, for errors the server reported. */
   errorCode?: number;
   /** SQLSTATE: sent by the server, or mapped from `errorCode` for older servers. */

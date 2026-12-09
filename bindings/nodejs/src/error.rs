@@ -16,7 +16,7 @@ use databend_driver::{Error as DriverError, Result as DriverResult};
 use napi::{bindgen_prelude::*, Env, JsError, JsObject};
 
 /// A driver result for an async method: rejects with a JS `Error` that
-/// carries `errorCode`, `sqlState` and `queryId`.
+/// carries `code`/`sqlState`, `errorCode` and `queryId`.
 ///
 /// The JS object can only be built on the JS thread, where napi-rs converts
 /// the return value. An `Err` already converted to `napi::Error` could not
@@ -65,15 +65,17 @@ impl<T: ToNapiValue> ToNapiValue for DriverItem<T> {
 }
 
 fn error_object(env: Env, error: &DriverError) -> Result<JsObject> {
-    // The same Error object napi-rs creates for a reason: message, name and
-    // `code: "GenericFailure"` are unchanged.
+    // The Error object napi-rs creates for a reason, with napi-rs's generic
+    // `code: "GenericFailure"` replaced by the SQLSTATE, as node-postgres does.
     let mut object = JsError::from(Error::from_reason(error.to_string()))
         .into_unknown(env)
         .coerce_to_object()?;
+    let sql_state = error.sql_state();
+    object.set_named_property("code", sql_state)?;
+    object.set_named_property("sqlState", sql_state)?;
     if let Some(code) = error.code() {
         object.set_named_property("errorCode", u32::from(code))?;
     }
-    object.set_named_property("sqlState", error.sql_state())?;
     if let Some(query_id) = error.query_id() {
         object.set_named_property("queryId", query_id)?;
     }
