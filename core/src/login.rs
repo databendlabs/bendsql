@@ -67,7 +67,7 @@ pub(crate) fn decode_login_version(body: &[u8]) -> Result<Version> {
     })?;
     match response {
         LoginResponse::Err { error } => {
-            Err(Error::from(ErrorKind::QueryFailed(error)).with_request_kind(RequestKind::Login))
+            Err(Error::new(ErrorKind::QueryFailed(error)).with_request_kind(RequestKind::Login))
         }
         LoginResponse::Ok { version } => version
             .parse()

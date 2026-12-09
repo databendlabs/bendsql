@@ -1182,9 +1182,9 @@ impl APIClient {
         self.handle_session(&resp.session).await;
         // A definitive SQL error wins over a malformed routing field.
         if let Some(err) = &resp.error {
-            let error = self.auth.sanitize_error(
-                ErrorKind::QueryFailed(err.clone().with_origin(from_gateway)).into(),
-            );
+            let error = self.auth.sanitize_error(Error::new(ErrorKind::QueryFailed(
+                err.clone().with_origin(from_gateway),
+            )));
             return Err(if id_valid {
                 error.with_query_id(resp.id.clone())
             } else {
@@ -1475,9 +1475,9 @@ impl APIClient {
         let from_gateway = is_gateway_response(&response.headers);
         let resp: QueryResponse = self.decode_response(&response.body)?;
         if let Some(err) = resp.error {
-            return Err(self
-                .auth
-                .sanitize_error(ErrorKind::QueryFailed(err.with_origin(from_gateway)).into()));
+            return Err(self.auth.sanitize_error(Error::new(ErrorKind::QueryFailed(
+                err.with_origin(from_gateway),
+            ))));
         }
         // The detached session is never applied, and a terminal response
         // needs no paging or cleanup. Check only what later requests send back.

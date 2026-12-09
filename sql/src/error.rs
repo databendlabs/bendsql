@@ -14,147 +14,110 @@
 
 use std::sync::LazyLock;
 
-use databend_client::sql_state;
+use databend_client::ErrorKind;
+
+pub use databend_client::FromValueError;
 
 static ERROR_VERSION_SUFFIX: LazyLock<bool> =
     LazyLock::new(|| std::env::var("BENDSQL_ERROR_NO_VERSION").is_err());
-
-#[derive(Debug)]
-pub struct ConvertError {
-    target: &'static str,
-    data: String,
-    message: Option<String>,
-}
-
-impl ConvertError {
-    pub fn new(target: &'static str, data: String) -> Self {
-        ConvertError {
-            target,
-            data,
-            message: None,
-        }
-    }
-
-    pub fn with_message(mut self, message: String) -> Self {
-        self.message = Some(message);
-        self
-    }
-}
 
 /// An error from the driver.
 ///
 /// [`Error::sql_state`] classifies it, [`Error::code`] gives the Databend
 /// error code of server errors, and [`Error::query_id`] finds the query on
 /// the server.
-pub struct Error(Box<Repr>);
-
-#[derive(Debug)]
-enum Repr {
-    Protocol(String),
-    IO(String),
-    BadArgument(String),
-    Api(databend_client::Error),
-    Arrow(arrow_schema::ArrowError),
-    Convert(ConvertError),
-}
+pub struct Error(databend_client::Error);
 
 impl Error {
     /// An invalid argument passed by the caller.
     pub fn bad_argument(msg: impl std::fmt::Display) -> Self {
-        Repr::BadArgument(msg.to_string()).into()
+        Error(databend_client::Error::bad_argument(msg.to_string()))
     }
 
     /// Data from the server that the client cannot understand.
     pub fn protocol(msg: impl std::fmt::Display) -> Self {
-        Repr::Protocol(msg.to_string()).into()
+        Error(databend_client::Error::protocol(msg.to_string()))
     }
 
     /// A failed local read or write.
     pub fn io(msg: impl std::fmt::Display) -> Self {
-        Repr::IO(msg.to_string()).into()
+        Error(databend_client::Error::io(msg.to_string()))
     }
 
     /// The Databend error code, for errors the server reported.
     pub fn code(&self) -> Option<u16> {
-        self.api().and_then(databend_client::Error::code)
+        self.0.code()
     }
 
     /// The SQLSTATE of this error. Server errors use the one the server
     /// sent, or the one of their Databend error code for older servers.
     pub fn sql_state(&self) -> &str {
-        match &*self.0 {
-            Repr::Api(e) => e.sql_state(),
-            Repr::Protocol(_) | Repr::Arrow(_) => sql_state::PROTOCOL_VIOLATION,
-            Repr::IO(_) => sql_state::IO_ERROR,
-            Repr::BadArgument(_) => sql_state::INVALID_PARAMETER_VALUE,
-            Repr::Convert(_) => sql_state::DATA_EXCEPTION,
-        }
+        self.0.sql_state()
     }
 
     /// The ID of the query the error belongs to, if known.
     pub fn query_id(&self) -> Option<&str> {
-        self.api().and_then(databend_client::Error::query_id)
+        self.0.query_id()
     }
 
-    fn api(&self) -> Option<&databend_client::Error> {
-        match &*self.0 {
-            Repr::Api(e) => Some(e),
-            _ => None,
+    /// Record the query the error belongs to, unless one is known.
+    #[doc(hidden)]
+    pub fn with_query_id(self, query_id: &str) -> Self {
+        if self.0.query_id().is_some() {
+            self
+        } else {
+            Error(self.0.with_query_id(query_id))
         }
     }
 
-    /// Used at the result decoders: they only read data sent by the server,
-    /// so a failed conversion or an in-memory read error there means the
-    /// server sent malformed data.
+    /// Used at the result decoders: they read data sent by the server from
+    /// memory, so a failed read there means the data is malformed.
     pub(crate) fn into_protocol(self) -> Self {
-        match *self.0 {
-            Repr::Convert(e) => Error::protocol(match e.message {
-                Some(message) => format!("cannot decode {} as {}: {message}", e.data, e.target),
-                None => format!("cannot decode {} as {}", e.data, e.target),
-            }),
-            Repr::IO(msg) => Error::protocol(msg),
-            other => other.into(),
+        match self.0.kind() {
+            ErrorKind::IO { message, .. } => Error::protocol(message),
+            _ => self,
+        }
+    }
+}
+
+/// A value from the server that cannot be decoded as its column type.
+/// Converts into a protocol error.
+pub(crate) struct DecodeError {
+    target: &'static str,
+    data: String,
+    message: Option<String>,
+}
+
+impl DecodeError {
+    pub(crate) fn new(target: &'static str, data: String) -> Self {
+        Self {
+            target,
+            data,
+            message: None,
         }
     }
 
-    fn formatted_message(&self) -> String {
-        match &*self.0 {
-            Repr::Protocol(msg) => format!("ProtocolError: {msg}"),
-            Repr::IO(msg) => format!("IOError: {msg}"),
-            Repr::BadArgument(msg) => format!("BadArgument: {msg}"),
-            Repr::Arrow(e) => {
-                let msg = match e {
-                    arrow_schema::ArrowError::IoError(msg, _) => {
-                        static START: &str = "Code:";
-                        static END: &str = ". at";
+    pub(crate) fn with_message(mut self, message: String) -> Self {
+        self.message = Some(message);
+        self
+    }
+}
 
-                        let message_index = msg.find(START).unwrap_or(0);
-                        let message_end_index = msg.find(END).unwrap_or(msg.len());
-                        match msg.get(message_index..message_end_index) {
-                            Some(message) => message.replace("\\n", "\n"),
-                            None => msg.replace("\\n", "\n"),
-                        }
-                    }
-                    other => format!("{other}"),
-                };
-                format!("ArrowError: {msg}")
-            }
-            Repr::Convert(e) => format!(
-                "ConvertError: cannot convert {} to {}: {:?}",
-                e.data, e.target, e.message
-            ),
-            Repr::Api(e) => format!("APIError: {e}"),
-        }
+impl From<DecodeError> for Error {
+    fn from(e: DecodeError) -> Self {
+        Error::protocol(match e.message {
+            Some(message) => format!("cannot decode {} as {}: {message}", e.data, e.target),
+            None => format!("cannot decode {} as {}", e.data, e.target),
+        })
     }
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let msg = self.formatted_message();
         if *ERROR_VERSION_SUFFIX {
-            write!(f, "{msg} [v{}]", env!("CARGO_PKG_VERSION"))
+            write!(f, "{} [v{}]", self.0, env!("CARGO_PKG_VERSION"))
         } else {
-            write!(f, "{msg}")
+            write!(f, "{}", self.0)
         }
     }
 }
@@ -167,18 +130,8 @@ impl std::fmt::Debug for Error {
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &*self.0 {
-            // `Api` only wraps the client error, so expose its source directly.
-            Repr::Api(e) => std::error::Error::source(e),
-            Repr::Arrow(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<Repr> for Error {
-    fn from(repr: Repr) -> Self {
-        Error(Box::new(repr))
+        // The wrapped client error is the same failure: expose its source.
+        std::error::Error::source(&self.0)
     }
 }
 
@@ -196,20 +149,24 @@ impl From<glob::GlobError> for Error {
     }
 }
 
+/// Arrow errors come from decoding Arrow results sent by the server.
 impl From<arrow_schema::ArrowError> for Error {
     fn from(e: arrow_schema::ArrowError) -> Self {
-        Repr::Arrow(e).into()
+        Error(databend_client::Error::protocol_with_source(
+            format!("cannot decode Arrow data: {e}"),
+            e,
+        ))
     }
 }
 
 impl From<databend_client::Error> for Error {
     fn from(e: databend_client::Error) -> Self {
-        Repr::Api(e).into()
+        Error(e)
     }
 }
 
-impl From<ConvertError> for Error {
-    fn from(e: ConvertError) -> Self {
-        Repr::Convert(e).into()
+impl From<FromValueError> for Error {
+    fn from(e: FromValueError) -> Self {
+        Error(databend_client::Error::from_value(e))
     }
 }

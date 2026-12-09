@@ -589,7 +589,7 @@ mod test {
             assert!(
                 matches!(
                     DataType::try_from(&desc).as_ref().map_err(Error::kind),
-                    Err(crate::ErrorKind::Protocol(_))
+                    Err(crate::ErrorKind::Protocol { .. })
                 ),
                 "{ty} without arguments must be a decode error, not a panic"
             );

@@ -140,9 +140,16 @@ pub enum ErrorKind {
     /// [`Error::is_outcome_unknown`] to tell the cases apart.
     Request(RequestError),
     /// A response arrived, but the client cannot understand it: an invalid
-    /// JSON or Arrow body, an unknown type, or a missing or malformed
-    /// protocol header. This points to a bug or a version mismatch.
-    Protocol(String),
+    /// JSON or Arrow body, a value that does not match its column type, an
+    /// unknown type, or a missing or malformed protocol header. This points
+    /// to a bug or a version mismatch.
+    Protocol {
+        message: String,
+        source: Option<Box<dyn StdError + Send + Sync>>,
+    },
+    /// A value decoded from a valid response cannot be converted into the
+    /// type the caller asked for, such as a string column read as `i64`.
+    FromValue(FromValueError),
     /// A non-2xx response. `error` is set when the body is an error from
     /// Databend or the Cloud gateway; `body` is the raw body either way.
     HttpStatus {
@@ -152,6 +159,41 @@ pub enum ErrorKind {
     },
     /// A 2xx response whose body reports an error, such as a failed query.
     QueryFailed(ErrorCode),
+}
+
+/// A [`Value`](https://docs.rs/databend-driver/latest/databend_driver/enum.Value.html)
+/// that cannot be converted into the requested type.
+#[derive(Debug)]
+pub struct FromValueError {
+    target: &'static str,
+    value: String,
+    message: Option<String>,
+}
+
+impl FromValueError {
+    /// `value` describes the value that could not become a `target`.
+    pub fn new(target: &'static str, value: String) -> Self {
+        Self {
+            target,
+            value,
+            message: None,
+        }
+    }
+
+    pub fn with_message(mut self, message: String) -> Self {
+        self.message = Some(message);
+        self
+    }
+}
+
+impl std::fmt::Display for FromValueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot convert {} to {}", self.value, self.target)?;
+        match &self.message {
+            Some(message) => write!(f, ": {message}"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// A failure of the HTTP client, from `reqwest`.
@@ -182,8 +224,8 @@ impl std::fmt::Display for RequestError {
     }
 }
 
-impl From<ErrorKind> for Error {
-    fn from(kind: ErrorKind) -> Self {
+impl Error {
+    pub(crate) fn new(kind: ErrorKind) -> Self {
         Self(Box::new(ErrorData {
             kind,
             request_kind: None,
@@ -193,31 +235,48 @@ impl From<ErrorKind> for Error {
             unknown_outcome: None,
         }))
     }
-}
 
-impl Error {
-    pub(crate) fn bad_argument(message: String) -> Self {
-        ErrorKind::BadArgument(message).into()
+    /// A value the caller supplied is invalid.
+    pub fn bad_argument(message: String) -> Self {
+        Self::new(ErrorKind::BadArgument(message))
     }
 
-    pub(crate) fn io(message: String) -> Self {
-        ErrorKind::IO {
+    /// A local read or write failed.
+    pub fn io(message: String) -> Self {
+        Self::new(ErrorKind::IO {
             message,
             source: None,
-        }
-        .into()
+        })
     }
 
     pub(crate) fn file_io(operation: &str, path: &std::path::Path, source: std::io::Error) -> Self {
-        ErrorKind::IO {
+        Self::new(ErrorKind::IO {
             message: format!("cannot {operation} {}: {source}", path.display()),
             source: Some(source),
-        }
-        .into()
+        })
     }
 
-    pub(crate) fn protocol(message: String) -> Self {
-        ErrorKind::Protocol(message).into()
+    /// Data from the server that the client cannot understand.
+    pub fn protocol(message: String) -> Self {
+        Self::new(ErrorKind::Protocol {
+            message,
+            source: None,
+        })
+    }
+
+    /// Like [`Error::protocol`], keeping the underlying error as the source.
+    pub fn protocol_with_source(
+        message: String,
+        source: impl StdError + Send + Sync + 'static,
+    ) -> Self {
+        Self::new(ErrorKind::Protocol {
+            message,
+            source: Some(Box::new(source)),
+        })
+    }
+
+    pub fn from_value(error: FromValueError) -> Self {
+        Self::new(ErrorKind::FromValue(error))
     }
 
     /// A non-2xx response. A body with a Databend or gateway error is
@@ -226,22 +285,20 @@ impl Error {
         let error = serde_json::from_slice::<ResponseWithErrorCode>(body)
             .ok()
             .map(|resp| resp.error.with_origin(false));
-        ErrorKind::HttpStatus {
+        Self::new(ErrorKind::HttpStatus {
             status,
             error,
             body: String::from_utf8_lossy(body).to_string(),
-        }
-        .into()
+        })
     }
 
     /// A non-2xx response described by the client instead of its body.
     pub(crate) fn http_status_message(status: StatusCode, message: String) -> Self {
-        ErrorKind::HttpStatus {
+        Self::new(ErrorKind::HttpStatus {
             status,
             error: None,
             body: message,
-        }
-        .into()
+        })
     }
 
     /// Set the request that failed, replacing any previous request kind.
@@ -375,7 +432,8 @@ impl Error {
             ErrorKind::Request(e) if e.is_connect() => sql_state::CONNECTION_NOT_ESTABLISHED,
             ErrorKind::Request(e) if e.is_builder() => sql_state::INVALID_PARAMETER_VALUE,
             ErrorKind::Request(_) => sql_state::OUTCOME_UNKNOWN,
-            ErrorKind::Protocol(_) => sql_state::PROTOCOL_VIOLATION,
+            ErrorKind::Protocol { .. } => sql_state::PROTOCOL_VIOLATION,
+            ErrorKind::FromValue(_) => sql_state::DATA_EXCEPTION,
             ErrorKind::QueryFailed(_) | ErrorKind::HttpStatus { .. } => {
                 let ec = self.server_error();
                 if let Some(state) = ec.and_then(|ec| ec.sql_state.as_deref()) {
@@ -444,7 +502,8 @@ impl std::fmt::Display for Error {
             }
         }
         match self.kind() {
-            ErrorKind::Protocol(msg) => write!(f, "ProtocolError: {msg}"),
+            ErrorKind::Protocol { message, .. } => write!(f, "ProtocolError: {message}"),
+            ErrorKind::FromValue(e) => write!(f, "FromValueError: {e}"),
             ErrorKind::BadArgument(msg) => write!(f, "BadArgument: {msg}"),
             ErrorKind::IO { message, .. } => write!(f, "IOError: {message}"),
             ErrorKind::Request(e) if self.is_outcome_unknown() => write!(f, "{e}"),
@@ -476,6 +535,10 @@ impl std::error::Error for Error {
                 ..
             } => Some(source),
             ErrorKind::Request(e) => Some(&e.0),
+            ErrorKind::Protocol {
+                source: Some(source),
+                ..
+            } => Some(source.as_ref()),
             _ => None,
         }
     }
@@ -488,7 +551,7 @@ impl Error {
     /// supplied reach the builder: server values are validated when the
     /// response arrives.
     pub(crate) fn from_build(e: reqwest::Error) -> Self {
-        ErrorKind::Request(RequestError(e.without_url())).into()
+        Self::new(ErrorKind::Request(RequestError(e.without_url())))
     }
 
     /// Sending a request failed. `maybe_sent` says whether this or an
@@ -497,14 +560,14 @@ impl Error {
         let e = e.without_url();
         // Only connect and builder failures prove the request was not sent.
         let maybe_sent = maybe_sent || !(e.is_connect() || e.is_builder());
-        let mut error = Error::from(ErrorKind::Request(RequestError(e)));
+        let mut error = Error::new(ErrorKind::Request(RequestError(e)));
         error.0.maybe_sent = maybe_sent;
         error
     }
 
     /// Reading a response body failed: the request was sent.
     pub(crate) fn from_body(e: reqwest::Error) -> Self {
-        let mut error = Error::from(ErrorKind::Request(RequestError(e.without_url())));
+        let mut error = Error::new(ErrorKind::Request(RequestError(e.without_url())));
         error.0.maybe_sent = true;
         error
     }
@@ -618,7 +681,7 @@ mod tests {
     fn login_failures_outside_the_server_table() {
         let ec: ErrorCode =
             serde_json::from_str(r#"{"code":3900,"message":"unauthorized"}"#).unwrap();
-        let error = Error::from(ErrorKind::QueryFailed(ec)).with_request_kind(RequestKind::Login);
+        let error = Error::new(ErrorKind::QueryFailed(ec)).with_request_kind(RequestKind::Login);
         assert_eq!(error.sql_state(), "28000");
         // A login request that failed for another reason is not one.
         let error = Error::http_status(
@@ -633,7 +696,7 @@ mod tests {
     fn gateway_management_sql_codes_are_not_databend_codes() {
         let ec: ErrorCode =
             serde_json::from_str(r#"{"code":1004,"message":"Syntax error"}"#).unwrap();
-        let error = Error::from(ErrorKind::QueryFailed(ec.with_origin(true)));
+        let error = Error::new(ErrorKind::QueryFailed(ec.with_origin(true)));
         assert_eq!(error.code(), None);
         assert_eq!(error.sql_state(), "XX000");
     }

@@ -99,11 +99,18 @@ looks like a broken server response.
   query, does not lift this. Logout is still sent, without the sticky node. Invalid values passed directly to `query_page`,
   `presign_upload_to_stage` or `presign_download_from_stage` are
   `BadArgument`.
-- Converting a row into a caller-provided type with `TryFrom<Row>` now fails
-  with `Convert` instead of `Parsing`. The result decoders (JSON and Arrow)
-  no longer return `Convert` or `IO` for malformed server values, including
-  nested numbers, decimals, bitmaps and Arrow arrays of the wrong physical
-  type; those are `Protocol` too.
+- A decoded `Value` is always valid: the result decoders (JSON and Arrow)
+  report every malformed server value as a protocol error (`08P01`),
+  including nested numbers, decimals, bitmaps, Arrow arrays of the wrong
+  physical type, and Arrow dates outside the range `chrono` can represent.
+  Converting a `Value` or a row into a caller-provided type (`TryFrom<Value>`,
+  `TryFrom<Row>`, `try_collect`, the ORM cursors) fails with a
+  `FromValueError` (`22000`): the value is fine, the requested type does not
+  match. `databend_driver_core::error::ConvertError` is renamed
+  `FromValueError`.
+- Arrow errors are protocol errors that keep the `ArrowError` as their
+  `source()`; messages start with `ProtocolError: cannot decode Arrow data`
+  instead of `ArrowError:`.
 - Python: protocol and Arrow decoding errors raise `InterfaceError` instead of
   `DataError`, and a malformed result value raises `InterfaceError` instead
   of `ProgrammingError`. An invalid DSN raises `ProgrammingError` instead of
@@ -114,10 +121,13 @@ looks like a broken server response.
 Every error now reports its Databend error code, SQLSTATE and query ID, in
 Rust, Python and Node.js.
 
-- `databend_driver::Error` is now an opaque struct. Classify errors by
-  `sql_state()` instead of matching variants, and build them with
-  `Error::bad_argument`, `Error::protocol` or `Error::io`. `code()` and
-  `query_id()` return the other details.
+- `databend_driver::Error` is now an opaque struct over
+  `databend_client::Error`, with no accessor for the client error or its
+  kind. Classify errors by `sql_state()` instead of matching variants, and
+  build them with `Error::bad_argument`, `Error::protocol` or `Error::io`.
+  `code()` and `query_id()` return the other details. Messages no longer
+  start with `APIError:`. Errors decoding a query's results carry its query
+  ID too.
 - SQLSTATE comes from the server (`sql_state` in the error, sent since
   databendlabs/databend#21349). For older servers it is mapped from the error
   code with the server's table; unknown codes map to `XX000`, except
@@ -139,7 +149,10 @@ Rust, Python and Node.js.
   response, replacing `Logic`, `Response`, `AuthFailure` and `QueryNotFound`)
   and `QueryFailed` (a 2xx response that reports an error).
   `databend_client::ErrorCode` has an optional `code`, the gateway's `kind`,
-  and `origin` (`ErrorOrigin::Databend` or `Gateway`). Read request metadata with `request_kind()`, `query_id()` and
+  and `origin` (`ErrorOrigin::Databend` or `Gateway`). `Protocol` is a struct
+  variant with an optional `source`, and `FromValue` is new. `ErrorKind` no
+  longer converts into `Error`; build errors with `Error::bad_argument`,
+  `protocol`, `protocol_with_source`, `io` or `from_value`. Read request metadata with `request_kind()`, `query_id()` and
   `retry_times()`. Server errors expose `code()`, `sql_state()` and
   `server_error()`. A SQL error now carries the query ID, so its message
   includes `query_id=...`. `std::io::Error` no longer converts implicitly to

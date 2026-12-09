@@ -510,7 +510,7 @@ async fn cloud_missing_header_does_not_mask_http_decode_or_sql_errors() {
         assert!(!format!("{error:?}").contains(TOKEN));
         match failure {
             "http" => assert_eq!(error.status_code(), Some(StatusCode::FORBIDDEN)),
-            "decode" | "field" => assert!(matches!(error.kind(), ErrorKind::Protocol(_))),
+            "decode" | "field" => assert!(matches!(error.kind(), ErrorKind::Protocol { .. })),
             "sql" => assert!(matches!(error.kind(), ErrorKind::QueryFailed(_))),
             _ => unreachable!(),
         }

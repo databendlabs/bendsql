@@ -135,7 +135,7 @@ impl Auth for CloudApiAuth {
 
     fn sanitize_error(&self, mut error: Error) -> Error {
         match error.kind_mut() {
-            ErrorKind::Protocol(message) => self.redact(message),
+            ErrorKind::Protocol { message, .. } => self.redact(message),
             ErrorKind::HttpStatus { error, body, .. } => {
                 self.redact(body);
                 if let Some(code) = error {

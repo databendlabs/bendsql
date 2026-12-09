@@ -19,7 +19,7 @@ use std::task::Poll;
 use serde::Deserialize;
 use tokio_stream::{Stream, StreamExt};
 
-use crate::error::{ConvertError, Error, Result};
+use crate::error::{Error, FromValueError, Result};
 use crate::value::Value;
 use arrow::record_batch::RecordBatch;
 use databend_client::schema::SchemaRef;
@@ -300,7 +300,7 @@ impl RowIterator {
             let mut ret = Vec::new();
             while let Some(row) = it.next().await {
                 let v = T::try_from(row?).map_err(|e| {
-                    ConvertError::new(std::any::type_name::<T>(), "row".to_string())
+                    FromValueError::new(std::any::type_name::<T>(), "row".to_string())
                         .with_message(e.to_string())
                 })?;
                 ret.push(v)

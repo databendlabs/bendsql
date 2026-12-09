@@ -19,7 +19,7 @@ use databend_client::GeometryDataType;
 use ethnum::i256;
 use std::borrow::Cow;
 
-use crate::error::ConvertError;
+use crate::error::DecodeError;
 
 // Thu 1970-01-01 is R.D. 719163
 pub(crate) const DAYS_FROM_CE: i32 = 719_163;
@@ -63,10 +63,9 @@ impl GeoValue {
     pub fn from_string(s: String, typ: GeometryDataType) -> crate::error::Result<Self> {
         match typ {
             GeometryDataType::WKB | GeometryDataType::EWKB => {
-                // A caller conversion error; the result decoders turn it into
-                // Protocol because their input comes from the server.
+                // Only the result decoders call this, on data from the server.
                 let v = hex::decode(&s).map_err(|e| {
-                    ConvertError::new("geometry", s.clone())
+                    DecodeError::new("geometry", s.clone())
                         .with_message(format!("fail to unhex {typ:?} data: {e}"))
                 })?;
                 Ok(GeoValue::Binary(v))
@@ -79,7 +78,7 @@ impl GeoValue {
         match typ {
             GeometryDataType::WKB | GeometryDataType::EWKB => Ok(GeoValue::Binary(v)),
             _ => Ok(GeoValue::String(String::from_utf8(v).map_err(|e| {
-                ConvertError::new(
+                DecodeError::new(
                     "geometry",
                     String::from_utf8_lossy(e.as_bytes()).into_owned(),
                 )

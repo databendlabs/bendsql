@@ -437,7 +437,7 @@ async fn confirmed_password_change_survives_invalid_routing_field() {
             .query_all("ALTER USER USER() IDENTIFIED BY 'new'", None)
             .await;
         let err = result.err().unwrap();
-        assert!(matches!(err.kind(), ErrorKind::Protocol(_)), "{err:?}");
+        assert!(matches!(err.kind(), ErrorKind::Protocol { .. }), "{err:?}");
         // The change was confirmed, so the next statement uses the new password.
         client.query_all("SELECT 1", None).await.unwrap();
         let requests = requests.lock().unwrap();
@@ -476,7 +476,7 @@ async fn invalid_sticky_node_never_routes_a_transaction_to_the_old_node() {
     let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
     client.query_all("SELECT 1", None).await.unwrap();
     let err = client.query_all("BEGIN", None).await.err().unwrap();
-    assert!(matches!(err.kind(), ErrorKind::Protocol(_)), "{err:?}");
+    assert!(matches!(err.kind(), ErrorKind::Protocol { .. }), "{err:?}");
     let err = client.query_all("SELECT 2", None).await.err().unwrap();
     assert!(err.to_string().contains("reconnect"), "{err}");
     assert_eq!(requests.lock().unwrap().len(), 2);

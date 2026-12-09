@@ -344,6 +344,7 @@ impl<'o> RestAPIConnection {
 
 pub struct RestAPIRows {
     pages: Pages,
+    query_id: String,
 
     schema: SchemaRef,
     settings: ResultFormatSettings,
@@ -356,6 +357,7 @@ impl RestAPIRows {
     async fn from_pages(pages: Pages) -> Result<(Schema, Self)> {
         let (pages, schema, settings) = pages.wait_for_schema(true).await?;
         let rows = Self {
+            query_id: pages.query_id().to_string(),
             pages,
             schema: Arc::new(schema.clone()),
             settings,
@@ -370,6 +372,19 @@ impl Stream for RestAPIRows {
     type Item = Result<RowWithStats>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.as_mut().poll_rows(cx) {
+            // Errors decoding the results belong to this query, too.
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e.with_query_id(&self.query_id)))),
+            other => other,
+        }
+    }
+}
+
+impl RestAPIRows {
+    fn poll_rows(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<RowWithStats>>> {
         // With one row left, poll `pages` first so it can finalize before the last row.
         if self.data.len() > 1 {
             if let Some(data) = self.data.pop_front() {

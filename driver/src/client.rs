@@ -28,7 +28,7 @@ use crate::Params;
 
 use databend_client::{is_cloud_webapi_host, PresignedResponse};
 use databend_common_ast::ast::Statement;
-use databend_driver_core::error::{ConvertError, Error, Result};
+use databend_driver_core::error::{Error, FromValueError, Result};
 use databend_driver_core::rows::{Row, RowIterator, RowStatsIterator, ServerStats};
 use databend_driver_core::value::Value;
 use tokio_stream::StreamExt;
@@ -302,7 +302,7 @@ where
             Some(row) => {
                 let row = row?;
                 let typed_row = T::try_from(row).map_err(|e| {
-                    ConvertError::new(std::any::type_name::<T>(), "row".to_string())
+                    FromValueError::new(std::any::type_name::<T>(), "row".to_string())
                         .with_message(e.to_string())
                 })?;
                 Ok(Some(typed_row))

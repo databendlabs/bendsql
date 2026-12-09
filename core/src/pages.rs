@@ -164,6 +164,11 @@ impl Pages {
         self.first_page = Some(page);
     }
 
+    /// The ID of the query, as the server reported it.
+    pub fn query_id(&self) -> &str {
+        &self.query_id
+    }
+
     pub async fn wait_for_schema(
         mut self,
         need_progress: bool,
