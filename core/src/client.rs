@@ -19,11 +19,9 @@ use crate::auth::{
 use crate::capability::Capability;
 use crate::client_mgr::{GLOBAL_CLIENT_MANAGER, GLOBAL_RUNTIME};
 use crate::cloud_api::{is_cloud_webapi_host, CloudApiAuth, DEFAULT_CLOUD_WEBAPI_HOST};
-use crate::error_code::ResponseWithErrorCode;
 use crate::login::{decode_login_version, LoginRequest};
 use crate::presign::{presign_upload_to_stage, PresignMode, PresignedResponse, Reader};
 use crate::response::LoadResponse;
-use crate::sql_state::GATEWAY_NOT_FORWARDED;
 use crate::stage::StageLocation;
 use crate::transport::{Transport, UploadKind};
 use crate::{
@@ -1162,10 +1160,11 @@ impl APIClient {
         // The error for an invalid one is raised by the caller through
         // `check_response_fields`, after the state that depends on this
         // response (ownership, session, node id, password change) is applied.
-        let id_valid = is_header_value(&resp.id);
-        // An error names the server's ID only if it identifies the query;
-        // the caller falls back to the submitted ID.
-        let error_id = is_query_id(&resp.id).then(|| resp.id.clone());
+        // An empty ID cannot identify the query either: it is neither
+        // published nor named in errors, where the caller falls back to the
+        // submitted ID.
+        let id_valid = is_query_id(&resp.id);
+        let error_id = id_valid.then(|| resp.id.clone());
         let node_id = resp.node_id.clone().filter(|n| is_header_value(n));
         if let (Some(submitted_id), true) = (submitted_id, id_valid) {
             let outcome = if resp.error.is_none() && resp.next_uri.is_some() {
@@ -1267,7 +1266,7 @@ impl APIClient {
             .as_ref()
             .and_then(|session| session.settings.as_ref())
             .and_then(|settings| settings.get("warehouse"));
-        if !is_header_value(&resp.id) {
+        if !is_query_id(&resp.id) {
             Some("id")
         } else if resp.node_id.as_deref().is_some_and(|n| !is_header_value(n)) {
             Some("node_id")
@@ -2231,8 +2230,8 @@ impl APIClient {
             // Some answers prove that this attempt did not run: an
             // authentication rejection, or a gateway with no warehouse to
             // forward it to. It then adds no uncertainty to earlier attempts.
-            let not_run =
-                status == StatusCode::UNAUTHORIZED || gateway_did_not_forward(status, &body);
+            let not_run = status == StatusCode::UNAUTHORIZED
+                || gateway_did_not_forward(status, &body, is_gateway_response(&headers));
             if not_run {
                 maybe_sent = sent_before;
                 if let Some(state) = submission.as_mut() {
@@ -2482,14 +2481,10 @@ pub(crate) fn is_query_id(value: &str) -> bool {
 
 /// A 503 from the gateway saying it forwarded the request to no warehouse.
 /// Only this, not the SQLSTATE of a body, proves a submission did not run.
-fn gateway_did_not_forward(status: StatusCode, body: &[u8]) -> bool {
+/// Only a 503 body is decoded: successful pages are never errors.
+fn gateway_did_not_forward(status: StatusCode, body: &[u8], from_gateway: bool) -> bool {
     status == StatusCode::SERVICE_UNAVAILABLE
-        && serde_json::from_slice::<ResponseWithErrorCode>(body).is_ok_and(|resp| {
-            resp.error
-                .kind
-                .as_deref()
-                .is_some_and(|kind| GATEWAY_NOT_FORWARDED.contains(&kind))
-        })
+        && Error::http_status_from(status, body, from_gateway).is_not_forwarded()
 }
 
 /// Drop a session warehouse that cannot be sent back as a header, so the

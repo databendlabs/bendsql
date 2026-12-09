@@ -59,15 +59,7 @@ pub trait IConnection: Send + Sync {
     fn last_query_id(&self) -> Option<String>;
 
     async fn version(&self) -> Result<String> {
-        let row = self.query_row("SELECT version()").await?;
-        let version = match row {
-            Some(row) => {
-                let (version,): (String,) = row.try_into().map_err(Error::into_protocol)?;
-                version
-            }
-            None => "".to_string(),
-        };
-        Ok(version)
+        version_from_row(self.query_row(VERSION_SQL).await?)
     }
 
     async fn exec(&self, sql: &str) -> Result<i64>;
@@ -396,5 +388,18 @@ fn validate_local_scheme(scheme: &str) -> Result<()> {
     match scheme {
         "file" | "fs" => Ok(()),
         _ => Err(Error::bad_argument("Supported schemes: file:// or fs://")),
+    }
+}
+
+pub(crate) const VERSION_SQL: &str = "SELECT version()";
+
+/// The server version in the result of [`VERSION_SQL`].
+pub(crate) fn version_from_row(row: Option<Row>) -> Result<String> {
+    match row {
+        Some(row) => {
+            let (version,): (String,) = row.try_into().map_err(Error::into_protocol)?;
+            Ok(version)
+        }
+        None => Ok(String::new()),
     }
 }

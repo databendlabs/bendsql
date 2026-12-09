@@ -146,7 +146,9 @@ Rust, Python and Node.js.
   `NoAvailableInstance` is `08001`, `RequestInterrupted` `08007` and
   `WarehouseNotFound` `42704`), and the codes of its management SQL, which
   are not Databend codes, are not mapped. A malformed `sql_state` from the
-  server (not five uppercase letters or digits) is ignored.
+  server (not five uppercase letters or digits) is ignored. Only the gateway's
+  not-forwarded kinds prove `08001`; an `08001` from any other sender
+  reports `08007`, since a proxy may answer after forwarding.
   `is_connect_failed()` and `is_outcome_unknown()` follow the SQLSTATE
   (`08001`, `08007`), so they also cover the gateway's `NoAvailableInstance`
   and `RequestInterrupted` and Databend's `QuerySubmissionOutcomeUnknown`.

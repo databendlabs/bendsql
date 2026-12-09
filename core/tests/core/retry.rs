@@ -919,6 +919,9 @@ async fn only_gateway_kinds_prove_a_submission_did_not_run() {
             .err()
             .unwrap();
         assert_eq!(requests.lock().unwrap().len(), 1, "{body}: {err}");
+        // A caller must not retry it either.
+        assert!(!err.is_connect_failed(), "{body}: {err}");
+        assert!(err.is_outcome_unknown(), "{body}: {err}");
         server.abort();
     }
 }
@@ -989,6 +992,26 @@ async fn unusable_server_ids_fall_back_to_the_submitted_id() {
         assert_eq!(err.query_id(), submitted.as_deref(), "{id:?}: {err}");
         server.abort();
     }
+    // An empty ID on a running first page is not published or followed.
+    let handler: Arc<ResponseHandler> = Arc::new(|_, _| {
+        let mut response: Value = serde_json::from_str(&ok_query_response("1")).unwrap();
+        response["id"] = json!("");
+        response["state"] = json!("Running");
+        response["next_uri"] = json!("/v1/query/x/page/1");
+        (200, "application/json", response.to_string())
+    });
+    let (port, requests, server) = spawn_test_server(handler);
+    let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+    let err = client.query_all("SELECT 1", None).await.err().unwrap();
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(err.sql_state(), "08P01", "{err}");
+    assert_eq!(err.query_id(), requests[0].query_id.as_deref(), "{err}");
+    assert!(
+        requests.iter().all(|r| !r.path.contains("/page/")),
+        "{requests:?}"
+    );
+    assert_ne!(client.last_query_id().as_deref(), Some(""));
+    server.abort();
     // A usable server ID still wins.
     let handler: Arc<ResponseHandler> = Arc::new(|_, _| {
         let mut response: Value = serde_json::from_str(&ok_query_response("1")).unwrap();

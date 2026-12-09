@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::sql_state::{find_server_sql_state, gateway_sql_state, is_valid};
+use crate::sql_state::{find_server_sql_state, gateway_sql_state, is_valid, GATEWAY_NOT_FORWARDED};
 use serde::Deserialize;
 use std::fmt::{Display, Formatter};
 
@@ -57,6 +57,15 @@ impl ErrorCode {
             self.origin = ErrorOrigin::Gateway;
         }
         self
+    }
+
+    /// A gateway error raised before forwarding the request to a warehouse.
+    pub(crate) fn proves_not_forwarded(&self) -> bool {
+        self.origin == ErrorOrigin::Gateway
+            && self
+                .kind
+                .as_deref()
+                .is_some_and(|kind| GATEWAY_NOT_FORWARDED.contains(&kind))
     }
 
     /// The SQLSTATE the sender gave, or the one of its code or kind. `None`

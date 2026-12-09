@@ -22,10 +22,10 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 use tokio::fs::File;
 use tokio::io::BufReader;
-use tokio_stream::Stream;
+use tokio_stream::{Stream, StreamExt};
 
 use crate::client::LoadMethod;
-use crate::conn::{ConnectionInfo, IConnection, Reader};
+use crate::conn::{version_from_row, ConnectionInfo, IConnection, Reader, VERSION_SQL};
 use databend_client::schema::{Schema, SchemaRef};
 use databend_client::Pages;
 use databend_client::{mask_secrets, APIClient, ResultFormatSettings};
@@ -188,6 +188,24 @@ impl IConnection for RestAPIConnection {
 
     async fn kill_query(&self, query_id: &str) -> Result<()> {
         Ok(self.client.kill_query(query_id).await?)
+    }
+
+    async fn version(&self) -> Result<String> {
+        let pages = self.client.start_query(VERSION_SQL, true, None).await?;
+        let (schema, rows) = RestAPIRows::from_pages(pages).await?;
+        // Name this query, not the connection's latest one, in an error
+        // about the shape of its result.
+        let query_id = rows.query_id.clone();
+        let rows: Vec<Row> = RowStatsIterator::new(Arc::new(schema), Box::pin(rows))
+            .filter_rows()
+            .await?
+            .collect::<Result<Vec<Row>>>()
+            .await?;
+        let row = rows.into_iter().next();
+        version_from_row(row).map_err(|error| match &query_id {
+            Some(id) => error.with_query_id(id),
+            None => error,
+        })
     }
 
     async fn query_iter(&self, sql: &str) -> Result<RowIterator> {
@@ -433,5 +451,76 @@ impl RestAPIRows {
             }
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Answer every request with `body`, a finished query response.
+    async fn serve(body: String) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read the headers and the body they declare.
+                loop {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (port, server)
+    }
+
+    #[tokio::test]
+    async fn version_names_its_query_in_a_result_shape_error() {
+        let body = serde_json::json!({
+            "id": "server-id",
+            "schema": [{"name": "a", "type": "Int32"}, {"name": "b", "type": "Int32"}],
+            "data": [["1", "2"]],
+            "state": "Succeeded",
+            "stats": {
+                "scan_progress": {"rows": 0, "bytes": 0},
+                "write_progress": {"rows": 0, "bytes": 0},
+                "result_progress": {"rows": 0, "bytes": 0},
+                "running_time_ms": 0.0
+            },
+            "next_uri": null
+        })
+        .to_string();
+        let (port, server) = serve(body).await;
+        let dsn = format!("databend://127.0.0.1:{port}/default?sslmode=disable&login=disable");
+        let conn = RestAPIConnection::try_create(&dsn, "test".to_string())
+            .await
+            .unwrap();
+        let err = conn.version().await.unwrap_err();
+        assert_eq!(err.sql_state(), "08P01", "{err}");
+        assert_eq!(err.query_id(), Some("server-id"), "{err}");
+        server.abort();
     }
 }

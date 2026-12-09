@@ -361,7 +361,8 @@ impl Error {
 
     /// The request never reached a server that could run it, so it can be
     /// retried safely: SQLSTATE `08001`. This includes a gateway that had no
-    /// warehouse to forward it to.
+    /// warehouse to forward it to. Any other sender's `08001` proves nothing
+    /// about the request and reports `08007`.
     pub fn is_connect_failed(&self) -> bool {
         self.sql_state() == sql_state::CONNECTION_NOT_ESTABLISHED
     }
@@ -490,40 +491,66 @@ impl Error {
             ErrorKind::Protocol { .. } => sql_state::PROTOCOL_VIOLATION,
             ErrorKind::FromValue(_) => sql_state::DATA_EXCEPTION,
             ErrorKind::QueryFailed(_) | ErrorKind::HttpStatus { .. } => {
-                let ec = self.server_error();
-                if let Some(state) = ec
-                    .and_then(|ec| ec.sql_state.as_deref())
-                    .filter(|s| sql_state::is_valid(s))
-                {
-                    return state;
-                }
-                if self.is_query_not_found() {
-                    return sql_state::OBJECT_NOT_IN_PREREQUISITE_STATE;
-                }
-                if let Some(state) = ec
-                    .filter(|ec| !self.code_is_http_status(ec))
-                    .and_then(ErrorCode::sql_state)
-                {
-                    return state;
-                }
-                // Some login failures use codes outside the server's table:
-                // a 401 or 403, or the error in a login response.
-                let login_rejected = matches!(self.kind(), ErrorKind::QueryFailed(_))
-                    && matches!(self.request_kind(), Some(RequestKind::Login));
-                if login_rejected
-                    || matches!(
-                        status,
-                        Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-                    )
-                {
-                    return sql_state::INVALID_AUTHORIZATION;
-                }
-                if ec.is_some() {
-                    sql_state::INTERNAL_ERROR
+                let state = self.server_sql_state(status);
+                // A sender's 08001 promises a safe retry only when it proves
+                // the request was not forwarded, such as a proxy reporting
+                // an error after forwarding.
+                if state == sql_state::CONNECTION_NOT_ESTABLISHED && !self.is_not_forwarded() {
+                    sql_state::OUTCOME_UNKNOWN
                 } else {
-                    sql_state::SYSTEM_ERROR
+                    state
                 }
             }
+        }
+    }
+
+    /// The gateway answered that it had no warehouse to forward the request
+    /// to, so the request did not run.
+    pub(crate) fn is_not_forwarded(&self) -> bool {
+        matches!(
+            self.kind(),
+            ErrorKind::HttpStatus {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                error: Some(ec),
+                ..
+            } if ec.proves_not_forwarded()
+        )
+    }
+
+    /// The SQLSTATE of a server or gateway error, as its sender reports it.
+    fn server_sql_state(&self, status: Option<StatusCode>) -> &str {
+        let ec = self.server_error();
+        if let Some(state) = ec
+            .and_then(|ec| ec.sql_state.as_deref())
+            .filter(|s| sql_state::is_valid(s))
+        {
+            return state;
+        }
+        if self.is_query_not_found() {
+            return sql_state::OBJECT_NOT_IN_PREREQUISITE_STATE;
+        }
+        if let Some(state) = ec
+            .filter(|ec| !self.code_is_http_status(ec))
+            .and_then(ErrorCode::sql_state)
+        {
+            return state;
+        }
+        // Some login failures use codes outside the server's table:
+        // a 401 or 403, or the error in a login response.
+        let login_rejected = matches!(self.kind(), ErrorKind::QueryFailed(_))
+            && matches!(self.request_kind(), Some(RequestKind::Login));
+        if login_rejected
+            || matches!(
+                status,
+                Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            )
+        {
+            return sql_state::INVALID_AUTHORIZATION;
+        }
+        if ec.is_some() {
+            sql_state::INTERNAL_ERROR
+        } else {
+            sql_state::SYSTEM_ERROR
         }
     }
 }
@@ -717,6 +744,18 @@ mod tests {
             state(StatusCode::SERVICE_UNAVAILABLE, gateway, None),
             (None, "08001".into())
         );
+        // Only a gateway that did not forward the request proves 08001.
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        for body in [
+            r#"{"error":{"kind":"RequestInterrupted","message":"m","sql_state":"08001"}}"#,
+            r#"{"error":{"code":1001,"message":"m","sql_state":"08001"}}"#,
+        ] {
+            let error = Error::http_status(unavailable, body.as_bytes());
+            assert!(!error.is_connect_failed(), "{body}");
+            assert!(error.is_outcome_unknown(), "{body}");
+        }
+        let error = Error::http_status(unavailable, gateway.as_bytes());
+        assert!(error.is_connect_failed() && !error.is_outcome_unknown());
         // An HTTP status in `code`, even with a malformed SQLSTATE.
         let status_code = r#"{"error":{"code":401,"message":"m","sql_state":"invalid"}}"#;
         assert_eq!(
