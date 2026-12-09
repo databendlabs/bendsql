@@ -357,7 +357,7 @@ impl RestAPIRows {
     async fn from_pages(pages: Pages) -> Result<(Schema, Self)> {
         let (pages, schema, settings) = pages.wait_for_schema(true).await?;
         let rows = Self {
-            query_id: pages.query_id().to_string(),
+            query_id: pages.error_query_id(),
             pages,
             schema: Arc::new(schema.clone()),
             settings,

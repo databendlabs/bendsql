@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::auth::{Auth, SensitiveString};
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, Result};
 use reqwest::header::{HeaderValue, AUTHORIZATION, COOKIE};
 use reqwest::RequestBuilder;
 use url::Url;
@@ -94,14 +94,6 @@ impl CloudApiAuth {
         })
     }
 
-    fn redact(&self, value: &mut String) {
-        // Tokens travel only in headers, not URLs. Cover raw/JSON error echoes;
-        // URL-encoded (or arbitrarily transformed) representations are not matched.
-        *value = value.replace(self.token.inner(), "**REDACTED**");
-        let quoted = serde_json::to_string(self.token.inner()).unwrap();
-        *value = value.replace(&quoted[1..quoted.len() - 1], "**REDACTED**");
-    }
-
     #[cfg(test)]
     pub(crate) fn for_test(endpoint: Url, token: String, org: String) -> Self {
         Self::with_endpoint(endpoint, token, org).unwrap()
@@ -133,26 +125,11 @@ impl Auth for CloudApiAuth {
         "cloud_account".into()
     }
 
-    fn sanitize_error(&self, mut error: Error) -> Error {
-        match error.kind_mut() {
-            ErrorKind::Protocol { message, .. } => self.redact(message),
-            ErrorKind::HttpStatus { error, body, .. } => {
-                self.redact(body);
-                if let Some(code) = error {
-                    self.redact(&mut code.message);
-                    if let Some(detail) = &mut code.detail {
-                        self.redact(detail);
-                    }
-                }
-            }
-            ErrorKind::QueryFailed(code) => {
-                self.redact(&mut code.message);
-                if let Some(detail) = &mut code.detail {
-                    self.redact(detail);
-                }
-            }
-            _ => {}
-        }
-        error
+    fn redact(&self, value: &mut String) {
+        // Tokens travel only in headers, not URLs. Cover raw/JSON error echoes;
+        // URL-encoded (or arbitrarily transformed) representations are not matched.
+        *value = value.replace(self.token.inner(), "**REDACTED**");
+        let quoted = serde_json::to_string(self.token.inner()).unwrap();
+        *value = value.replace(&quoted[1..quoted.len() - 1], "**REDACTED**");
     }
 }

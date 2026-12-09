@@ -665,6 +665,22 @@ async fn missing_stats_defaults_do_not_hide_malformed_rows_or_query_errors() {
 }
 
 #[tokio::test]
+async fn schema_decode_errors_carry_the_query_id() {
+    let server = MockServer::new(|_| {
+        MockReply::json(json!({
+            "id":"schema-query", "schema":[{"name":"n","type":"NoSuchType"}],
+            "data":[["1"]], "state":"Succeeded"
+        }))
+    })
+    .await;
+    let client = Arc::new(client(&server).await);
+    let pages = client.start_query("SELECT 1", true, None).await.unwrap();
+    let err = pages.wait_for_schema(true).await.err().unwrap();
+    assert_eq!(err.sql_state(), "08P01", "{err}");
+    assert_eq!(err.query_id(), Some("schema-query"), "{err}");
+}
+
+#[tokio::test]
 async fn gateway_pagination_without_stats_preserves_all_metadata_and_rows() {
     for source_header in [false, true] {
         let server = MockServer::new(move |request| {
@@ -1350,7 +1366,22 @@ async fn cloud_query_auth_errors_are_not_retried_and_are_redacted() {
         ),
         (503, format!("service unavailable {TOKEN}")),
         (200, format!("{{invalid {TOKEN}")),
+        // Parsed gateway fields.
+        (
+            404,
+            format!(
+                "{{\"error\":{{\"kind\":\"{TOKEN}\",\"message\":\"m\",\"sql_state\":\"{TOKEN}\"}}}}"
+            ),
+        ),
+        // A SQL error whose response ID echoes the token.
+        (
+            200,
+            json!({"id":TOKEN, "schema":[], "data":[], "state":"Failed",
+                "error":{"code":1025, "message":"m"}})
+            .to_string(),
+        ),
     ] {
+        let failed_query = body.contains("\"Failed\"");
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
         let server = MockServer::new(move |_| {
@@ -1368,7 +1399,20 @@ async fn cloud_query_auth_errors_are_not_retried_and_are_redacted() {
             .await
             .err()
             .unwrap();
-        assert!(!format!("{err:?}").contains(TOKEN));
+        if failed_query {
+            assert_eq!(err.query_id(), Some("**REDACTED**"), "{err}");
+        }
+        let ec = err.server_error();
+        for text in [
+            format!("{err:?}"),
+            err.to_string(),
+            err.sql_state().to_string(),
+            err.query_id().unwrap_or_default().to_string(),
+            format!("{:?}", ec.and_then(|ec| ec.kind.as_deref())),
+            format!("{:?}", ec.and_then(|ec| ec.sql_state.as_deref())),
+        ] {
+            assert!(!text.contains(TOKEN), "{status}: {text}");
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

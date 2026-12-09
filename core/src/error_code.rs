@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::sql_state::{find_server_sql_state, gateway_sql_state};
+use crate::sql_state::{find_server_sql_state, gateway_sql_state, is_valid};
 use serde::Deserialize;
 use std::fmt::{Display, Formatter};
 
@@ -62,7 +62,7 @@ impl ErrorCode {
     /// The SQLSTATE the sender gave, or the one of its code or kind. `None`
     /// if none is known: gateway codes are not Databend codes.
     pub fn sql_state(&self) -> Option<&str> {
-        if let Some(state) = self.sql_state.as_deref().filter(|s| s.len() == 5) {
+        if let Some(state) = self.sql_state.as_deref().filter(|s| is_valid(s)) {
             return Some(state);
         }
         match self.origin {

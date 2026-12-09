@@ -418,6 +418,18 @@ impl APIClient {
         self.auth.sanitize_error(Error::http_status(status, body))
     }
 
+    /// Remove credentials from an error the server's data went into.
+    pub(crate) fn sanitize_error(&self, error: Error) -> Error {
+        self.auth.sanitize_error(error)
+    }
+
+    /// A text from the server, with Cloud credentials redacted.
+    pub(crate) fn redacted(&self, text: &str) -> String {
+        let mut text = text.to_string();
+        self.auth.redact(&mut text);
+        text
+    }
+
     fn decode_response<'a, T: Deserialize<'a>>(&self, body: &'a [u8]) -> Result<T> {
         json_from_slice(body).map_err(|error| self.auth.sanitize_error(error))
     }
@@ -1159,9 +1171,12 @@ impl APIClient {
                             // stays owned since it may still run.
                             self.owned_queries.lock().result_released(&resp.id);
                         }
-                        return Err(Error::protocol(format!(
-                            "failed to decode arrow batch: {e}"
-                        )));
+                        let error = Error::protocol(format!("failed to decode arrow batch: {e}"));
+                        return Err(self.auth.sanitize_error(if id_valid {
+                            error.with_query_id(resp.id.clone())
+                        } else {
+                            error
+                        }));
                     }
                 }
             }
@@ -1182,14 +1197,16 @@ impl APIClient {
         self.handle_session(&resp.session).await;
         // A definitive SQL error wins over a malformed routing field.
         if let Some(err) = &resp.error {
-            let error = self.auth.sanitize_error(Error::new(ErrorKind::QueryFailed(
+            let error = Error::new(ErrorKind::QueryFailed(
                 err.clone().with_origin(from_gateway),
-            )));
-            return Err(if id_valid {
+            ));
+            let error = if id_valid {
                 error.with_query_id(resp.id.clone())
             } else {
                 error
-            });
+            };
+            // Redact after the metadata is attached: it is reported too.
+            return Err(self.auth.sanitize_error(error));
         }
         if is_first {
             self.handle_warnings(&resp);

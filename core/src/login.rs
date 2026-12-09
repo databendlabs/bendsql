@@ -67,7 +67,11 @@ pub(crate) fn decode_login_version(body: &[u8]) -> Result<Version> {
     })?;
     match response {
         LoginResponse::Err { error } => {
-            Err(Error::new(ErrorKind::QueryFailed(error)).with_request_kind(RequestKind::Login))
+            Err(
+                // A gateway error is recognized by its `kind`, as on queries.
+                Error::new(ErrorKind::QueryFailed(error.with_origin(false)))
+                    .with_request_kind(RequestKind::Login),
+            )
         }
         LoginResponse::Ok { version } => version
             .parse()
@@ -101,6 +105,20 @@ mod test {
         assert!(
             matches!(result.as_ref().map_err(Error::kind), Err(ErrorKind::QueryFailed(error)) if error.code == Some(3900) && error.message == "unauthorized")
         );
+    }
+
+    #[test]
+    fn login_errors_from_the_gateway_map_by_kind() {
+        let err = decode_login_version(
+            br#"{"error":{"kind":"WarehouseNotFound","message":"no such warehouse"}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(err.sql_state(), "42704");
+        assert_eq!(err.code(), None);
+        // A Databend code outside the server's table is still a login failure.
+        let err = decode_login_version(br#"{"error":{"code":3900,"message":"unauthorized"}}"#)
+            .unwrap_err();
+        assert_eq!(err.sql_state(), "28000");
     }
 
     #[test]

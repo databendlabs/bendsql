@@ -145,7 +145,12 @@ Rust, Python and Node.js.
   of the Databend Cloud gateway map by their `kind` (for example
   `NoAvailableInstance` is `08001`, `RequestInterrupted` `08007` and
   `WarehouseNotFound` `42704`), and the codes of its management SQL, which
-  are not Databend codes, are not mapped. Errors raised by the client use `22023` (invalid argument), `08001` (connection not
+  are not Databend codes, are not mapped. A malformed `sql_state` from the
+  server (not five uppercase letters or digits) is ignored.
+  `is_connect_failed()` and `is_outcome_unknown()` follow the SQLSTATE
+  (`08001`, `08007`), so they also cover the gateway's `NoAvailableInstance`
+  and `RequestInterrupted` and Databend's `QuerySubmissionOutcomeUnknown`.
+  Errors raised by the client use `22023` (invalid argument), `08001` (connection not
   established), `08007` (outcome unknown), `08P01` (protocol), `58030` (I/O),
   `22000` (conversion), `55000` (query no longer exists), `28000` (HTTP 401
   or 403) and `58000` (other HTTP errors).
@@ -164,8 +169,8 @@ Rust, Python and Node.js.
   `retry_times()`. Server errors expose `code()`, `sql_state()` and
   `server_error()`. A SQL error now carries the query ID, so its message
   includes `query_id=...`. `std::io::Error` no longer converts implicitly to
-  `databend_client::Error`; use `map_err` with `ErrorKind::IO { message, source }`
-  for local I/O failures. Presigned downloads report the failed file operation
+  `databend_client::Error`; use `.map_err(|e| Error::io(e.to_string()))` for
+  local I/O failures. Presigned downloads report the failed file operation
   and path and preserve the original error as the source.
 - Python: every `databend_driver.Error` has `code`, `sqlstate` and
   `query_id`. The exception class now follows the SQLSTATE class, as in
@@ -182,7 +187,9 @@ Rust, Python and Node.js.
   calls and to the errors that `RowIterator.next()` resolves to.
 - The CLI detects login and connection failures by SQLSTATE class (`28`,
   `08`), including errors with request metadata, and no longer checks
-  Flight SQL error messages.
+  Flight SQL error messages. A rejected login now exits with an error in
+  every mode, including `--query` and `--check`, instead of printing
+  `Authenticate failed wrong password user ...` and exiting with status 0.
 
 ### Types
 

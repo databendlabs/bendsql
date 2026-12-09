@@ -505,6 +505,7 @@ async fn corrupt_arrow_batch_still_records_the_server_query_id() {
         .await
         .unwrap_err();
     assert!(format!("{err}").contains("arrow batch"), "{err}");
+    assert_eq!(err.query_id(), Some("server-id"));
     assert_eq!(client.last_query_id().as_deref(), Some("server-id"));
     drop(submission);
     let owned = client.owned_queries.lock();

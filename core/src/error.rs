@@ -186,6 +186,15 @@ impl FromValueError {
     }
 }
 
+impl FromValueError {
+    fn map_text(&mut self, f: &dyn Fn(&mut String)) {
+        f(&mut self.value);
+        if let Some(message) = &mut self.message {
+            f(message);
+        }
+    }
+}
+
 impl std::fmt::Display for FromValueError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "cannot convert {} to {}", self.value, self.target)?;
@@ -329,10 +338,6 @@ impl Error {
         &self.0.kind
     }
 
-    pub(crate) fn kind_mut(&mut self) -> &mut ErrorKind {
-        &mut self.0.kind
-    }
-
     /// The request operation that failed, if known.
     pub fn request_kind(&self) -> Option<&RequestKind> {
         self.0.request_kind.as_ref()
@@ -348,16 +353,59 @@ impl Error {
         self.0.query_id.as_deref()
     }
 
-    /// The connection could not be established, so the request never
-    /// reached the server and can be retried safely.
+    /// The request never reached a server that could run it, so it can be
+    /// retried safely: SQLSTATE `08001`. This includes a gateway that had no
+    /// warehouse to forward it to.
     pub fn is_connect_failed(&self) -> bool {
-        !self.0.maybe_sent && matches!(self.kind(), ErrorKind::Request(e) if e.is_connect())
+        self.sql_state() == sql_state::CONNECTION_NOT_ESTABLISHED
     }
 
     /// The request may have reached the server, but no complete answer
-    /// arrived: whether it took effect is unknown.
+    /// arrived, so whether it took effect is unknown: SQLSTATE `08007`. This
+    /// includes a gateway that lost the warehouse's response.
     pub fn is_outcome_unknown(&self) -> bool {
-        self.0.maybe_sent
+        self.sql_state() == sql_state::OUTCOME_UNKNOWN
+    }
+
+    /// Set the query ID unless one is known.
+    pub(crate) fn or_query_id(self, query_id: &str) -> Self {
+        if self.0.query_id.is_some() {
+            self
+        } else {
+            self.with_query_id(query_id)
+        }
+    }
+
+    /// Apply `f` to every text the error reports, such as to redact
+    /// credentials the server echoed.
+    pub(crate) fn map_text(&mut self, f: &dyn Fn(&mut String)) {
+        if let Some(query_id) = &mut self.0.query_id {
+            f(query_id);
+        }
+        let map_code = |ec: &mut ErrorCode| {
+            f(&mut ec.message);
+            for text in [&mut ec.detail, &mut ec.kind, &mut ec.sql_state]
+                .into_iter()
+                .flatten()
+            {
+                f(text);
+            }
+        };
+        match &mut self.0.kind {
+            ErrorKind::BadArgument(message)
+            | ErrorKind::IO { message, .. }
+            | ErrorKind::Protocol { message, .. } => f(message),
+            ErrorKind::HttpStatus { error, body, .. } => {
+                f(body);
+                if let Some(ec) = error {
+                    map_code(ec);
+                }
+            }
+            ErrorKind::QueryFailed(ec) => map_code(ec),
+            ErrorKind::FromValue(e) => e.map_text(f),
+            // `reqwest` errors carry no URL; the request kind is static.
+            ErrorKind::Request(_) => {}
+        }
     }
 
     /// The error reported in the response body, by Databend or the gateway.
@@ -422,7 +470,7 @@ impl Error {
     /// sent, or the one of their code or gateway kind. Other errors use the
     /// constants in [`crate::sql_state`].
     pub fn sql_state(&self) -> &str {
-        if self.is_outcome_unknown() {
+        if self.0.maybe_sent {
             return sql_state::OUTCOME_UNKNOWN;
         }
         let status = self.status_code();
@@ -436,10 +484,11 @@ impl Error {
             ErrorKind::FromValue(_) => sql_state::DATA_EXCEPTION,
             ErrorKind::QueryFailed(_) | ErrorKind::HttpStatus { .. } => {
                 let ec = self.server_error();
-                if let Some(state) = ec.and_then(|ec| ec.sql_state.as_deref()) {
-                    if state.len() == 5 {
-                        return state;
-                    }
+                if let Some(state) = ec
+                    .and_then(|ec| ec.sql_state.as_deref())
+                    .filter(|s| sql_state::is_valid(s))
+                {
+                    return state;
                 }
                 if self.is_query_not_found() {
                     return sql_state::OBJECT_NOT_IN_PREREQUISITE_STATE;
@@ -495,7 +544,7 @@ impl std::fmt::Display for Error {
         if separator == " " {
             write!(f, "]: ")?;
         }
-        if self.is_outcome_unknown() {
+        if self.0.maybe_sent {
             write!(f, "OutcomeUnknown: ")?;
             if let Some(reason) = self.0.unknown_outcome {
                 write!(f, "{reason}: ")?;
@@ -506,7 +555,7 @@ impl std::fmt::Display for Error {
             ErrorKind::FromValue(e) => write!(f, "FromValueError: {e}"),
             ErrorKind::BadArgument(msg) => write!(f, "BadArgument: {msg}"),
             ErrorKind::IO { message, .. } => write!(f, "IOError: {message}"),
-            ErrorKind::Request(e) if self.is_outcome_unknown() => write!(f, "{e}"),
+            ErrorKind::Request(e) if self.0.maybe_sent => write!(f, "{e}"),
             ErrorKind::Request(e) if e.is_connect() => write!(f, "ConnectFailed: {e}"),
             ErrorKind::Request(e) => write!(f, "RequestError: {e}"),
             ErrorKind::HttpStatus {
@@ -661,6 +710,12 @@ mod tests {
             state(StatusCode::SERVICE_UNAVAILABLE, gateway, None),
             (None, "08001".into())
         );
+        // Malformed server SQLSTATEs are ignored.
+        let bad = r#"{"error":{"code":1025,"message":"Unknown table","sql_state":"42 01"}}"#;
+        assert_eq!(
+            state(StatusCode::BAD_REQUEST, bad, None),
+            (Some(1025), "42P01".into())
+        );
         let gateway = r#"{"error":{"kind":"Something","message":"new"}}"#;
         assert_eq!(
             state(StatusCode::FORBIDDEN, gateway, None),
@@ -690,6 +745,30 @@ mod tests {
         )
         .with_request_kind(RequestKind::Login);
         assert_eq!(error.sql_state(), "XX000");
+    }
+
+    #[test]
+    fn outcome_predicates_follow_the_sql_state() {
+        let gateway = |kind: &str| {
+            Error::http_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(r#"{{"error":{{"kind":"{kind}","message":"m"}}}}"#).as_bytes(),
+            )
+        };
+        // Forwarded to the warehouse, then the response was lost.
+        let interrupted = gateway("RequestInterrupted");
+        assert!(interrupted.is_outcome_unknown());
+        assert!(!interrupted.is_connect_failed());
+        // Never forwarded.
+        let unavailable = gateway("NoAvailableInstance");
+        assert!(unavailable.is_connect_failed());
+        assert!(!unavailable.is_outcome_unknown());
+        // Databend reports an unknown submission outcome itself.
+        let databend = Error::http_status(
+            StatusCode::CONFLICT,
+            br#"{"error":{"code":1136,"message":"m","sql_state":"08007"}}"#,
+        );
+        assert!(databend.is_outcome_unknown());
     }
 
     #[test]

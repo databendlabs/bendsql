@@ -48,6 +48,14 @@ pub fn server_sql_state(code: u16) -> &'static str {
     find_server_sql_state(code).unwrap_or(INTERNAL_ERROR)
 }
 
+/// Five uppercase ASCII letters or digits, as SQL defines a SQLSTATE.
+pub fn is_valid(state: &str) -> bool {
+    state.len() == 5
+        && state
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
 pub(crate) fn find_server_sql_state(code: u16) -> Option<&'static str> {
     SERVER_SQL_STATES
         .binary_search_by_key(&code, |&(code, _)| code)

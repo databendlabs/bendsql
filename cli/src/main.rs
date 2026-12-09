@@ -329,15 +329,13 @@ pub async fn main() -> Result<()> {
     let mut session = match session::Session::try_new(dsn, settings, is_repl, initial_mode).await {
         Ok(session) => session,
         Err(err) => {
-            // Exit client if user login failed.
-            if uses_cloud_api_token {
-                return Err(err);
-            }
-            if let Some(error) = err.downcast_ref::<databend_driver::Error>() {
-                // Invalid authorization specification.
-                if error.sql_state().starts_with("28") {
-                    println!("Authenticate failed wrong password user {user}");
-                    return Ok(());
+            // A failed login ends the client with an error, in every mode.
+            if !uses_cloud_api_token {
+                if let Some(error) = err.downcast_ref::<databend_driver::Error>() {
+                    // Invalid authorization specification.
+                    if error.sql_state().starts_with("28") {
+                        eprintln!("Authentication failed for user {user}");
+                    }
                 }
             }
             return Err(err);

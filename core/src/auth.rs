@@ -28,7 +28,12 @@ use crate::error::{Error, Result};
 
 pub trait Auth: Sync + Send {
     fn wrap(&self, builder: RequestBuilder) -> Result<RequestBuilder>;
-    fn sanitize_error(&self, error: Error) -> Error {
+    /// Remove credentials from a text the server sent back.
+    fn redact(&self, _value: &mut String) {}
+    /// Remove credentials from every text of an error, including its
+    /// metadata. Apply it after the error is complete.
+    fn sanitize_error(&self, mut error: Error) -> Error {
+        error.map_text(&|text| self.redact(text));
         error
     }
     fn can_reload(&self) -> bool {

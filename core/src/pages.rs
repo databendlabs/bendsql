@@ -164,12 +164,25 @@ impl Pages {
         self.first_page = Some(page);
     }
 
-    /// The ID of the query, as the server reported it.
-    pub fn query_id(&self) -> &str {
-        &self.query_id
+    /// The ID of the query to report in errors, with Cloud credentials
+    /// redacted.
+    pub fn error_query_id(&self) -> String {
+        self.client.redacted(&self.query_id)
     }
 
     pub async fn wait_for_schema(
+        self,
+        need_progress: bool,
+    ) -> Result<(Self, Schema, ResultFormatSettings)> {
+        // Errors decoding the first pages belong to this query too.
+        let client = self.client.clone();
+        let query_id = self.query_id.clone();
+        self.wait_for_schema_inner(need_progress)
+            .await
+            .map_err(|error| client.sanitize_error(error.or_query_id(&query_id)))
+    }
+
+    async fn wait_for_schema_inner(
         mut self,
         need_progress: bool,
     ) -> Result<(Self, Schema, ResultFormatSettings)> {
