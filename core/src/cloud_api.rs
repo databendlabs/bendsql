@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::auth::{Auth, SensitiveString};
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 use reqwest::header::{HeaderValue, AUTHORIZATION, COOKIE};
 use reqwest::RequestBuilder;
 use url::Url;
@@ -52,7 +52,7 @@ impl CloudApiAuth {
         let official = endpoint.port_or_known_default() == Some(443)
             && endpoint.host_str().is_some_and(is_cloud_webapi_host);
         if endpoint.scheme() != "https" {
-            return Err(Error::BadArgument(
+            return Err(Error::bad_argument(
                 "cloud_api_token requires HTTPS; sslmode=disable is not supported".into(),
             ));
         }
@@ -60,7 +60,7 @@ impl CloudApiAuth {
             let origins = CLOUD_WEBAPI_HOSTS
                 .map(|host| format!("https://{host}"))
                 .join(" or ");
-            return Err(Error::BadArgument(format!(
+            return Err(Error::bad_argument(format!(
                 "cloud_api_token requires {origins}, not a Gateway or private server"
             )));
         }
@@ -69,19 +69,19 @@ impl CloudApiAuth {
 
     fn with_endpoint(endpoint: Url, token: String, org: String) -> Result<Self> {
         let mut token_header = HeaderValue::from_str(&token)
-            .map_err(|_| Error::BadArgument("invalid cloud_api_token header".into()))?;
+            .map_err(|_| Error::bad_argument("invalid cloud_api_token header".into()))?;
         if token.trim().is_empty() {
-            return Err(Error::BadArgument(
+            return Err(Error::bad_argument(
                 "cloud_api_token must not be empty".into(),
             ));
         }
         if org.is_empty() || org.trim() != org || org.len() > 256 {
-            return Err(Error::BadArgument(
+            return Err(Error::bad_argument(
                 "Cloud API token authentication requires a valid org (Organization ID)".into(),
             ));
         }
         let org_header = HeaderValue::from_str(&org).map_err(|_| {
-            Error::BadArgument(
+            Error::bad_argument(
                 "Cloud API token authentication requires a valid org (Organization ID)".into(),
             )
         })?;
@@ -113,7 +113,7 @@ impl Auth for CloudApiAuth {
         let (client, request) = builder.build_split();
         let mut request = request.map_err(Error::from_build)?;
         if request.url().origin() != self.endpoint.origin() {
-            return Err(Error::BadArgument(
+            return Err(Error::bad_argument(
                 "refusing to send Cloud API credentials to another origin".into(),
             ));
         }
@@ -133,49 +133,21 @@ impl Auth for CloudApiAuth {
         "cloud_account".into()
     }
 
-    fn sanitize_error(&self, error: Error) -> Error {
-        match error {
-            Error::WithContext {
-                inner,
-                request_kind,
-                query_id,
-                retry_times,
-            } => Error::WithContext {
-                inner: Box::new(self.sanitize_error(*inner)),
-                request_kind,
-                query_id,
-                retry_times,
-            },
-            Error::Protocol(mut message) => {
-                self.redact(&mut message);
-                Error::Protocol(message)
+    fn sanitize_error(&self, mut error: Error) -> Error {
+        match error.kind_mut() {
+            ErrorKind::Protocol(message) | ErrorKind::Response { msg: message, .. } => {
+                self.redact(message);
             }
-            Error::Response { status, mut msg } => {
-                self.redact(&mut msg);
-                Error::Response { status, msg }
-            }
-            Error::AuthFailure(mut code) => {
+            ErrorKind::AuthFailure(code)
+            | ErrorKind::Logic(_, code)
+            | ErrorKind::QueryFailed(code) => {
                 self.redact(&mut code.message);
                 if let Some(detail) = &mut code.detail {
                     self.redact(detail);
                 }
-                Error::AuthFailure(code)
             }
-            Error::Logic(status, mut code) => {
-                self.redact(&mut code.message);
-                if let Some(detail) = &mut code.detail {
-                    self.redact(detail);
-                }
-                Error::Logic(status, code)
-            }
-            Error::QueryFailed(mut code) => {
-                self.redact(&mut code.message);
-                if let Some(detail) = &mut code.detail {
-                    self.redact(detail);
-                }
-                Error::QueryFailed(code)
-            }
-            other => other,
+            _ => {}
         }
+        error
     }
 }

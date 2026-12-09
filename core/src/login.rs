@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::error_code::ErrorCode;
 use crate::session::SessionState;
 use semver::Version;
@@ -58,7 +58,7 @@ pub(crate) fn decode_login_version(body: &[u8]) -> Result<Version> {
     // An unexpected response can still contain credentials. Do not include the
     // body, deserializer input, or invalid version string in decode errors.
     let response = serde_json::from_slice(body).map_err(|error| {
-        Error::Protocol(format!(
+        Error::protocol(format!(
             "invalid login JSON response ({:?}, line {}, column {})",
             error.classify(),
             error.line(),
@@ -66,10 +66,10 @@ pub(crate) fn decode_login_version(body: &[u8]) -> Result<Version> {
         ))
     })?;
     match response {
-        LoginResponse::Err { error } => Err(Error::AuthFailure(error)),
+        LoginResponse::Err { error } => Err(ErrorKind::AuthFailure(error).into()),
         LoginResponse::Ok { version } => version
             .parse()
-            .map_err(|_| Error::Protocol("invalid server version in login response".into())),
+            .map_err(|_| Error::protocol("invalid server version in login response".into())),
     }
 }
 
@@ -97,7 +97,7 @@ mod test {
     fn login_decode_preserves_structured_auth_errors() {
         let result = decode_login_version(br#"{"error":{"code":3900,"message":"unauthorized"}}"#);
         assert!(
-            matches!(result, Err(Error::AuthFailure(error)) if error.code == 3900 && error.message == "unauthorized")
+            matches!(result.as_ref().map_err(Error::kind), Err(ErrorKind::AuthFailure(error)) if error.code == 3900 && error.message == "unauthorized")
         );
     }
 

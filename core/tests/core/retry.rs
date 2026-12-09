@@ -16,7 +16,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use base64::prelude::{Engine, BASE64_STANDARD};
-use databend_client::{APIClient, Error};
+use databend_client::{APIClient, Error, ErrorKind};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -355,7 +355,7 @@ async fn password_change_poll_retries_with_new_password_after_401() {
         .query_all("ALTER USER USER() IDENTIFIED BY 'new'", None)
         .await;
     assert!(
-        matches!(overlap, Err(Error::BadArgument(message)) if message.contains("already in progress"))
+        matches!(overlap.as_ref().map_err(Error::kind), Err(ErrorKind::BadArgument(message)) if message.contains("already in progress"))
     );
     assert_eq!(requests.lock().unwrap().len(), 1);
 
@@ -397,8 +397,8 @@ async fn password_change_failure_and_other_user_keep_old_credentials() {
         .query_all("ALTER USER USER() IDENTIFIED BY 'bad'", None)
         .await;
     assert!(matches!(
-        result.as_ref().map_err(Error::innermost),
-        Err(Error::QueryFailed(_))
+        result.as_ref().map_err(Error::kind),
+        Err(ErrorKind::QueryFailed(_))
     ));
     client
         .query_all("ALTER USER bob IDENTIFIED BY 'new'", None)
@@ -437,7 +437,7 @@ async fn confirmed_password_change_survives_invalid_routing_field() {
             .query_all("ALTER USER USER() IDENTIFIED BY 'new'", None)
             .await;
         let err = result.err().unwrap();
-        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert!(matches!(err.kind(), ErrorKind::Protocol(_)), "{err:?}");
         // The change was confirmed, so the next statement uses the new password.
         client.query_all("SELECT 1", None).await.unwrap();
         let requests = requests.lock().unwrap();
@@ -476,7 +476,7 @@ async fn invalid_sticky_node_never_routes_a_transaction_to_the_old_node() {
     let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
     client.query_all("SELECT 1", None).await.unwrap();
     let err = client.query_all("BEGIN", None).await.err().unwrap();
-    assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+    assert!(matches!(err.kind(), ErrorKind::Protocol(_)), "{err:?}");
     let err = client.query_all("SELECT 2", None).await.err().unwrap();
     assert!(err.to_string().contains("reconnect"), "{err}");
     assert_eq!(requests.lock().unwrap().len(), 2);
@@ -506,7 +506,9 @@ async fn dropping_unconfirmed_password_change_requires_reconnect_before_another_
     let result = client
         .query_all("ALTER USER USER() IDENTIFIED BY 'other'", None)
         .await;
-    assert!(matches!(result, Err(Error::BadArgument(message)) if message.contains("reconnect")));
+    assert!(
+        matches!(result.as_ref().map_err(Error::kind), Err(ErrorKind::BadArgument(message)) if message.contains("reconnect"))
+    );
     assert_eq!(requests.lock().unwrap().len(), 1);
     server.abort();
 }
@@ -543,7 +545,9 @@ async fn cancelling_password_change_before_first_response_leaves_outcome_unknown
     )
     .await
     .unwrap();
-    assert!(matches!(result, Err(Error::BadArgument(message)) if message.contains("reconnect")));
+    assert!(
+        matches!(result.as_ref().map_err(Error::kind), Err(ErrorKind::BadArgument(message)) if message.contains("reconnect"))
+    );
 }
 
 #[tokio::test]
@@ -588,7 +592,9 @@ async fn native_login_ignores_session_tokens_and_does_not_refresh_on_401() {
         let result = client.query_all("SELECT 1", None).await.unwrap();
         assert_eq!(result.data, vec![vec![Some("1".to_string())]]);
         let result = client.query_all("SELECT 1", None).await;
-        assert!(matches!(result, Err(Error::AuthFailure(error)) if error.code == 5101));
+        assert!(
+            matches!(result.as_ref().map_err(Error::kind), Err(ErrorKind::AuthFailure(error)) if error.code == 5101)
+        );
 
         client.close().await;
         assert_eq!(
@@ -747,9 +753,9 @@ async fn retry_401_auth_reload_stops_at_max_retries() {
         Err(err) => err,
     };
 
-    match err {
-        Error::AuthFailure(ec) => assert_eq!(ec.code, 3900),
-        other => panic!("expected AuthFailure, got {other}"),
+    match err.kind() {
+        ErrorKind::AuthFailure(ec) => assert_eq!(ec.code, 3900),
+        _ => panic!("expected AuthFailure, got {err}"),
     }
     assert_eq!(requests.lock().unwrap().len(), retry_count as usize);
 
@@ -777,13 +783,13 @@ async fn start_query_404_keeps_logic_error() {
         Ok(_) => panic!("expected logic error"),
         Err(err) => err,
     };
-    match err {
-        Error::Logic(status, ec) => {
-            assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    match err.kind() {
+        ErrorKind::Logic(status, ec) => {
+            assert_eq!(*status, reqwest::StatusCode::NOT_FOUND);
             assert_eq!(ec.code, 2001);
             assert_eq!(ec.message, "route /v1/query not found");
         }
-        other => panic!("expected Logic(404), got {other}"),
+        _ => panic!("expected Logic(404), got {err}"),
     }
 
     server.abort();
@@ -820,9 +826,9 @@ async fn query_page_404_maps_to_query_not_found() {
         Ok(_) => panic!("expected QueryNotFound"),
         Err(err) => err,
     };
-    match err {
-        Error::QueryNotFound(msg) => assert_eq!(msg, "query no longer exists"),
-        other => panic!("expected QueryNotFound, got {other}"),
+    match err.kind() {
+        ErrorKind::QueryNotFound(msg) => assert_eq!(msg, "query no longer exists"),
+        _ => panic!("expected QueryNotFound, got {err}"),
     }
 
     server.abort();

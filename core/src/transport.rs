@@ -46,7 +46,7 @@ pub(crate) enum CloudSession {
 }
 
 fn session_unavailable() -> Error {
-    Error::Protocol("Cloud WebAPI requires session_header support: the backend did not provide a valid X-DATABEND-SESSION header; this connection cannot continue. The query may already have executed; check its outcome before retrying".into())
+    Error::protocol("Cloud WebAPI requires session_header support: the backend did not provide a valid X-DATABEND-SESSION header; this connection cannot continue. The query may already have executed; check its outcome before retrying".into())
 }
 
 pub(crate) enum UploadKind {
@@ -127,7 +127,7 @@ impl Transport {
         has_params: bool,
     ) -> Result<()> {
         match self {
-            Self::CloudWebApi { .. } if has_attachment || has_params => Err(Error::BadArgument(
+            Self::CloudWebApi { .. } if has_attachment || has_params => Err(Error::bad_argument(
                 "Cloud WebAPI does not support stage attachments or bound parameters".into(),
             )),
             Self::Native | Self::CloudWebApi { .. } => Ok(()),
@@ -137,7 +137,7 @@ impl Transport {
     pub(crate) fn validate_upload(&self, kind: UploadKind) -> Result<()> {
         match self {
             Self::Native => Ok(()),
-            Self::CloudWebApi { .. } => Err(Error::BadArgument(
+            Self::CloudWebApi { .. } => Err(Error::bad_argument(
                 match kind {
                     UploadKind::Stage => "stage upload is not supported through Cloud WebAPI",
                     UploadKind::Streaming => "streaming load is not supported through Cloud WebAPI",
@@ -200,7 +200,7 @@ impl Transport {
                 return Err(session_unavailable());
             }
             if request.url().origin() != endpoint.origin() {
-                return Err(Error::BadArgument(
+                return Err(Error::bad_argument(
                     "refusing to send Cloud session state to another origin".into(),
                 ));
             }
@@ -234,7 +234,7 @@ impl Transport {
                     if matches!(*session, CloudSession::Pending) {
                         *session = CloudSession::Unavailable;
                     }
-                    return Err(Error::Protocol(
+                    return Err(Error::protocol(
                         "invalid Cloud session response header".into(),
                     ));
                 }

@@ -53,14 +53,14 @@ impl PresignedResponse {
     pub fn validate_from_server(&self, upload: bool) -> Result<()> {
         let expected = if upload { "PUT" } else { "GET" };
         if !self.method.eq_ignore_ascii_case(expected) {
-            return Err(Error::Protocol(format!(
+            return Err(Error::protocol(format!(
                 "unexpected method {:?} in PRESIGN result, expected {expected}",
                 self.method
             )));
         }
         parse_presigned(self, upload)
             .map(|_| ())
-            .map_err(|e| Error::Protocol(format!("{e} in PRESIGN result")))
+            .map_err(|e| Error::protocol(format!("{e} in PRESIGN result")))
     }
 }
 
@@ -121,7 +121,7 @@ pub async fn presign_upload_to_stage(
     size: u64,
 ) -> Result<()> {
     info!("upload to stage with presigned url, size: {size}");
-    let (url, mut headers) = parse_presigned(&presigned, true).map_err(Error::BadArgument)?;
+    let (url, mut headers) = parse_presigned(&presigned, true).map_err(Error::bad_argument)?;
     headers.insert(CONTENT_LENGTH, HeaderValue::from(size));
     let (client, redirected) = presign_client()?;
     let builder = client.put(url).headers(headers);
@@ -146,7 +146,7 @@ pub async fn presign_download_from_stage(
     if let Some(p) = local_path.parent() {
         tokio::fs::create_dir_all(p).await?;
     }
-    let (url, headers) = parse_presigned(&presigned, false).map_err(Error::BadArgument)?;
+    let (url, headers) = parse_presigned(&presigned, false).map_err(Error::bad_argument)?;
     let (client, redirected) = presign_client()?;
     let resp = client
         .get(url)
@@ -203,7 +203,10 @@ mod tests {
     async fn upload_is_safe_to_retry_only_if_never_sent() {
         let closed = closed_port().await;
         let err = upload(format!("http://127.0.0.1:{closed}/key")).await;
-        assert!(matches!(err, Error::ConnectFailed { .. }), "{err:?}");
+        assert!(
+            matches!(err.kind(), crate::ErrorKind::ConnectFailed { .. }),
+            "{err:?}"
+        );
 
         // The first hop receives the whole PUT, then redirects to a closed
         // port or to an unsupported scheme.
@@ -212,7 +215,10 @@ mod tests {
             "ftp://127.0.0.1/key".to_string(),
         ] {
             let err = upload_redirected_to(location).await;
-            assert!(matches!(err, Error::OutcomeUnknown { .. }), "{err:?}");
+            assert!(
+                matches!(err.kind(), crate::ErrorKind::OutcomeUnknown { .. }),
+                "{err:?}"
+            );
         }
     }
 

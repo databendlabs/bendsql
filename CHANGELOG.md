@@ -126,9 +126,12 @@ Rust, Python and Node.js.
   established), `08007` (outcome unknown), `08P01` (protocol), `58030` (I/O),
   `22000` (conversion), `55000` (query no longer exists), `28000` (HTTP 401
   or 403) and `58000` (other HTTP errors).
-- `databend_client::Error` has `code()`, `sql_state()`, `query_id()` and
-  `server_error()`, and `ErrorCode` has `sql_state`. A SQL error now carries
-  the query ID, so its message includes `query_id=...`.
+- `databend_client::Error` is now a struct. Match on `error.kind()` with
+  `databend_client::ErrorKind` instead of matching `Error` variants or peeling
+  off context. Read request metadata with `request_kind()`, `query_id()` and
+  `retry_times()`. Server errors expose `code()`, `sql_state()` and
+  `server_error()`. A SQL error now carries the query ID, so its message
+  includes `query_id=...`.
 - Python: every `databend_driver.Error` has `code`, `sqlstate` and
   `query_id`. The exception class now follows the SQLSTATE class, as in
   psycopg: `22` is `DataError`, `23` `IntegrityError`, `21`, `3D` and `42`
@@ -142,7 +145,7 @@ Rust, Python and Node.js.
   `DatabendError`. This applies to rejected calls and to the errors that
   `RowIterator.next()` resolves to.
 - The CLI detects login and connection failures by SQLSTATE class (`28`,
-  `08`), including ones wrapped with request context, and no longer checks
+  `08`), including errors with request metadata, and no longer checks
   Flight SQL error messages.
 
 ### Types

@@ -106,15 +106,22 @@ impl From<String> for RequestKind {
     }
 }
 
+/// An error from the HTTP client, with optional request metadata.
 #[derive(Debug)]
-pub enum Error {
-    WithContext {
-        inner: Box<Error>,
-        request_kind: Option<RequestKind>,
-        query_id: Option<String>,
-        retry_times: Option<u32>,
-    },
+pub struct Error(Box<ErrorData>);
 
+#[derive(Debug)]
+struct ErrorData {
+    kind: ErrorKind,
+    request_kind: Option<RequestKind>,
+    query_id: Option<String>,
+    retry_times: Option<u32>,
+}
+
+/// The underlying failure, independent of any request metadata.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ErrorKind {
     /// errors detected before sending request.
     /// e.g. invalid DSN, header value, stage name.
     BadArgument(String),
@@ -135,7 +142,7 @@ pub enum Error {
     /// The request may have reached the server, but no complete response
     /// arrived: a timeout, a dropped connection or a failed body read. The
     /// server may or may not have processed it; whether a retry is safe
-    /// depends on the request kind in `WithContext`.
+    /// depends on the kind of request.
     OutcomeUnknown {
         message: String,
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
@@ -172,74 +179,71 @@ pub enum Error {
     AuthFailure(ErrorCode),
 }
 
+impl From<ErrorKind> for Error {
+    fn from(kind: ErrorKind) -> Self {
+        Self(Box::new(ErrorData {
+            kind,
+            request_kind: None,
+            query_id: None,
+            retry_times: None,
+        }))
+    }
+}
+
 impl Error {
+    pub(crate) fn bad_argument(message: String) -> Self {
+        ErrorKind::BadArgument(message).into()
+    }
+
+    pub(crate) fn io(message: String) -> Self {
+        ErrorKind::IO(message).into()
+    }
+
+    pub(crate) fn protocol(message: String) -> Self {
+        ErrorKind::Protocol(message).into()
+    }
+
     pub fn response_error(status: StatusCode, body: &[u8]) -> Self {
-        Self::Response {
+        ErrorKind::Response {
             status,
             msg: String::from_utf8_lossy(body).to_string(),
         }
+        .into()
     }
 
-    pub fn with_context(self, request_kind: impl Into<RequestKind>) -> Self {
-        Self::WithContext {
-            inner: Box::new(self),
-            request_kind: Some(request_kind.into()),
-            query_id: None,
-            retry_times: None,
-        }
+    /// Set the request that failed, replacing any previous request kind.
+    pub fn with_request_kind(mut self, request_kind: RequestKind) -> Self {
+        self.0.request_kind = Some(request_kind);
+        self
     }
 
-    pub fn with_query_id(self, query_id: impl Into<String>) -> Self {
-        match self {
-            Self::WithContext {
-                inner,
-                request_kind,
-                retry_times,
-                ..
-            } => Self::WithContext {
-                inner,
-                request_kind,
-                query_id: Some(query_id.into()),
-                retry_times,
-            },
-            other => Self::WithContext {
-                inner: Box::new(other),
-                request_kind: None,
-                query_id: Some(query_id.into()),
-                retry_times: None,
-            },
-        }
+    pub fn with_query_id(mut self, query_id: impl Into<String>) -> Self {
+        self.0.query_id = Some(query_id.into());
+        self
     }
 
-    pub fn with_retry_times(self, retry_times: u32) -> Self {
-        match self {
-            Self::WithContext {
-                inner,
-                request_kind,
-                query_id,
-                ..
-            } => Self::WithContext {
-                inner,
-                request_kind,
-                query_id,
-                retry_times: Some(retry_times),
-            },
-            other => Self::WithContext {
-                inner: Box::new(other),
-                request_kind: None,
-                query_id: None,
-                retry_times: Some(retry_times),
-            },
-        }
+    pub fn with_retry_times(mut self, retry_times: u32) -> Self {
+        self.0.retry_times = Some(retry_times);
+        self
     }
 
-    /// The error without its `WithContext` wrappers, for matching on the
-    /// variant.
-    pub fn innermost(&self) -> &Error {
-        match self {
-            Self::WithContext { inner, .. } => inner.innermost(),
-            other => other,
-        }
+    /// The failure category, without request metadata.
+    pub fn kind(&self) -> &ErrorKind {
+        &self.0.kind
+    }
+
+    pub(crate) fn kind_mut(&mut self) -> &mut ErrorKind {
+        &mut self.0.kind
+    }
+
+    /// The request operation that failed, if known.
+    pub fn request_kind(&self) -> Option<&RequestKind> {
+        self.0.request_kind.as_ref()
+    }
+
+    /// The number of retries after the first attempt, if recorded.
+    pub fn retry_times(&self) -> Option<u32> {
+        self.0.retry_times
     }
 
     /// The Databend error code, for errors the server reported.
@@ -256,60 +260,49 @@ impl Error {
             // Some login failures use codes outside the server's table.
             if state == sql_state::INTERNAL_ERROR
                 && ec.sql_state.is_none()
-                && matches!(self.innermost(), Self::AuthFailure(_))
+                && matches!(self.kind(), ErrorKind::AuthFailure(_))
             {
                 return sql_state::INVALID_AUTHORIZATION;
             }
             return state;
         }
-        match self.innermost() {
-            Self::BadArgument(_) => sql_state::INVALID_PARAMETER_VALUE,
-            Self::IO(_) => sql_state::IO_ERROR,
-            Self::ConnectFailed { .. } => sql_state::CONNECTION_NOT_ESTABLISHED,
-            Self::OutcomeUnknown { .. } => sql_state::OUTCOME_UNKNOWN,
-            Self::Protocol(_) => sql_state::PROTOCOL_VIOLATION,
-            Self::QueryNotFound(_) => sql_state::OBJECT_NOT_IN_PREREQUISITE_STATE,
-            Self::Response { status, .. }
+        match self.kind() {
+            ErrorKind::BadArgument(_) => sql_state::INVALID_PARAMETER_VALUE,
+            ErrorKind::IO(_) => sql_state::IO_ERROR,
+            ErrorKind::ConnectFailed { .. } => sql_state::CONNECTION_NOT_ESTABLISHED,
+            ErrorKind::OutcomeUnknown { .. } => sql_state::OUTCOME_UNKNOWN,
+            ErrorKind::Protocol(_) => sql_state::PROTOCOL_VIOLATION,
+            ErrorKind::QueryNotFound(_) => sql_state::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            ErrorKind::Response { status, .. }
                 if *status == StatusCode::UNAUTHORIZED || *status == StatusCode::FORBIDDEN =>
             {
                 sql_state::INVALID_AUTHORIZATION
             }
-            Self::Response { .. } => sql_state::SYSTEM_ERROR,
-            Self::QueryFailed(_)
-            | Self::Logic(..)
-            | Self::AuthFailure(_)
-            | Self::WithContext { .. } => sql_state::INTERNAL_ERROR,
+            ErrorKind::Response { .. } => sql_state::SYSTEM_ERROR,
+            ErrorKind::QueryFailed(_) | ErrorKind::Logic(..) | ErrorKind::AuthFailure(_) => {
+                sql_state::INTERNAL_ERROR
+            }
         }
     }
 
     /// The ID of the query the error belongs to, if known.
     pub fn query_id(&self) -> Option<&str> {
-        let mut current = self;
-        while let Self::WithContext {
-            inner, query_id, ..
-        } = current
-        {
-            if let Some(query_id) = query_id {
-                return Some(query_id);
-            }
-            current = inner;
-        }
-        None
+        self.0.query_id.as_deref()
     }
 
     /// The error the server reported, with its code and message.
     pub fn server_error(&self) -> Option<&ErrorCode> {
-        match self.innermost() {
-            Self::QueryFailed(ec) | Self::Logic(_, ec) | Self::AuthFailure(ec) => Some(ec),
+        match self.kind() {
+            ErrorKind::QueryFailed(ec) | ErrorKind::Logic(_, ec) | ErrorKind::AuthFailure(ec) => {
+                Some(ec)
+            }
             _ => None,
         }
     }
 
     pub fn status_code(&self) -> Option<StatusCode> {
-        match self {
-            Self::Logic(status, ..) => Some(*status),
-            Self::Response { status, .. } => Some(*status),
-            Self::WithContext { inner, .. } => inner.status_code(),
+        match self.kind() {
+            ErrorKind::Logic(status, ..) | ErrorKind::Response { status, .. } => Some(*status),
             _ => None,
         }
     }
@@ -317,48 +310,45 @@ impl Error {
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Protocol(msg) => write!(f, "ProtocolError: {msg}"),
-            Self::BadArgument(msg) => write!(f, "BadArgument: {msg}"),
-            Self::ConnectFailed { message, .. } => write!(f, "ConnectFailed: {message}"),
-            Self::OutcomeUnknown { message, .. } => write!(f, "OutcomeUnknown: {message}"),
-            Self::Response { msg, status } => write!(f, "ResponseError: ({status}){msg}"),
-            Self::IO(msg) => write!(f, "IOError: {msg}"),
-            Self::Logic(status_code, ec) => write!(f, "BadRequest:({status_code}){ec}"),
-            Self::QueryNotFound(msg) => write!(f, "QueryNotFound: {msg}"),
-            Self::QueryFailed(ec) => write!(f, "QueryFailed: {ec}"),
-            Self::AuthFailure(ec) => write!(f, "AuthFailure: {ec}"),
-            Self::WithContext {
-                inner,
-                request_kind,
-                query_id,
-                retry_times,
-            } => {
-                let mut fields = vec![];
-                if let Some(v) = request_kind {
-                    fields.push(format!("request_kind={v}"));
-                }
-                if let Some(v) = query_id {
-                    fields.push(format!("query_id={v}"));
-                }
-                if let Some(v) = retry_times {
-                    if *v > 1 {
-                        fields.push(format!("retry_times={v}"));
-                    }
-                }
-                write!(f, "[{}]: {inner}", fields.join(" "))
-            }
+        let mut separator = "[";
+        if let Some(kind) = self.request_kind() {
+            write!(f, "{separator}request_kind={kind}")?;
+            separator = " ";
+        }
+        if let Some(id) = self.query_id() {
+            write!(f, "{separator}query_id={id}")?;
+            separator = " ";
+        }
+        if let Some(retries) = self.retry_times().filter(|n| *n > 1) {
+            write!(f, "{separator}retry_times={retries}")?;
+            separator = " ";
+        }
+        if separator == " " {
+            write!(f, "]: ")?;
+        }
+        match self.kind() {
+            ErrorKind::Protocol(msg) => write!(f, "ProtocolError: {msg}"),
+            ErrorKind::BadArgument(msg) => write!(f, "BadArgument: {msg}"),
+            ErrorKind::ConnectFailed { message, .. } => write!(f, "ConnectFailed: {message}"),
+            ErrorKind::OutcomeUnknown { message, .. } => write!(f, "OutcomeUnknown: {message}"),
+            ErrorKind::Response { msg, status } => write!(f, "ResponseError: ({status}){msg}"),
+            ErrorKind::IO(msg) => write!(f, "IOError: {msg}"),
+            ErrorKind::Logic(status_code, ec) => write!(f, "BadRequest:({status_code}){ec}"),
+            ErrorKind::QueryNotFound(msg) => write!(f, "QueryNotFound: {msg}"),
+            ErrorKind::QueryFailed(ec) => write!(f, "QueryFailed: {ec}"),
+            ErrorKind::AuthFailure(ec) => write!(f, "AuthFailure: {ec}"),
         }
     }
 }
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::ConnectFailed { source, .. } | Self::OutcomeUnknown { source, .. } => source
-                .as_deref()
-                .map(|e| e as &(dyn std::error::Error + 'static)),
-            Self::WithContext { inner, .. } => inner.source(),
+        match self.kind() {
+            ErrorKind::ConnectFailed { source, .. } | ErrorKind::OutcomeUnknown { source, .. } => {
+                source
+                    .as_deref()
+                    .map(|e| e as &(dyn std::error::Error + 'static))
+            }
             _ => None,
         }
     }
@@ -371,7 +361,7 @@ impl Error {
     /// supplied reach the builder: server values are validated when the
     /// response arrives.
     pub(crate) fn from_build(e: reqwest::Error) -> Self {
-        Error::BadArgument(describe_reqwest_error(&e.without_url()))
+        Error::bad_argument(describe_reqwest_error(&e.without_url()))
     }
 
     /// Sending a request failed. `maybe_sent` says whether this or an
@@ -379,35 +369,31 @@ impl Error {
     pub(crate) fn from_send(e: reqwest::Error, maybe_sent: bool) -> Self {
         let e = e.without_url();
         let message = describe_reqwest_error(&e);
-        if maybe_sent {
-            // Includes builder errors raised by a response, such as a
-            // redirect to an unsupported scheme after the first hop.
-            Error::OutcomeUnknown {
-                message,
-                source: Some(Box::new(e)),
-            }
-        } else if e.is_builder() {
-            Error::BadArgument(message)
-        } else if e.is_connect() {
-            Error::ConnectFailed {
+        if !maybe_sent && e.is_builder() {
+            ErrorKind::BadArgument(message)
+        } else if !maybe_sent && e.is_connect() {
+            ErrorKind::ConnectFailed {
                 message,
                 source: Some(Box::new(e)),
             }
         } else {
-            Error::OutcomeUnknown {
+            // Includes builder errors raised after a request may have reached the server.
+            ErrorKind::OutcomeUnknown {
                 message,
                 source: Some(Box::new(e)),
             }
         }
+        .into()
     }
 
     /// Reading a response body failed: the request was sent.
     pub(crate) fn from_body(e: reqwest::Error) -> Self {
         let e = e.without_url();
-        Error::OutcomeUnknown {
+        ErrorKind::OutcomeUnknown {
             message: describe_reqwest_error(&e),
             source: Some(Box::new(e)),
         }
+        .into()
     }
 }
 
@@ -437,13 +423,66 @@ fn describe_reqwest_error(e: &reqwest::Error) -> String {
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        Error::IO(e.to_string())
+        Error::io(e.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_plain_http_tls_error;
+    use super::*;
+
+    #[test]
+    fn request_metadata_updates_independently_of_the_error_kind() {
+        let error = Error::from(ErrorKind::Logic(
+            StatusCode::BAD_REQUEST,
+            ErrorCode {
+                code: 1025,
+                message: "Unknown table".into(),
+                detail: None,
+                sql_state: Some("42P01".into()),
+            },
+        ))
+        .with_query_id("statement-id")
+        .with_retry_times(2)
+        .with_request_kind(RequestKind::QueryStart)
+        .with_request_kind(RequestKind::QueryKill)
+        .with_query_id("target-id");
+
+        assert!(matches!(error.kind(), ErrorKind::Logic(..)));
+        assert_eq!(error.code(), Some(1025));
+        assert_eq!(error.sql_state(), "42P01");
+        assert_eq!(error.status_code(), Some(StatusCode::BAD_REQUEST));
+        assert_eq!(error.query_id(), Some("target-id"));
+        assert_eq!(error.retry_times(), Some(2));
+        assert_eq!(
+            error.to_string(),
+            "[request_kind=query/kill query_id=target-id retry_times=2]: BadRequest:(400 Bad Request)[1025]Unknown table"
+        );
+    }
+
+    #[test]
+    fn connection_error_keeps_its_source_with_request_metadata() {
+        let source = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+        let error = Error::from(ErrorKind::ConnectFailed {
+            message: "connection failed".into(),
+            source: Some(Box::new(source)),
+        })
+        .with_request_kind(RequestKind::Login)
+        .with_retry_times(1);
+
+        assert_eq!(error.sql_state(), sql_state::CONNECTION_NOT_ESTABLISHED);
+        let source = error
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap();
+        assert_eq!(source.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(error.retry_times(), Some(1));
+        assert_eq!(
+            error.to_string(),
+            "[request_kind=login]: ConnectFailed: connection failed"
+        );
+    }
 
     #[test]
     fn detects_plain_http_tls_errors() {

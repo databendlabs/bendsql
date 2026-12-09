@@ -58,9 +58,8 @@ fn not_found_reply() -> MockReply {
 }
 
 fn query_failed_code(error: &Error) -> Option<u16> {
-    match error {
-        Error::WithContext { inner, .. } => query_failed_code(inner),
-        Error::QueryFailed(code) => Some(code.code),
+    match error.kind() {
+        ErrorKind::QueryFailed(code) => Some(code.code),
         _ => None,
     }
 }
@@ -284,7 +283,9 @@ async fn detached_kill_requires_a_supporting_server_version() {
         if supported {
             assert!(!server.requests.lock().is_empty());
         } else {
-            assert!(matches!(&result, Err(Error::BadArgument(msg)) if msg.contains("v1.2.965")));
+            assert!(
+                matches!(result.as_ref().map_err(Error::kind), Err(ErrorKind::BadArgument(msg)) if msg.contains("v1.2.965"))
+            );
             assert!(server.requests.lock().is_empty());
         }
     }
@@ -295,10 +296,8 @@ async fn invalid_kill_ids_are_rejected_before_sending() {
     let server = MockServer::new(|_| panic!("request must not be sent")).await;
     let client = query_id_client(&server, false).await;
     for id in ["", "a\nb", "a\0b"] {
-        assert!(matches!(
-            client.kill_query(id).await,
-            Err(Error::BadArgument(_))
-        ));
+        let error = client.kill_query(id).await.unwrap_err();
+        assert!(matches!(error.kind(), ErrorKind::BadArgument(_)), "{error}");
     }
     assert!(server.requests.lock().is_empty());
 }
@@ -356,10 +355,12 @@ async fn detached_kill_is_not_replayed_after_its_response_began() {
         let err = client.kill_query("other").await.unwrap_err();
         // A replay could report 1053 for a kill that already succeeded.
         assert_eq!(requests(&server).len(), 1, "cloud={cloud}: {err:?}");
-        let message = format!("{err}");
+        assert!(matches!(err.request_kind(), Some(RequestKind::QueryKill)));
+        assert_eq!(err.query_id(), Some("other"));
+        assert_eq!(err.retry_times(), Some(0));
         assert!(
-            message.contains("query/kill") && message.contains("other"),
-            "{message}"
+            !err.to_string().contains("request_kind=query/start"),
+            "{err}"
         );
     }
 }
@@ -402,10 +403,10 @@ fn only_query_not_found_404s_are_recognized() {
         (
             APIClient::default()
                 .status_body_to_error(StatusCode::NOT_FOUND, query_body.as_bytes())
-                .with_context(RequestKind::QueryKill),
+                .with_request_kind(RequestKind::QueryKill),
             true,
         ),
-        (Error::QueryNotFound("q".into()), true),
+        (ErrorKind::QueryNotFound("q".into()).into(), true),
         // Routing errors and anything not about the query must surface.
         (
             Error::response_error(

@@ -191,7 +191,7 @@ impl AccessTokenFileAuth {
 impl Auth for AccessTokenFileAuth {
     fn wrap(&self, builder: RequestBuilder) -> Result<RequestBuilder> {
         let token = std::fs::read_to_string(&self.token_file).map_err(|e| {
-            Error::IO(format!(
+            Error::io(format!(
                 "cannot read access token from file {}: {}",
                 self.token_file, e
             ))
@@ -232,7 +232,7 @@ impl KeyPairAuth {
         passphrase_file: Option<&str>,
     ) -> Result<Self> {
         let pem_data = std::fs::read(private_key_file).map_err(|e| {
-            Error::IO(format!(
+            Error::io(format!(
                 "cannot read private key from file {}: {}",
                 private_key_file, e
             ))
@@ -241,7 +241,7 @@ impl KeyPairAuth {
         let passphrase = match passphrase_file {
             Some(path) => {
                 let p = std::fs::read_to_string(path).map_err(|e| {
-                    Error::IO(format!("cannot read passphrase from file {}: {}", path, e))
+                    Error::io(format!("cannot read passphrase from file {}: {}", path, e))
                 })?;
                 Some(Self::strip_line_ending(p))
             }
@@ -272,11 +272,11 @@ impl KeyPairAuth {
         passphrase: Option<&str>,
     ) -> Result<(EncodingKey, Algorithm)> {
         let pem_str = std::str::from_utf8(pem_data)
-            .map_err(|e| Error::IO(format!("private key is not valid UTF-8: {e}")))?;
+            .map_err(|e| Error::io(format!("private key is not valid UTF-8: {e}")))?;
 
         if let Some(passphrase) = passphrase {
             let pem = Self::parse_pem_block(pem_data, "ENCRYPTED PRIVATE KEY").map_err(|_| {
-                Error::IO(
+                Error::io(
                     "encrypted private keys with passphrase must use PKCS#8 PEM (BEGIN ENCRYPTED PRIVATE KEY)".to_string(),
                 )
             })?;
@@ -294,7 +294,7 @@ impl KeyPairAuth {
     ) -> Result<(EncodingKey, Algorithm)> {
         let doc = pkcs8::EncryptedPrivateKeyInfoRef::try_from(encrypted_der)
             .and_then(|encrypted| encrypted.decrypt(passphrase.as_bytes()))
-            .map_err(|e| Error::IO(format!("failed to decrypt private key: {e}")))?;
+            .map_err(|e| Error::io(format!("failed to decrypt private key: {e}")))?;
 
         let der_bytes = doc.as_bytes();
 
@@ -304,7 +304,7 @@ impl KeyPairAuth {
         // We try RSA first, then EC, then Ed25519 by attempting to parse the key info.
         // Since from_*_der doesn't validate, we use the OID from the PKCS#8 structure.
         let private_key_info = pkcs8::PrivateKeyInfoRef::try_from(der_bytes)
-            .map_err(|e| Error::IO(format!("failed to parse PKCS#8 DER: {e}")))?;
+            .map_err(|e| Error::io(format!("failed to parse PKCS#8 DER: {e}")))?;
 
         let algorithm_oid = private_key_info.algorithm.oid;
 
@@ -329,7 +329,7 @@ impl KeyPairAuth {
         } else if algorithm_oid == ED25519_OID {
             Ok((EncodingKey::from_ed_der(der_bytes), Algorithm::EdDSA))
         } else {
-            Err(Error::IO(format!(
+            Err(Error::io(format!(
                 "unsupported key algorithm OID: {algorithm_oid}"
             )))
         }
@@ -361,7 +361,7 @@ impl KeyPairAuth {
 
         let der = new_pki
             .to_der()
-            .map_err(|e| Error::IO(format!("failed to re-encode EC PKCS#8: {e}")))?;
+            .map_err(|e| Error::io(format!("failed to re-encode EC PKCS#8: {e}")))?;
         Ok((der, algorithm))
     }
 
@@ -376,10 +376,10 @@ impl KeyPairAuth {
         match curve_oid {
             Some(P256_OID) => Ok((P256_OID, Algorithm::ES256)),
             Some(P384_OID) => Ok((P384_OID, Algorithm::ES384)),
-            Some(curve_oid) => Err(Error::IO(format!(
+            Some(curve_oid) => Err(Error::io(format!(
                 "unsupported EC private key curve OID: {curve_oid}; supported curves are P-256 and P-384"
             ))),
-            None => Err(Error::IO(
+            None => Err(Error::io(
                 "unsupported EC private key parameters: expected named P-256 or P-384 curve"
                     .to_string(),
             )),
@@ -391,13 +391,13 @@ impl KeyPairAuth {
 
         let pem = Self::parse_pem_block(pem_data, "EC PRIVATE KEY")?;
         let ec_key = sec1::EcPrivateKey::from_der(pem.contents())
-            .map_err(|e| Error::IO(format!("failed to parse EC private key: {e}")))?;
+            .map_err(|e| Error::io(format!("failed to parse EC private key: {e}")))?;
 
         let curve_oid = ec_key
             .parameters
             .and_then(|params| params.named_curve())
             .ok_or_else(|| {
-                Error::IO(
+                Error::io(
                     "unsupported EC private key parameters: expected named P-256 or P-384 curve"
                         .to_string(),
                 )
@@ -406,7 +406,7 @@ impl KeyPairAuth {
         let algorithm = match curve_oid.to_string().as_str() {
             "1.2.840.10045.3.1.7" => Ok(Algorithm::ES256),
             "1.3.132.0.34" => Ok(Algorithm::ES384),
-            _ => Err(Error::IO(format!(
+            _ => Err(Error::io(format!(
                 "unsupported EC private key curve OID: {curve_oid}; supported curves are P-256 and P-384"
             ))),
         }?;
@@ -416,10 +416,10 @@ impl KeyPairAuth {
 
     fn parse_pem_block(pem_data: &[u8], tag: &str) -> Result<pem::Pem> {
         pem::parse_many(pem_data)
-            .map_err(|e| Error::IO(format!("failed to parse PEM: {e}")))?
+            .map_err(|e| Error::io(format!("failed to parse PEM: {e}")))?
             .into_iter()
             .find(|pem| pem.tag() == tag)
-            .ok_or_else(|| Error::IO(format!("failed to find {tag} PEM block")))
+            .ok_or_else(|| Error::io(format!("failed to find {tag} PEM block")))
     }
 
     fn parse_unencrypted_key(pem_data: &[u8], pem_str: &str) -> Result<(EncodingKey, Algorithm)> {
@@ -429,7 +429,7 @@ impl KeyPairAuth {
             let pem = Self::parse_pem_block(pem_data, "RSA PRIVATE KEY")?;
             let key_pem = pem::encode(&pem);
             let key = EncodingKey::from_rsa_pem(key_pem.as_bytes())
-                .map_err(|e| Error::IO(format!("failed to parse RSA private key: {e}")))?;
+                .map_err(|e| Error::io(format!("failed to parse RSA private key: {e}")))?;
             return Ok((key, Algorithm::RS256));
         }
 
@@ -451,11 +451,11 @@ impl KeyPairAuth {
                     })),
                 },
                 private_key: pkcs8::der::asn1::OctetStringRef::new(&ec_private_key_der)
-                    .map_err(|e| Error::IO(format!("failed to wrap EC private key: {e}")))?,
+                    .map_err(|e| Error::io(format!("failed to wrap EC private key: {e}")))?,
                 public_key: None::<pkcs8::der::asn1::BitStringRef<'_>>,
             }
             .to_der()
-            .map_err(|e| Error::IO(format!("failed to re-encode EC PKCS#8: {e}")))?;
+            .map_err(|e| Error::io(format!("failed to re-encode EC PKCS#8: {e}")))?;
             return Ok((EncodingKey::from_ec_der(&pkcs8_der), algorithm));
         }
 
@@ -465,7 +465,7 @@ impl KeyPairAuth {
         let der_bytes = pem_parsed.contents();
 
         let private_key_info = pkcs8::PrivateKeyInfoRef::try_from(der_bytes)
-            .map_err(|e| Error::IO(format!("failed to parse PKCS#8 DER: {e}")))?;
+            .map_err(|e| Error::io(format!("failed to parse PKCS#8 DER: {e}")))?;
 
         let algorithm_oid = private_key_info.algorithm.oid;
 
@@ -487,7 +487,7 @@ impl KeyPairAuth {
         } else if algorithm_oid == ED25519_OID {
             Ok((EncodingKey::from_ed_der(der_bytes), Algorithm::EdDSA))
         } else {
-            Err(Error::IO(format!(
+            Err(Error::io(format!(
                 "unsupported key algorithm OID: {algorithm_oid}"
             )))
         }
@@ -496,7 +496,7 @@ impl KeyPairAuth {
     fn generate_jwt(&self) -> Result<String> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|e| Error::IO(format!("system time error: {e}")))?
+            .map_err(|e| Error::io(format!("system time error: {e}")))?
             .as_secs();
 
         let claims = KeyPairClaims {
@@ -507,7 +507,7 @@ impl KeyPairAuth {
 
         let header = Header::new(self.algorithm);
         encode(&header, &claims, &self.encoding_key)
-            .map_err(|e| Error::IO(format!("failed to sign JWT: {e}")))
+            .map_err(|e| Error::io(format!("failed to sign JWT: {e}")))
     }
 }
 

@@ -26,7 +26,7 @@ use crate::response::LoadResponse;
 use crate::stage::StageLocation;
 use crate::transport::{Transport, UploadKind};
 use crate::{
-    error::{suggests_sslmode_disable, Error, RequestKind, Result},
+    error::{suggests_sslmode_disable, Error, ErrorKind, RequestKind, Result},
     request::{PaginationConfig, QueryRequest, StageAttachmentConfig},
     response::QueryResponse,
     session::SessionState,
@@ -52,7 +52,7 @@ use serde::{de, Deserialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
-use std::io::ErrorKind;
+use std::io::ErrorKind as IoErrorKind;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -223,12 +223,12 @@ impl PasswordChange {
             match *state {
                 PasswordChangeState::Idle => *state = PasswordChangeState::InFlight,
                 PasswordChangeState::InFlight => {
-                    return Err(Error::BadArgument(
+                    return Err(Error::bad_argument(
                         "another password change is already in progress on this connection".into(),
                     ));
                 }
                 PasswordChangeState::Unknown => {
-                    return Err(Error::BadArgument(PASSWORD_CHANGE_UNKNOWN.into()));
+                    return Err(Error::bad_argument(PASSWORD_CHANGE_UNKNOWN.into()));
                 }
             }
         }
@@ -251,14 +251,15 @@ impl PasswordChange {
     }
 
     pub(crate) fn finish_error(mut self, error: Error) -> Error {
-        if matches!(error.innermost(), Error::QueryFailed(_)) {
+        if matches!(error.kind(), ErrorKind::QueryFailed(_)) {
             self.may_have_reached_server = false;
         }
         if self.may_have_reached_server {
-            Error::OutcomeUnknown {
+            ErrorKind::OutcomeUnknown {
                 message: format!("{PASSWORD_CHANGE_UNKNOWN}: {error}"),
                 source: Some(Box::new(error)),
             }
+            .into()
         } else {
             error
         }
@@ -341,21 +342,21 @@ impl APIClient {
     fn join_endpoint(&self, path: &str) -> Result<Url> {
         self.endpoint
             .join(path)
-            .map_err(|e| Error::BadArgument(format!("invalid endpoint URL for {path}: {e}")))
+            .map_err(|e| Error::bad_argument(format!("invalid endpoint URL for {path}: {e}")))
     }
 
     fn has_transient_io_source(mut source: Option<&(dyn StdError + 'static)>) -> bool {
         while let Some(err) = source {
             if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
                 match io_err.kind() {
-                    ErrorKind::TimedOut
-                    | ErrorKind::UnexpectedEof
-                    | ErrorKind::ConnectionReset
-                    | ErrorKind::ConnectionAborted
-                    | ErrorKind::BrokenPipe
-                    | ErrorKind::NotConnected
-                    | ErrorKind::WouldBlock
-                    | ErrorKind::Interrupted => return true,
+                    IoErrorKind::TimedOut
+                    | IoErrorKind::UnexpectedEof
+                    | IoErrorKind::ConnectionReset
+                    | IoErrorKind::ConnectionAborted
+                    | IoErrorKind::BrokenPipe
+                    | IoErrorKind::NotConnected
+                    | IoErrorKind::WouldBlock
+                    | IoErrorKind::Interrupted => return true,
                     _ => {}
                 }
             }
@@ -398,7 +399,7 @@ impl APIClient {
         request: &Request,
         retry_times: Option<u32>,
     ) -> Error {
-        let error = error.with_context(request_kind.clone());
+        let error = error.with_request_kind(request_kind.clone());
         let error = if let Some(retry_times) = retry_times {
             error.with_retry_times(retry_times)
         } else {
@@ -413,11 +414,13 @@ impl APIClient {
 
     fn status_body_to_error(&self, status: StatusCode, body: &[u8]) -> Error {
         if self.transport.is_org_not_found(status, body) {
-            return Error::Response { status, msg: "Organization ID does not exist or has been changed; check org in your DSN or --org <ORG>".into() };
+            return ErrorKind::Response { status, msg: "Organization ID does not exist or has been changed; check org in your DSN or --org <ORG>".into() }.into();
         }
         let error = match serde_json::from_slice::<ResponseWithErrorCode>(body) {
-            Ok(resp) if status == StatusCode::UNAUTHORIZED => Error::AuthFailure(resp.error),
-            Ok(resp) => Error::Logic(status, resp.error),
+            Ok(resp) if status == StatusCode::UNAUTHORIZED => {
+                ErrorKind::AuthFailure(resp.error).into()
+            }
+            Ok(resp) => ErrorKind::Logic(status, resp.error).into(),
             Err(_) => Error::response_error(status, body),
         };
         self.auth.sanitize_error(error)
@@ -462,7 +465,7 @@ impl APIClient {
     }
 
     async fn from_dsn(dsn: &str) -> Result<Self> {
-        let u = Url::parse(dsn).map_err(|e| Error::BadArgument(format!("invalid DSN: {e}")))?;
+        let u = Url::parse(dsn).map_err(|e| Error::bad_argument(format!("invalid DSN: {e}")))?;
         let mut client = Self::default();
         if let Some(host) = u.host_str() {
             client.host = host.to_string();
@@ -485,13 +488,13 @@ impl APIClient {
                 _ => continue,
             };
             if slot.replace(value.into_owned()).is_some() {
-                return Err(Error::BadArgument(
+                return Err(Error::bad_argument(
                     "cloud_api_token and org must each be specified only once".into(),
                 ));
             }
         }
         if org.is_some() && conflicting_auth {
-            return Err(Error::BadArgument(
+            return Err(Error::bad_argument(
                 "cloud_api_token cannot be combined with Access Token or Key Pair credentials"
                     .into(),
             ));
@@ -499,7 +502,7 @@ impl APIClient {
         if org.is_none()
             && (cloud_token.is_some() || u.host_str().is_some_and(is_cloud_webapi_host))
         {
-            return Err(Error::BadArgument(
+            return Err(Error::bad_argument(
                 "Cloud WebAPI requires org (Organization ID); cloud_api_token alone does not select Cloud mode".into(),
             ));
         }
@@ -507,12 +510,12 @@ impl APIClient {
             .as_deref()
             .is_some_and(|org| org.is_empty() || org.trim() != org)
         {
-            return Err(Error::BadArgument(
+            return Err(Error::bad_argument(
                 "org requires a valid Organization ID".into(),
             ));
         }
         if org.is_some() && cloud_token.is_none() {
-            return Err(Error::BadArgument("org requires cloud_api_token".into()));
+            return Err(Error::bad_argument("org requires cloud_api_token".into()));
         }
         if org.is_some() && u.host_str().is_none() {
             client.host = DEFAULT_CLOUD_WEBAPI_HOST.into();
@@ -522,7 +525,7 @@ impl APIClient {
             let password = u.password().unwrap_or_default();
             let password = percent_decode_str(password)
                 .decode_utf8()
-                .map_err(|e| Error::BadArgument(format!("invalid password in DSN: {e}")))?;
+                .map_err(|e| Error::bad_argument(format!("invalid password in DSN: {e}")))?;
             client.auth = Arc::new(BasicAuth::new(&username, password));
         }
 
@@ -565,7 +568,7 @@ impl APIClient {
                         "on" => PresignMode::On,
                         "off" => PresignMode::Off,
                         _ => {
-                            return Err(Error::BadArgument(format!(
+                            return Err(Error::bad_argument(format!(
                             "Invalid value for presign: {v}, should be one of auto/detect/on/off"
                         )))
                         }
@@ -590,7 +593,7 @@ impl APIClient {
                     "disable" => scheme = "http",
                     "require" | "enable" => scheme = "https",
                     _ => {
-                        return Err(Error::BadArgument(format!(
+                        return Err(Error::bad_argument(format!(
                             "Invalid value for sslmode: {v}"
                         )))
                     }
@@ -600,7 +603,7 @@ impl APIClient {
                 }
                 "cloud_api_token" | "org" => {}
                 "org_slug" if cloud_token.is_some() => {
-                    return Err(Error::BadArgument(
+                    return Err(Error::bad_argument(
                         "org_slug is not supported; use org (Organization ID)".into(),
                     ));
                 }
@@ -621,7 +624,9 @@ impl APIClient {
                         "disable" => true,
                         "enable" => false,
                         _ => {
-                            return Err(Error::BadArgument(format!("Invalid value for login: {v}")))
+                            return Err(Error::bad_argument(format!(
+                                "Invalid value for login: {v}"
+                            )))
                         }
                     }
                 }
@@ -630,7 +635,7 @@ impl APIClient {
                         "disable" => true,
                         "enable" => false,
                         _ => {
-                            return Err(Error::BadArgument(format!(
+                            return Err(Error::bad_argument(format!(
                                 "Invalid value for server_side_params: {v}"
                             )))
                         }
@@ -641,7 +646,7 @@ impl APIClient {
                     match v.as_str() {
                         "json" | "arrow" => client.query_result_format = v.to_string(),
                         _ => {
-                            return Err(Error::BadArgument(format!(
+                            return Err(Error::bad_argument(format!(
                                 "Invalid value for query_result_format: {v}"
                             )))
                         }
@@ -661,7 +666,7 @@ impl APIClient {
         // If private_key_file is specified, use KeyPairAuth.
         if let Some(key_file) = private_key_file {
             if username.is_empty() {
-                return Err(Error::BadArgument(
+                return Err(Error::bad_argument(
                     "username is required for key-pair authentication".to_string(),
                 ));
             }
@@ -681,26 +686,26 @@ impl APIClient {
         };
         client.scheme = scheme.to_string();
         client.endpoint = Url::parse(&format!("{}://{}:{}", scheme, client.host, client.port))
-            .map_err(|e| Error::BadArgument(format!("invalid host or port in DSN: {e}")))?;
+            .map_err(|e| Error::bad_argument(format!("invalid host or port in DSN: {e}")))?;
         client.session_state = Mutex::new(session_state);
         if let Some(token) = cloud_token {
             if u.scheme() == "databend+http" {
-                return Err(Error::BadArgument("cloud_api_token requires HTTPS".into()));
+                return Err(Error::bad_argument("cloud_api_token requires HTTPS".into()));
             }
             let org =
-                org.ok_or_else(|| Error::BadArgument("cloud_api_token requires org".into()))?;
+                org.ok_or_else(|| Error::bad_argument("cloud_api_token requires org".into()))?;
             client.auth = Arc::new(CloudApiAuth::new(client.endpoint.clone(), token, org)?);
             client.transport = Transport::cloud();
             // Cloud login reaches manage service, whose version does not describe
             // the query warehouse. Ignore even an explicit login=enable.
             client.disable_login = true;
             if client.tenant.is_some() {
-                return Err(Error::BadArgument(
+                return Err(Error::bad_argument(
                     "Cloud WebAPI selects its tenant using org, not tenant".into(),
                 ));
             }
             if client.query_result_format != "json" {
-                return Err(Error::BadArgument(
+                return Err(Error::bad_argument(
                     "Cloud WebAPI does not support Arrow".into(),
                 ));
             }
@@ -737,10 +742,12 @@ impl APIClient {
                 // tls_ca_file comes from the DSN, so a missing or invalid file
                 // is a bad argument.
                 let cert_pem = tokio::fs::read(ca_file).await.map_err(|e| {
-                    Error::BadArgument(format!("cannot read tls_ca_file {ca_file}: {e}"))
+                    Error::bad_argument(format!("cannot read tls_ca_file {ca_file}: {e}"))
                 })?;
                 let cert = reqwest::Certificate::from_pem(&cert_pem).map_err(|e| {
-                    Error::BadArgument(format!("invalid certificate in tls_ca_file {ca_file}: {e}"))
+                    Error::bad_argument(format!(
+                        "invalid certificate in tls_ca_file {ca_file}: {e}"
+                    ))
                 })?;
                 cli_builder = cli_builder.add_root_certificate(cert);
             }
@@ -874,7 +881,7 @@ impl APIClient {
     /// node after the server sent an invalid one.
     fn sticky_node(&self) -> Result<Option<HeaderValue>> {
         if self.sticky_node_invalid.load(Ordering::Relaxed) {
-            return Err(Error::Protocol(
+            return Err(Error::protocol(
                 "the server sent an invalid node id for a sticky session; reconnect to continue"
                     .to_string(),
             ));
@@ -1091,9 +1098,9 @@ impl APIClient {
         if status != StatusCode::OK {
             let error = self.status_body_to_error(status, &response.body);
             if !is_first {
-                if let Error::Logic(code, ec) = &error {
+                if let ErrorKind::Logic(code, ec) = error.kind() {
                     if *code == StatusCode::NOT_FOUND {
-                        return Err(Error::QueryNotFound(ec.message.clone()));
+                        return Err(ErrorKind::QueryNotFound(ec.message.clone()).into());
                     }
                 }
             }
@@ -1115,9 +1122,9 @@ impl APIClient {
             }
             let cursor = std::io::Cursor::new(body.as_ref());
             let stream = StreamReader::try_new(cursor, None)
-                .map_err(|e| Error::Protocol(format!("failed to decode arrow stream: {e}")))?;
+                .map_err(|e| Error::protocol(format!("failed to decode arrow stream: {e}")))?;
             let Some(json_resp) = stream.schema().metadata.get("response_header").cloned() else {
-                return Err(Error::Protocol(
+                return Err(Error::protocol(
                     "missing response_header metadata in arrow payload".to_string(),
                 ));
             };
@@ -1161,7 +1168,7 @@ impl APIClient {
                             // stays owned since it may still run.
                             self.owned_queries.lock().result_released(&resp.id);
                         }
-                        return Err(Error::Protocol(format!(
+                        return Err(Error::protocol(format!(
                             "failed to decode arrow batch: {e}"
                         )));
                     }
@@ -1184,7 +1191,9 @@ impl APIClient {
         self.handle_session(&resp.session).await;
         // A definitive SQL error wins over a malformed routing field.
         if let Some(err) = &resp.error {
-            let error = self.auth.sanitize_error(Error::QueryFailed(err.clone()));
+            let error = self
+                .auth
+                .sanitize_error(ErrorKind::QueryFailed(err.clone()).into());
             return Err(if id_valid {
                 error.with_query_id(resp.id.clone())
             } else {
@@ -1206,7 +1215,7 @@ impl APIClient {
 
     fn check_fields(&self, resp: &QueryResponse, uses_session: bool) -> Result<()> {
         match self.invalid_response_field(resp, uses_session) {
-            Some(field) => Err(Error::Protocol(format!(
+            Some(field) => Err(Error::protocol(format!(
                 "invalid {field} in query response"
             ))),
             None => Ok(()),
@@ -1292,7 +1301,7 @@ impl APIClient {
         // here comes from a caller of the public page API.
         let endpoint = self
             .page_endpoint(next_uri)
-            .map_err(|e| Error::BadArgument(format!("invalid next_uri: {e}")))?;
+            .map_err(|e| Error::bad_argument(format!("invalid next_uri: {e}")))?;
         let mut headers = self.make_headers(None)?;
         headers.insert(HEADER_QUERY_ID, header_value(HEADER_QUERY_ID, query_id)?);
         if accept_arrow {
@@ -1355,7 +1364,7 @@ impl APIClient {
     /// server version the call fails before sending anything.
     pub async fn kill_query(&self, query_id: &str) -> Result<()> {
         if query_id.is_empty() {
-            return Err(Error::BadArgument("query id must not be empty".into()));
+            return Err(Error::bad_argument("query id must not be empty".into()));
         }
         let target = self.owned_queries.lock().kill_target(query_id);
         let Some(mut target) = target else {
@@ -1400,25 +1409,17 @@ impl APIClient {
     async fn kill_query_by_sql(&self, query_id: &str) -> Result<()> {
         if let Some(version) = &self.server_version {
             if !self.capability.kill_query_by_id {
-                return Err(Error::BadArgument(format!(
+                return Err(Error::bad_argument(format!(
                     "query {query_id} was not started by this connection; killing it requires a Databend server newer than v1.2.965 (server is v{version})"
                 )));
             }
         }
         let sql = format!("KILL QUERY {}", sql_string_literal(query_id)?);
-        self.exec_detached(&sql).await.map_err(|e| match e {
+        self.exec_detached(&sql).await.map_err(|error| {
             // Report the kill and its target rather than the detached statement.
-            Error::WithContext {
-                inner, retry_times, ..
-            } => Error::WithContext {
-                inner,
-                request_kind: Some(RequestKind::QueryKill),
-                query_id: Some(query_id.to_string()),
-                retry_times,
-            },
-            other => other
-                .with_context(RequestKind::QueryKill)
-                .with_query_id(query_id),
+            error
+                .with_request_kind(RequestKind::QueryKill)
+                .with_query_id(query_id)
         })
     }
 
@@ -1482,7 +1483,7 @@ impl APIClient {
         }
         let resp: QueryResponse = self.decode_response(&response.body)?;
         if let Some(err) = resp.error {
-            return Err(self.auth.sanitize_error(Error::QueryFailed(err)));
+            return Err(self.auth.sanitize_error(ErrorKind::QueryFailed(err).into()));
         }
         // The detached session is never applied, and a terminal response
         // needs no paging or cleanup. Check only what later requests send back.
@@ -1512,7 +1513,7 @@ impl APIClient {
         let mut endpoint = self.join_endpoint("/v1/query/")?;
         endpoint
             .path_segments_mut()
-            .map_err(|_| Error::BadArgument("endpoint URL cannot have a path".to_string()))?
+            .map_err(|_| Error::bad_argument("endpoint URL cannot have a path".to_string()))?
             .pop_if_empty()
             .push(query_id)
             .push(method);
@@ -1539,7 +1540,7 @@ impl APIClient {
             if response.status != StatusCode::OK {
                 return Err(self
                     .status_body_to_error(response.status, &response.body)
-                    .with_context(request_kind)
+                    .with_request_kind(request_kind)
                     .with_query_id(query_id));
             }
             return Ok(());
@@ -1557,7 +1558,7 @@ impl APIClient {
                     resp.status(),
                     &resp.bytes().await.map_err(Error::from_body)?,
                 ))
-                .with_context(request_kind)
+                .with_request_kind(request_kind)
                 .with_query_id(query_id));
         }
         Ok(())
@@ -1671,26 +1672,26 @@ impl APIClient {
         let sql = format!("PRESIGN UPLOAD {stage}");
         let resp = self.query_all_inner(&sql, true, None).await?;
         if resp.data.len() != 1 {
-            return Err(Error::Protocol(
+            return Err(Error::protocol(
                 "Empty response from server for presigned request".to_string(),
             ));
         }
         if resp.data[0].len() != 3 {
-            return Err(Error::Protocol(
+            return Err(Error::protocol(
                 "Invalid response from server for presigned request".to_string(),
             ));
         }
         // resp.data[0]: [ "PUT", "{\"host\":\"s3.us-east-2.amazonaws.com\"}", "https://s3.us-east-2.amazonaws.com/query-storage-xxxxx/tnxxxxx/stage/user/xxxx/xxx?" ]
         let method = resp.data[0][0].clone().unwrap_or_default();
         if method != "PUT" {
-            return Err(Error::Protocol(format!(
+            return Err(Error::protocol(format!(
                 "Invalid method for presigned upload request: {method}"
             )));
         }
         let headers: BTreeMap<String, String> =
             serde_json::from_str(resp.data[0][1].clone().unwrap_or("{}".to_string()).as_str())
                 .map_err(|e| {
-                    Error::Protocol(format!("invalid headers for presigned upload request: {e}"))
+                    Error::protocol(format!("invalid headers for presigned upload request: {e}"))
                 })?;
         let url = resp.data[0][2].clone().unwrap_or_default();
         let presigned = PresignedResponse {
@@ -1757,7 +1758,7 @@ impl APIClient {
                 status,
                 &resp.bytes().await.map_err(Error::from_body)?,
             )
-            .with_context(RequestKind::UploadToStage)
+            .with_request_kind(RequestKind::UploadToStage)
             .with_query_id(query_id));
         }
         Ok(())
@@ -1837,14 +1838,14 @@ impl APIClient {
                 status,
                 &resp.bytes().await.map_err(Error::from_body)?,
             )
-            .with_context(RequestKind::StreamingLoad)
+            .with_request_kind(RequestKind::StreamingLoad)
             .with_query_id(query_id));
         }
         // A failed body read means the outcome is unknown; an undecodable
         // body is a protocol error. The message leaves out the body.
         let body = resp.bytes().await.map_err(Error::from_body)?;
         serde_json::from_slice(&body).map_err(|e| {
-            Error::Protocol(format!(
+            Error::protocol(format!(
                 "fail to decode streaming load response: {:?} error at line {} column {}",
                 e.classify(),
                 e.line(),
@@ -1883,12 +1884,12 @@ impl APIClient {
         if response.status != StatusCode::OK {
             return Err(self
                 .status_body_to_error(response.status, &response.body)
-                .with_context(RequestKind::Login));
+                .with_request_kind(RequestKind::Login));
         }
         let server_version = decode_login_version(&response.body).map_err(|error| {
             self.auth
                 .sanitize_error(error)
-                .with_context(RequestKind::Login)
+                .with_request_kind(RequestKind::Login)
         })?;
         if let Some(session_id) = response
             .headers
@@ -1962,7 +1963,7 @@ impl APIClient {
         if response.status != StatusCode::OK {
             return Err(self
                 .status_body_to_error(response.status, &response.body)
-                .with_context(RequestKind::Heartbeat));
+                .with_request_kind(RequestKind::Heartbeat));
         }
         let json: Value = self.decode_response(&response.body)?;
         if self.transport.is_cloud_webapi() {
@@ -2125,11 +2126,11 @@ impl APIClient {
             let status = response.status();
             let headers = response.headers().clone();
             if let Some(err) = redirect_error(request.url(), status, &headers) {
-                return Err(err.with_context(request_kind.clone()));
+                return Err(err.with_request_kind(request_kind.clone()));
             }
             self.transport
                 .observe_response(&headers)
-                .map_err(|error| error.with_context(request_kind.clone()))?;
+                .map_err(|error| error.with_request_kind(request_kind.clone()))?;
             let body = match response.bytes().await {
                 Ok(body) => body,
                 Err(err) => {
@@ -2212,7 +2213,7 @@ impl APIClient {
 
             self.transport
                 .validate_query_session(status, &request_kind, &body)
-                .map_err(|error| error.with_context(request_kind.clone()))?;
+                .map_err(|error| error.with_request_kind(request_kind.clone()))?;
             return Ok(HttpResponseData {
                 status,
                 headers,
@@ -2323,14 +2324,13 @@ mod tracking_tests;
 /// Whether a query endpoint reported that the query ID is unknown, as opposed
 /// to any other 404 (e.g. Cloud `OrgNotFound`), which must reach the caller.
 fn is_query_not_found(error: &Error) -> bool {
-    match error {
-        Error::WithContext { inner, .. } => is_query_not_found(inner),
-        Error::QueryNotFound(_) => true,
-        Error::Logic(status, code) => {
+    match error.kind() {
+        ErrorKind::QueryNotFound(_) => true,
+        ErrorKind::Logic(status, code) => {
             *status == StatusCode::NOT_FOUND && is_query_not_found_message(&code.message)
         }
         // Native /kill errors keep the raw body.
-        Error::Response { status, msg } => {
+        ErrorKind::Response { status, msg } => {
             *status == StatusCode::NOT_FOUND && is_query_not_found_body(msg)
         }
         _ => false,
@@ -2362,7 +2362,7 @@ fn is_query_not_found_body(body: &str) -> bool {
 /// inside the literal.
 fn sql_string_literal(value: &str) -> Result<String> {
     if value.chars().any(char::is_control) {
-        return Err(Error::BadArgument(
+        return Err(Error::bad_argument(
             "value must not contain control characters".into(),
         ));
     }
@@ -2376,7 +2376,7 @@ fn sql_string_literal(value: &str) -> Result<String> {
 /// names or ids generated by the client.
 fn header_value(name: &str, value: &str) -> Result<HeaderValue> {
     HeaderValue::from_str(value)
-        .map_err(|e| Error::BadArgument(format!("invalid value for header {name}: {e}")))
+        .map_err(|e| Error::bad_argument(format!("invalid value for header {name}: {e}")))
 }
 
 /// Redirects are not followed, so a direct request fails on any of them.
@@ -2405,23 +2405,25 @@ fn redirect_error(url: &Url, status: StatusCode, headers: &HeaderMap) -> Option<
                 && target.scheme() == "https"
                 && target.host_str() == url.host_str() =>
         {
-            Error::BadArgument(
+            Error::bad_argument(
                 "the server redirects plain HTTP to HTTPS; connect with TLS \
                  (remove sslmode=disable, or use databend+https:// instead of databend+http://)"
                     .to_string(),
             )
         }
-        Some(target) => Error::Response {
+        Some(target) => ErrorKind::Response {
             status,
             msg: format!(
                 " redirect to {} is not followed",
                 target.origin().ascii_serialization()
             ),
-        },
-        None => Error::Response {
+        }
+        .into(),
+        None => ErrorKind::Response {
             status,
             msg: " redirect is not followed".to_string(),
-        },
+        }
+        .into(),
     })
 }
 
@@ -2456,7 +2458,7 @@ where
 {
     value
         .parse()
-        .map_err(|e| Error::BadArgument(format!("invalid value for DSN option {key}: {e}")))
+        .map_err(|e| Error::bad_argument(format!("invalid value for DSN option {key}: {e}")))
 }
 
 fn json_from_slice<'a, T>(body: &'a [u8]) -> Result<T>
@@ -2464,7 +2466,7 @@ where
     T: Deserialize<'a>,
 {
     serde_json::from_slice::<T>(body).map_err(|e| {
-        Error::Protocol(format!(
+        Error::protocol(format!(
             "fail to decode JSON response: {e}, body: {}",
             String::from_utf8_lossy(body)
         ))

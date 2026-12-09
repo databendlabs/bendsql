@@ -40,8 +40,7 @@ pub use auth::SensitiveString;
 pub use client::APIClient;
 #[doc(hidden)]
 pub use cloud_api::{is_cloud_webapi_host, DEFAULT_CLOUD_WEBAPI_HOST};
-pub use error::Error;
-pub use error::RequestKind;
+pub use error::{Error, ErrorKind, RequestKind};
 pub use mask::mask_secrets;
 pub use pages::Page;
 pub use pages::Pages;
