@@ -201,6 +201,7 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
     let path = request_line_parts.next().unwrap_or_default().to_string();
 
     let mut content_length = 0usize;
+    let mut chunked = false;
     let mut authorization = None::<String>;
     let mut accept = None;
     let mut query_id = None;
@@ -217,6 +218,9 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
         if key == "content-length" {
             content_length = value.parse::<usize>().unwrap_or(0);
         }
+        if key == "transfer-encoding" && value.eq_ignore_ascii_case("chunked") {
+            chunked = true;
+        }
         if key == "authorization" {
             authorization = Some(value);
         } else if key == "accept" {
@@ -227,7 +231,18 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
     }
 
     let already_read_body = buf.len().saturating_sub(headers_end);
-    if content_length > already_read_body {
+    if chunked {
+        // Read up to the last chunk, so the response is not cut off by a
+        // reset for unread data.
+        let mut body = buf[headers_end..].to_vec();
+        while !body.ends_with(b"0\r\n\r\n") {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+    } else if content_length > already_read_body {
         let mut remaining = vec![0u8; content_length - already_read_body];
         stream.read_exact(&mut remaining).await?;
     }
@@ -1023,6 +1038,154 @@ async fn unusable_server_ids_fall_back_to_the_submitted_id() {
     let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
     let err = client.query_all("SELECT 1", None).await.err().unwrap();
     assert_eq!(err.query_id(), Some("query-id"), "{err}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_failed_page_leaves_the_accepted_statement_unknown() {
+    let unavailable = r#"{"error":{"kind":"NoAvailableInstance","message":"busy"}}"#;
+    let handler: Arc<ResponseHandler> = Arc::new(move |idx, _| {
+        if idx == 0 {
+            let mut response: Value = serde_json::from_str(&ok_query_response("1")).unwrap();
+            response["id"] = json!("server-q");
+            response["state"] = json!("Running");
+            response["next_uri"] = json!("/v1/query/server-q/page/1");
+            (200, "application/json", response.to_string())
+        } else {
+            (503, "application/json", unavailable.to_string())
+        }
+    });
+    let (port, _requests, server) = spawn_test_server(handler);
+    let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+    let err = client
+        .query_all("INSERT INTO t VALUES (1)", None)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.is_outcome_unknown(), "{err}");
+    assert_eq!(err.query_id(), Some("server-q"), "{err}");
+    server.abort();
+    // The same answer to the submission itself proves it did not run.
+    let handler: Arc<ResponseHandler> =
+        Arc::new(move |_, _| (503, "application/json", unavailable.to_string()));
+    let (port, _requests, server) = spawn_test_server(handler);
+    let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+    let err = client
+        .query_all("INSERT INTO t VALUES (1)", None)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.is_connect_failed(), "{err}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn presign_result_errors_name_the_presign_query() {
+    let handler: Arc<ResponseHandler> = Arc::new(|_, _| {
+        let mut response: Value = serde_json::from_str(&ok_query_response("")).unwrap();
+        response["data"] = json!([]);
+        (200, "application/json", response.to_string())
+    });
+    let (port, _requests, server) = spawn_test_server(handler);
+    let client = APIClient::new(&build_dsn(port, 1, "presign=on"), None)
+        .await
+        .unwrap();
+    let err = client
+        .upload_to_stage("@~/f", Box::new(std::io::Cursor::new(vec![1])), 1)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.sql_state(), "08P01", "{err}");
+    assert_eq!(err.query_id(), Some("query-id"), "{err}");
+    server.abort();
+}
+
+fn reader() -> Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin> {
+    Box::new(std::io::Cursor::new(vec![1u8]))
+}
+
+#[tokio::test]
+async fn loads_report_errors_like_queries() {
+    let body = r#"{"error":{"code":1004,"message":"m"}}"#;
+    for (gateway, code) in [(true, None), (false, Some(1004))] {
+        let headers = if gateway {
+            vec![("X-Databend-Query-Source", "gateway")]
+        } else {
+            vec![]
+        };
+        let handler: Arc<ResponseHandler> =
+            Arc::new(move |_, _| (400, "application/json", body.to_string()));
+        let (port, requests, server) = spawn_test_server_with_headers(handler, headers);
+        let client = APIClient::new(&build_dsn(port, 1, "presign=off"), None)
+            .await
+            .unwrap();
+        let query = client.query_all("SELECT 1", None).await.err().unwrap();
+        let upload = client
+            .upload_to_stage("@~/f", reader(), 1)
+            .await
+            .err()
+            .unwrap();
+        let load = client
+            .streaming_load("INSERT INTO t VALUES", reader(), "f")
+            .await
+            .err()
+            .unwrap();
+        let sent = requests.lock().unwrap().clone();
+        for (i, err) in [query, upload, load].iter().enumerate() {
+            assert_eq!(err.code(), code, "{gateway}: {err}");
+            assert_eq!(err.sql_state(), if gateway { "XX000" } else { "3D000" });
+            if i > 0 {
+                assert_eq!(err.query_id(), sent[i].query_id.as_deref(), "{err}");
+            }
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn load_body_errors_keep_the_load_id() {
+    // A complete but undecodable body.
+    let handler: Arc<ResponseHandler> =
+        Arc::new(|_, _| (200, "application/json", "not json".to_string()));
+    let (port, requests, server) = spawn_test_server(handler);
+    let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+    let err = client
+        .streaming_load("INSERT INTO t VALUES", reader(), "f")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.sql_state(), "08P01", "{err}");
+    let sent = requests.lock().unwrap()[0].query_id.clone();
+    assert!(sent.is_some());
+    assert_eq!(err.query_id(), sent.as_deref(), "{err}");
+    server.abort();
+
+    // A body cut short.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sent = Arc::new(Mutex::new(None));
+    let seen = sent.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let Ok(request) = read_request(&mut stream).await else {
+                continue;
+            };
+            *seen.lock().unwrap() = request.query_id;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"id\"";
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+    let err = client
+        .streaming_load("INSERT INTO t VALUES", reader(), "f")
+        .await
+        .err()
+        .unwrap();
+    assert!(err.is_outcome_unknown(), "{err}");
+    let sent = sent.lock().unwrap().clone();
+    assert!(sent.is_some());
+    assert_eq!(err.query_id(), sent.as_deref(), "{err}");
     server.abort();
 }
 

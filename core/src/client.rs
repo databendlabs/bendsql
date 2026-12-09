@@ -1720,7 +1720,21 @@ impl APIClient {
     async fn get_presigned_upload_url(self: &Arc<Self>, stage: &str) -> Result<PresignedResponse> {
         info!("get presigned upload url: {stage}");
         let sql = format!("PRESIGN UPLOAD {stage}");
-        let resp = self.query_all_inner(&sql, true, None).await?;
+        let mut pages = self.start_query_pages(&sql, true, false, None).await?;
+        // Name this query, not the connection's latest one, in an error
+        // about its result.
+        let query_id = pages.error_query_id();
+        let mut resp = Page::default();
+        while let Some(page) = pages.next().await {
+            resp.update(page?);
+        }
+        Self::presigned_upload_from_page(resp).map_err(|error| match &query_id {
+            Some(id) => self.auth.sanitize_error(error.or_query_id(id)),
+            None => error,
+        })
+    }
+
+    fn presigned_upload_from_page(resp: Page) -> Result<PresignedResponse> {
         if resp.data.len() != 1 {
             return Err(Error::protocol(
                 "Empty response from server for presigned request".to_string(),
@@ -1783,10 +1797,28 @@ impl APIClient {
         size: u64,
     ) -> Result<()> {
         info!("upload to stage with stream: {stage}, size: {size}");
+        let query_id = self.gen_query_id();
+        self.upload_to_stage_with_id(stage, data, size, &query_id)
+            .await
+            .map_err(|error| {
+                self.auth.sanitize_error(
+                    error
+                        .with_request_kind(RequestKind::UploadToStage)
+                        .or_query_id(&query_id),
+                )
+            })
+    }
+
+    async fn upload_to_stage_with_id(
+        &self,
+        stage: &str,
+        data: Reader,
+        size: u64,
+        query_id: &str,
+    ) -> Result<()> {
         let endpoint = self.join_endpoint("v1/upload_to_stage")?;
         let location = StageLocation::try_from(stage)?;
-        let query_id = self.gen_query_id();
-        let mut headers = self.make_headers(Some(&query_id))?;
+        let mut headers = self.make_headers(Some(query_id))?;
         headers.insert(
             HEADER_STAGE_NAME,
             header_value(HEADER_STAGE_NAME, &location.name)?,
@@ -1804,10 +1836,9 @@ impl APIClient {
         check_redirect(&resp)?;
         let status = resp.status();
         if status != 200 {
-            let error = Error::http_status(status, &resp.bytes().await.map_err(Error::from_body)?)
-                .with_request_kind(RequestKind::UploadToStage)
-                .with_query_id(query_id);
-            return Err(self.auth.sanitize_error(error));
+            let from_gateway = is_gateway_response(resp.headers());
+            let body = resp.bytes().await.map_err(Error::from_body)?;
+            return Err(Error::http_status_from(status, &body, from_gateway));
         }
         Ok(())
     }
@@ -1844,12 +1875,32 @@ impl APIClient {
         file_name: &str,
     ) -> Result<LoadResponse> {
         self.transport.validate_upload(UploadKind::Streaming)?;
+        let query_id = self.gen_query_id();
+        // Every error names the load: the caller needs it most when the
+        // outcome is unknown.
+        self.streaming_load_with_id(sql, data, file_name, &query_id)
+            .await
+            .map_err(|error| {
+                self.auth.sanitize_error(
+                    error
+                        .with_request_kind(RequestKind::StreamingLoad)
+                        .or_query_id(&query_id),
+                )
+            })
+    }
+
+    async fn streaming_load_with_id(
+        &self,
+        sql: &str,
+        data: Reader,
+        file_name: &str,
+        query_id: &str,
+    ) -> Result<LoadResponse> {
         let body = Body::wrap_stream(ReaderStream::new(data));
         let part = Part::stream(body).file_name(file_name.to_string());
         let endpoint = self.join_endpoint("v1/streaming_load")?;
         let builder = self.auth.wrap(self.cli.put(endpoint))?;
-        let query_id = self.gen_query_id();
-        let mut headers = self.make_headers(Some(&query_id))?;
+        let mut headers = self.make_headers(Some(query_id))?;
         headers.insert(HEADER_SQL, header_value(HEADER_SQL, sql)?);
         let session = serde_json::to_string(&*self.session_state.lock())
             .expect("serialize session state should not fail");
@@ -1882,10 +1933,9 @@ impl APIClient {
             }
         };
         if status != 200 {
-            let error = Error::http_status(status, &resp.bytes().await.map_err(Error::from_body)?)
-                .with_request_kind(RequestKind::StreamingLoad)
-                .with_query_id(query_id);
-            return Err(self.auth.sanitize_error(error));
+            let from_gateway = is_gateway_response(resp.headers());
+            let body = resp.bytes().await.map_err(Error::from_body)?;
+            return Err(Error::http_status_from(status, &body, from_gateway));
         }
         // A failed body read means the outcome is unknown; an undecodable
         // body is a protocol error. The message leaves out the body.

@@ -136,7 +136,8 @@ impl Pages {
             let error = s.first_response_error(error, submitted_id);
             // A running result is not registered for heartbeats yet, so
             // `Drop` would not release it.
-            if s.next_uri.take().is_some() {
+            // An unusable ID cannot name the query in a cleanup request.
+            if s.next_uri.take().is_some() && s.reported_id().is_some() {
                 s.client
                     .final_query_in_background(&s.query_id, s.node_id.clone());
             }
@@ -156,6 +157,22 @@ impl Pages {
             Some(id) => self.client.sanitize_error(error.or_query_id(id)),
             None => error,
         }
+    }
+
+    /// An error of a later request is reported for the whole statement,
+    /// which the server already accepted: a page that failed to reach the
+    /// server does not make resubmitting the statement safe.
+    fn statement_error(client: &APIClient, query_id: Option<&str>, error: Error) -> Error {
+        let error = if error.is_connect_failed() {
+            error.with_unknown_outcome("the statement was accepted, but a later request failed")
+        } else {
+            error
+        };
+        let error = match query_id {
+            Some(id) => error.or_query_id(id),
+            None => error,
+        };
+        client.sanitize_error(error)
     }
 
     /// The query ID to name in errors, if the server gave a usable one.
@@ -197,13 +214,7 @@ impl Pages {
         let query_id = self.reported_id().map(str::to_string);
         self.wait_for_schema_inner(need_progress)
             .await
-            .map_err(|error| {
-                let error = match &query_id {
-                    Some(id) => error.or_query_id(id),
-                    None => error,
-                };
-                client.sanitize_error(error)
-            })
+            .map_err(|error| Self::statement_error(&client, query_id.as_deref(), error))
     }
 
     async fn wait_for_schema_inner(
@@ -270,13 +281,11 @@ impl Stream for Pages {
         // Every error of a later page belongs to this query, whose ID the
         // first page validated.
         match self.as_mut().poll_pages(cx) {
-            Poll::Ready(Some(Err(error))) => {
-                let error = match self.reported_id() {
-                    Some(id) => error.or_query_id(id),
-                    None => error,
-                };
-                Poll::Ready(Some(Err(self.client.sanitize_error(error))))
-            }
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(Self::statement_error(
+                &self.client,
+                self.reported_id(),
+                error,
+            )))),
             other => other,
         }
     }

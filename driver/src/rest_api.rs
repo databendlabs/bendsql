@@ -25,10 +25,12 @@ use tokio::io::BufReader;
 use tokio_stream::{Stream, StreamExt};
 
 use crate::client::LoadMethod;
-use crate::conn::{version_from_row, ConnectionInfo, IConnection, Reader, VERSION_SQL};
+use crate::conn::{
+    presigned_from_row, version_from_row, ConnectionInfo, IConnection, Reader, VERSION_SQL,
+};
 use databend_client::schema::{Schema, SchemaRef};
-use databend_client::Pages;
 use databend_client::{mask_secrets, APIClient, ResultFormatSettings};
+use databend_client::{Pages, PresignedResponse};
 use databend_driver_core::error::{Error, Result};
 use databend_driver_core::rows::{
     Row, RowIterator, RowStatsIterator, RowWithStats, Rows, ServerStats,
@@ -191,21 +193,15 @@ impl IConnection for RestAPIConnection {
     }
 
     async fn version(&self) -> Result<String> {
-        let pages = self.client.start_query(VERSION_SQL, true, None).await?;
-        let (schema, rows) = RestAPIRows::from_pages(pages).await?;
-        // Name this query, not the connection's latest one, in an error
-        // about the shape of its result.
-        let query_id = rows.query_id.clone();
-        let rows: Vec<Row> = RowStatsIterator::new(Arc::new(schema), Box::pin(rows))
-            .filter_rows()
-            .await?
-            .collect::<Result<Vec<Row>>>()
-            .await?;
-        let row = rows.into_iter().next();
-        version_from_row(row).map_err(|error| match &query_id {
-            Some(id) => error.with_query_id(id),
-            None => error,
-        })
+        let (row, query_id) = self.query_row_with_id(VERSION_SQL).await?;
+        version_from_row(row).map_err(|error| with_query_id(error, query_id))
+    }
+
+    async fn get_presigned_url(&self, operation: &str, stage: &str) -> Result<PresignedResponse> {
+        info!("get presigned url: {} {}", operation, stage);
+        let sql = format!("PRESIGN {operation} {stage}");
+        let (row, query_id) = self.query_row_with_id(&sql).await?;
+        presigned_from_row(operation, row).map_err(|error| with_query_id(error, query_id))
     }
 
     async fn query_iter(&self, sql: &str) -> Result<RowIterator> {
@@ -339,6 +335,20 @@ impl IConnection for RestAPIConnection {
 }
 
 impl<'o> RestAPIConnection {
+    /// The first row of `sql`, with the ID that names this query, not the
+    /// connection's latest one, in an error about the shape of its result.
+    async fn query_row_with_id(&self, sql: &str) -> Result<(Option<Row>, Option<String>)> {
+        let pages = self.client.start_query(sql, true, None).await?;
+        let (schema, rows) = RestAPIRows::from_pages(pages).await?;
+        let query_id = rows.query_id.clone();
+        let rows = RowStatsIterator::new(Arc::new(schema), Box::pin(rows))
+            .filter_rows()
+            .await?
+            .collect::<Result<Vec<Row>>>()
+            .await?;
+        Ok((rows.into_iter().next(), query_id))
+    }
+
     pub async fn try_create(dsn: &str, name: String) -> Result<Self> {
         let client = APIClient::new(dsn, Some(name)).await?;
         Ok(Self { client })
@@ -454,6 +464,13 @@ impl RestAPIRows {
     }
 }
 
+fn with_query_id(error: Error, query_id: Option<String>) -> Error {
+    match query_id {
+        Some(id) => error.with_query_id(&id),
+        None => error,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,12 +514,13 @@ mod tests {
         (port, server)
     }
 
-    #[tokio::test]
-    async fn version_names_its_query_in_a_result_shape_error() {
+    /// A connection to a server that answers every query with `data` in
+    /// two Int32 columns, as the query `server-id`.
+    async fn connect(data: serde_json::Value) -> (RestAPIConnection, tokio::task::JoinHandle<()>) {
         let body = serde_json::json!({
             "id": "server-id",
             "schema": [{"name": "a", "type": "Int32"}, {"name": "b", "type": "Int32"}],
-            "data": [["1", "2"]],
+            "data": data,
             "state": "Succeeded",
             "stats": {
                 "scan_progress": {"rows": 0, "bytes": 0},
@@ -518,9 +536,26 @@ mod tests {
         let conn = RestAPIConnection::try_create(&dsn, "test".to_string())
             .await
             .unwrap();
+        (conn, server)
+    }
+
+    #[tokio::test]
+    async fn result_shape_errors_name_their_query() {
+        let (conn, server) = connect(serde_json::json!([["1", "2"]])).await;
         let err = conn.version().await.unwrap_err();
         assert_eq!(err.sql_state(), "08P01", "{err}");
         assert_eq!(err.query_id(), Some("server-id"), "{err}");
+        for data in [serde_json::json!([]), serde_json::json!([["1", "2"]])] {
+            let (conn, server) = connect(data).await;
+            let err = conn
+                .get_presigned_url("UPLOAD", "@~/f")
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.sql_state(), "08P01", "{err}");
+            assert_eq!(err.query_id(), Some("server-id"), "{err}");
+            server.abort();
+        }
         server.abort();
     }
 }

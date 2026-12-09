@@ -149,6 +149,8 @@ Rust, Python and Node.js.
   server (not five uppercase letters or digits) is ignored. Only the gateway's
   not-forwarded kinds prove `08001`; an `08001` from any other sender
   reports `08007`, since a proxy may answer after forwarding.
+  A connection failure on a later page of an accepted statement also
+  reports `08007`: the statement may still run.
   `is_connect_failed()` and `is_outcome_unknown()` follow the SQLSTATE
   (`08001`, `08007`), so they also cover the gateway's `NoAvailableInstance`
   and `RequestInterrupted` and Databend's `QuerySubmissionOutcomeUnknown`.

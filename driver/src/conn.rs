@@ -107,21 +107,7 @@ pub trait IConnection: Send + Sync {
     async fn get_presigned_url(&self, operation: &str, stage: &str) -> Result<PresignedResponse> {
         info!("get presigned url: {} {}", operation, stage);
         let sql = format!("PRESIGN {operation} {stage}");
-        let row = self
-            .query_row(&sql)
-            .await?
-            .ok_or_else(|| Error::protocol("Empty response from server for presigned request"))?;
-        let (method, headers, url): (String, String, String) =
-            row.try_into().map_err(Error::into_protocol)?;
-        let headers: BTreeMap<String, String> = serde_json::from_str(&headers)
-            .map_err(|e| Error::protocol(format!("invalid headers for presigned request: {e}")))?;
-        let presigned = PresignedResponse {
-            method,
-            headers,
-            url,
-        };
-        presigned.validate_from_server(operation.eq_ignore_ascii_case("UPLOAD"))?;
-        Ok(presigned)
+        presigned_from_row(operation, self.query_row(&sql).await?)
     }
 
     async fn upload_to_stage(&self, stage: &str, data: Reader, size: u64) -> Result<()>;
@@ -402,4 +388,21 @@ pub(crate) fn version_from_row(row: Option<Row>) -> Result<String> {
         }
         None => Ok(String::new()),
     }
+}
+
+/// The presigned request in the result of `PRESIGN <operation> <stage>`.
+pub(crate) fn presigned_from_row(operation: &str, row: Option<Row>) -> Result<PresignedResponse> {
+    let row =
+        row.ok_or_else(|| Error::protocol("Empty response from server for presigned request"))?;
+    let (method, headers, url): (String, String, String) =
+        row.try_into().map_err(Error::into_protocol)?;
+    let headers: BTreeMap<String, String> = serde_json::from_str(&headers)
+        .map_err(|e| Error::protocol(format!("invalid headers for presigned request: {e}")))?;
+    let presigned = PresignedResponse {
+        method,
+        headers,
+        url,
+    };
+    presigned.validate_from_server(operation.eq_ignore_ascii_case("UPLOAD"))?;
+    Ok(presigned)
 }
