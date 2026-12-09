@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, ErrorKind, RequestKind, Result};
 use crate::error_code::ErrorCode;
 use crate::session::SessionState;
 use semver::Version;
@@ -66,7 +66,9 @@ pub(crate) fn decode_login_version(body: &[u8]) -> Result<Version> {
         ))
     })?;
     match response {
-        LoginResponse::Err { error } => Err(ErrorKind::AuthFailure(error).into()),
+        LoginResponse::Err { error } => {
+            Err(Error::from(ErrorKind::QueryFailed(error)).with_request_kind(RequestKind::Login))
+        }
         LoginResponse::Ok { version } => version
             .parse()
             .map_err(|_| Error::protocol("invalid server version in login response".into())),
@@ -97,7 +99,7 @@ mod test {
     fn login_decode_preserves_structured_auth_errors() {
         let result = decode_login_version(br#"{"error":{"code":3900,"message":"unauthorized"}}"#);
         assert!(
-            matches!(result.as_ref().map_err(Error::kind), Err(ErrorKind::AuthFailure(error)) if error.code == 3900 && error.message == "unauthorized")
+            matches!(result.as_ref().map_err(Error::kind), Err(ErrorKind::QueryFailed(error)) if error.code == Some(3900) && error.message == "unauthorized")
         );
     }
 

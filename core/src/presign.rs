@@ -135,7 +135,7 @@ pub async fn presign_upload_to_stage(
     let body = resp.bytes().await.map_err(Error::from_body)?;
     match status {
         StatusCode::OK => Ok(()),
-        _ => Err(Error::response_error(status, &body)),
+        _ => Err(Error::http_status(status, &body)),
     }
 }
 
@@ -178,7 +178,7 @@ pub async fn presign_download_from_stage(
                 .map_err(|e| Error::file_io("read file metadata for", local_path, e))?;
             Ok(metadata.len())
         }
-        _ => Err(Error::response_error(status, b"")),
+        _ => Err(Error::http_status(status, b"")),
     }
 }
 
@@ -235,10 +235,7 @@ mod tests {
     async fn upload_is_safe_to_retry_only_if_never_sent() {
         let closed = closed_port().await;
         let err = upload(format!("http://127.0.0.1:{closed}/key")).await;
-        assert!(
-            matches!(err.kind(), crate::ErrorKind::ConnectFailed { .. }),
-            "{err:?}"
-        );
+        assert!(err.is_connect_failed(), "{err:?}");
 
         // The first hop receives the whole PUT, then redirects to a closed
         // port or to an unsupported scheme.
@@ -247,10 +244,7 @@ mod tests {
             "ftp://127.0.0.1/key".to_string(),
         ] {
             let err = upload_redirected_to(location).await;
-            assert!(
-                matches!(err.kind(), crate::ErrorKind::OutcomeUnknown { .. }),
-                "{err:?}"
-            );
+            assert!(err.is_outcome_unknown(), "{err:?}");
         }
     }
 

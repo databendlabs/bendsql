@@ -59,7 +59,7 @@ fn not_found_reply() -> MockReply {
 
 fn query_failed_code(error: &Error) -> Option<u16> {
     match error.kind() {
-        ErrorKind::QueryFailed(code) => Some(code.code),
+        ErrorKind::QueryFailed(code) => code.code,
         _ => None,
     }
 }
@@ -395,9 +395,9 @@ fn only_query_not_found_404s_are_recognized() {
     let query_body = r#"{"error":{"code":404,"message":"Query ID q not found on node n1"}}"#;
     for (error, expected) in [
         // Native /kill keeps the raw body.
-        (Error::response_error(StatusCode::NOT_FOUND, query_body.as_bytes()), true),
+        (Error::http_status(StatusCode::NOT_FOUND, query_body.as_bytes()), true),
         (
-            Error::response_error(StatusCode::NOT_FOUND, br#"{"error":"QueryNotFound"}"#),
+            Error::http_status(StatusCode::NOT_FOUND, br#"{"error":"QueryNotFound"}"#),
             true,
         ),
         (
@@ -406,19 +406,27 @@ fn only_query_not_found_404s_are_recognized() {
                 .with_request_kind(RequestKind::QueryKill),
             true,
         ),
-        (ErrorKind::QueryNotFound("q".into()).into(), true),
+        // Any 404 on a page.
+        (
+            Error::http_status(
+                StatusCode::NOT_FOUND,
+                br#"{"error":{"code":404,"message":"expired"}}"#,
+            )
+            .with_request_kind(RequestKind::QueryPage),
+            true,
+        ),
         // Routing errors and anything not about the query must surface.
         (
-            Error::response_error(
+            Error::http_status(
                 StatusCode::NOT_FOUND,
                 br#"{"error":{"code":404,"message":"Routing error: query q should be on server n2"}}"#,
             ),
             false,
         ),
-        (Error::response_error(StatusCode::NOT_FOUND, b"Not Found"), false),
-        (Error::response_error(StatusCode::BAD_REQUEST, query_body.as_bytes()), false),
+        (Error::http_status(StatusCode::NOT_FOUND, b"Not Found"), false),
+        (Error::http_status(StatusCode::BAD_REQUEST, query_body.as_bytes()), false),
     ] {
-        assert_eq!(is_query_not_found(&error), expected, "{error:?}");
+        assert_eq!(error.is_query_not_found(), expected, "{error:?}");
     }
 }
 
@@ -662,7 +670,7 @@ async fn kill_reports_not_found_when_the_query_finishes_while_retrying() {
         .await
         .unwrap()
         .unwrap();
-    assert!(result.is_err_and(|e| is_query_not_found(&e)));
+    assert!(result.is_err_and(|e| e.is_query_not_found()));
 }
 
 #[tokio::test]
@@ -687,7 +695,7 @@ async fn kill_gives_up_after_the_registration_wait_for_a_dropped_submission() {
     let start = Instant::now();
     let result = client.kill_query(&sent_id).await;
     let elapsed = start.elapsed();
-    assert!(result.is_err_and(|e| is_query_not_found(&e)));
+    assert!(result.is_err_and(|e| e.is_query_not_found()));
     assert!(elapsed >= KILL_REGISTRATION_SLACK - Duration::from_millis(100));
     assert!(
         elapsed < KILL_REGISTRATION_SLACK + Duration::from_secs(2),

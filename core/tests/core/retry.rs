@@ -593,7 +593,7 @@ async fn native_login_ignores_session_tokens_and_does_not_refresh_on_401() {
         assert_eq!(result.data, vec![vec![Some("1".to_string())]]);
         let result = client.query_all("SELECT 1", None).await;
         assert!(
-            matches!(result.as_ref().map_err(Error::kind), Err(ErrorKind::AuthFailure(error)) if error.code == 5101)
+            matches!(&result, Err(error) if error.code() == Some(5101) && error.sql_state() == "28000")
         );
 
         client.close().await;
@@ -753,10 +753,8 @@ async fn retry_401_auth_reload_stops_at_max_retries() {
         Err(err) => err,
     };
 
-    match err.kind() {
-        ErrorKind::AuthFailure(ec) => assert_eq!(ec.code, 3900),
-        _ => panic!("expected AuthFailure, got {err}"),
-    }
+    assert_eq!(err.code(), Some(3900), "{err}");
+    assert_eq!(err.sql_state(), "28000", "{err}");
     assert_eq!(requests.lock().unwrap().len(), retry_count as usize);
 
     server.abort();
@@ -783,14 +781,12 @@ async fn start_query_404_keeps_logic_error() {
         Ok(_) => panic!("expected logic error"),
         Err(err) => err,
     };
-    match err.kind() {
-        ErrorKind::Logic(status, ec) => {
-            assert_eq!(*status, reqwest::StatusCode::NOT_FOUND);
-            assert_eq!(ec.code, 2001);
-            assert_eq!(ec.message, "route /v1/query not found");
-        }
-        _ => panic!("expected Logic(404), got {err}"),
-    }
+    assert_eq!(err.status_code(), Some(reqwest::StatusCode::NOT_FOUND));
+    assert_eq!(err.code(), Some(2001), "{err}");
+    assert_eq!(
+        err.server_error().map(|ec| ec.message.as_str()),
+        Some("route /v1/query not found")
+    );
 
     server.abort();
 }
@@ -826,10 +822,8 @@ async fn query_page_404_maps_to_query_not_found() {
         Ok(_) => panic!("expected QueryNotFound"),
         Err(err) => err,
     };
-    match err.kind() {
-        ErrorKind::QueryNotFound(msg) => assert_eq!(msg, "query no longer exists"),
-        _ => panic!("expected QueryNotFound, got {err}"),
-    }
+    assert_eq!(err.sql_state(), "55000", "{err}");
+    assert!(err.to_string().contains("query no longer exists"), "{err}");
 
     server.abort();
 }

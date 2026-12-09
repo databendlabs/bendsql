@@ -19,7 +19,6 @@ use crate::auth::{
 use crate::capability::Capability;
 use crate::client_mgr::{GLOBAL_CLIENT_MANAGER, GLOBAL_RUNTIME};
 use crate::cloud_api::{is_cloud_webapi_host, CloudApiAuth, DEFAULT_CLOUD_WEBAPI_HOST};
-use crate::error_code::ResponseWithErrorCode;
 use crate::login::{decode_login_version, LoginRequest};
 use crate::presign::{presign_upload_to_stage, PresignMode, PresignedResponse, Reader};
 use crate::response::LoadResponse;
@@ -69,6 +68,7 @@ const HEADER_TENANT: &str = "X-DATABEND-TENANT";
 const HEADER_STICKY_NODE: &str = "X-DATABEND-STICKY-NODE";
 const HEADER_STAGE_NAME: &str = "X-DATABEND-STAGE-NAME";
 const HEADER_ROUTE_HINT: &str = "X-DATABEND-ROUTE-HINT";
+const HEADER_QUERY_SOURCE: &str = "X-DATABEND-QUERY-SOURCE";
 const TXN_STATE_ACTIVE: &str = "Active";
 const HEADER_SQL: &str = "X-DATABEND-SQL";
 const HEADER_QUERY_CONTEXT: &str = "X-DATABEND-QUERY-CONTEXT";
@@ -255,11 +255,7 @@ impl PasswordChange {
             self.may_have_reached_server = false;
         }
         if self.may_have_reached_server {
-            ErrorKind::OutcomeUnknown {
-                message: format!("{PASSWORD_CHANGE_UNKNOWN}: {error}"),
-                source: Some(Box::new(error)),
-            }
-            .into()
+            error.with_unknown_outcome(PASSWORD_CHANGE_UNKNOWN)
         } else {
             error
         }
@@ -414,16 +410,12 @@ impl APIClient {
 
     fn status_body_to_error(&self, status: StatusCode, body: &[u8]) -> Error {
         if self.transport.is_org_not_found(status, body) {
-            return ErrorKind::Response { status, msg: "Organization ID does not exist or has been changed; check org in your DSN or --org <ORG>".into() }.into();
+            return Error::http_status_message(
+                status,
+                "Organization ID does not exist or has been changed; check org in your DSN or --org <ORG>".into(),
+            );
         }
-        let error = match serde_json::from_slice::<ResponseWithErrorCode>(body) {
-            Ok(resp) if status == StatusCode::UNAUTHORIZED => {
-                ErrorKind::AuthFailure(resp.error).into()
-            }
-            Ok(resp) => ErrorKind::Logic(status, resp.error).into(),
-            Err(_) => Error::response_error(status, body),
-        };
-        self.auth.sanitize_error(error)
+        self.auth.sanitize_error(Error::http_status(status, body))
     }
 
     fn decode_response<'a, T: Deserialize<'a>>(&self, body: &'a [u8]) -> Result<T> {
@@ -1097,14 +1089,12 @@ impl APIClient {
         let status = response.status;
         if status != StatusCode::OK {
             let error = self.status_body_to_error(status, &response.body);
-            if !is_first {
-                if let ErrorKind::Logic(code, ec) = error.kind() {
-                    if *code == StatusCode::NOT_FOUND {
-                        return Err(ErrorKind::QueryNotFound(ec.message.clone()).into());
-                    }
-                }
-            }
-            return Err(error);
+            // A 404 on a page means the query is gone; see `is_query_not_found`.
+            return Err(if is_first {
+                error
+            } else {
+                error.with_request_kind(RequestKind::QueryPage)
+            });
         }
         let is_arrow_data = Self::is_arrow_data(&response.headers);
         if is_first {
@@ -1112,6 +1102,7 @@ impl APIClient {
                 self.route_hint.set(route_hint.to_str().unwrap_or_default());
             }
         }
+        let from_gateway = is_gateway_response(&response.headers);
         let body = response.body;
         let mut reader = None;
         // Decode the response header first: it carries the server-side ID,
@@ -1191,9 +1182,9 @@ impl APIClient {
         self.handle_session(&resp.session).await;
         // A definitive SQL error wins over a malformed routing field.
         if let Some(err) = &resp.error {
-            let error = self
-                .auth
-                .sanitize_error(ErrorKind::QueryFailed(err.clone()).into());
+            let error = self.auth.sanitize_error(
+                ErrorKind::QueryFailed(err.clone().with_origin(from_gateway)).into(),
+            );
             return Err(if id_valid {
                 error.with_query_id(resp.id.clone())
             } else {
@@ -1378,7 +1369,7 @@ impl APIClient {
                 .end_query(query_id, true, target.node_id.as_deref())
                 .await;
             let error = match result {
-                Err(e) if target.retry_not_found && is_query_not_found(&e) => e,
+                Err(e) if target.retry_not_found && e.is_query_not_found() => e,
                 result => return result,
             };
             let now = Instant::now();
@@ -1481,9 +1472,12 @@ impl APIClient {
         if response.status != StatusCode::OK {
             return Err(self.status_body_to_error(response.status, &response.body));
         }
+        let from_gateway = is_gateway_response(&response.headers);
         let resp: QueryResponse = self.decode_response(&response.body)?;
         if let Some(err) = resp.error {
-            return Err(self.auth.sanitize_error(ErrorKind::QueryFailed(err).into()));
+            return Err(self
+                .auth
+                .sanitize_error(ErrorKind::QueryFailed(err.with_origin(from_gateway)).into()));
         }
         // The detached session is never applied, and a terminal response
         // needs no paging or cleanup. Check only what later requests send back.
@@ -1554,7 +1548,7 @@ impl APIClient {
         if resp.status() != 200 {
             return Err(self
                 .auth
-                .sanitize_error(Error::response_error(
+                .sanitize_error(Error::http_status(
                     resp.status(),
                     &resp.bytes().await.map_err(Error::from_body)?,
                 ))
@@ -1754,12 +1748,11 @@ impl APIClient {
         check_redirect(&resp)?;
         let status = resp.status();
         if status != 200 {
-            return Err(Error::response_error(
-                status,
-                &resp.bytes().await.map_err(Error::from_body)?,
-            )
-            .with_request_kind(RequestKind::UploadToStage)
-            .with_query_id(query_id));
+            return Err(
+                Error::http_status(status, &resp.bytes().await.map_err(Error::from_body)?)
+                    .with_request_kind(RequestKind::UploadToStage)
+                    .with_query_id(query_id),
+            );
         }
         Ok(())
     }
@@ -1834,12 +1827,11 @@ impl APIClient {
             }
         };
         if status != 200 {
-            return Err(Error::response_error(
-                status,
-                &resp.bytes().await.map_err(Error::from_body)?,
-            )
-            .with_request_kind(RequestKind::StreamingLoad)
-            .with_query_id(query_id));
+            return Err(
+                Error::http_status(status, &resp.bytes().await.map_err(Error::from_body)?)
+                    .with_request_kind(RequestKind::StreamingLoad)
+                    .with_query_id(query_id),
+            );
         }
         // A failed body read means the outcome is unknown; an undecodable
         // body is a protocol error. The message leaves out the body.
@@ -2321,40 +2313,12 @@ impl APIClient {
 #[cfg(test)]
 mod tracking_tests;
 
-/// Whether a query endpoint reported that the query ID is unknown, as opposed
-/// to any other 404 (e.g. Cloud `OrgNotFound`), which must reach the caller.
-fn is_query_not_found(error: &Error) -> bool {
-    match error.kind() {
-        ErrorKind::QueryNotFound(_) => true,
-        ErrorKind::Logic(status, code) => {
-            *status == StatusCode::NOT_FOUND && is_query_not_found_message(&code.message)
-        }
-        // Native /kill errors keep the raw body.
-        ErrorKind::Response { status, msg } => {
-            *status == StatusCode::NOT_FOUND && is_query_not_found_body(msg)
-        }
-        _ => false,
-    }
-}
-
-/// The server answers `Query ID <id> not found on node <node>`.
-fn is_query_not_found_message(message: &str) -> bool {
-    message.starts_with("Query ID ") && message.contains(" not found")
-}
-
-fn is_query_not_found_body(body: &str) -> bool {
-    match serde_json::from_str::<Value>(body) {
-        Ok(value) => match value.get("error") {
-            Some(Value::Object(error)) => error
-                .get("message")
-                .and_then(Value::as_str)
-                .is_some_and(is_query_not_found_message),
-            // Gateway form.
-            Some(Value::String(error)) => error == "QueryNotFound",
-            _ => false,
-        },
-        Err(_) => false,
-    }
+/// The Cloud gateway answered management SQL itself: its error codes are not
+/// Databend codes.
+fn is_gateway_response(headers: &HeaderMap) -> bool {
+    headers
+        .get(HEADER_QUERY_SOURCE)
+        .is_some_and(|source| source.as_bytes().eq_ignore_ascii_case(b"gateway"))
 }
 
 /// Quote a value as a Databend string literal. Databend treats backslash as an
@@ -2411,19 +2375,14 @@ fn redirect_error(url: &Url, status: StatusCode, headers: &HeaderMap) -> Option<
                     .to_string(),
             )
         }
-        Some(target) => ErrorKind::Response {
+        Some(target) => Error::http_status_message(
             status,
-            msg: format!(
-                " redirect to {} is not followed",
+            format!(
+                "redirect to {} is not followed",
                 target.origin().ascii_serialization()
             ),
-        }
-        .into(),
-        None => ErrorKind::Response {
-            status,
-            msg: " redirect is not followed".to_string(),
-        }
-        .into(),
+        ),
+        None => Error::http_status_message(status, "redirect is not followed".to_string()),
     })
 }
 

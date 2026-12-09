@@ -54,33 +54,35 @@ looks like a broken server response.
 - An invalid DSN, DSN option value (for example `wait_time_secs=abc`),
   unsupported scheme, local file URL or file pattern is now `BadArgument`
   instead of `Decode` or `Parsing`.
-- `databend_client::Error::Request(String)` is split by whether the request
-  may have reached the server:
-  - `ConnectFailed { message, source }`: the connection could not be
+- `databend_client::Error::Request(String)` is replaced by
+  `ErrorKind::Request(RequestError)`, which keeps the `reqwest` error; both
+  `databend_client::Error` and `databend_driver::Error` return it from
+  `std::error::Error::source()`. Whether the request may have reached the
+  server decides the rest:
+  - `is_connect_failed()`, SQLSTATE `08001`: the connection could not be
     established (DNS, TCP, TLS handshake or connect timeout), and no earlier
     attempt of the same request was sent. Safe to retry.
-  - `OutcomeUnknown { message, source }`: a timeout, dropped connection or
+  - `is_outcome_unknown()`, SQLSTATE `08007`: a timeout, dropped connection or
     failed body read after the request may have been sent. Whether a retry is
     safe depends on the request kind; a lost password change is reported
-    here too.
+    this way too.
 
-  Messages start with `ConnectFailed:` or `OutcomeUnknown:`. `source` keeps the
-  underlying error, and both `databend_client::Error` and
-  `databend_driver::Error` return it from `std::error::Error::source()`.
-- A `reqwest::Error` raised while building a request or the HTTP client, an
-  invalid header value, or an unreadable or invalid `tls_ca_file` is now
-  `BadArgument` instead of `Request` or `IO`.
+  Messages start with `ConnectFailed:` or `OutcomeUnknown:`.
+- An invalid header value or an unreadable or invalid `tls_ca_file` is now
+  `BadArgument` instead of `Request` or `IO`. A `reqwest::Error` raised while
+  building a request or the HTTP client is a `Request` error with SQLSTATE
+  `22023`.
 - A non-200 response from the object store during a presigned upload or
-  download is now `Response { status, .. }` instead of `IO`.
+  download is now `HttpStatus { status, .. }` instead of `IO`.
 - The native HTTP client no longer follows redirects, matching Cloud WebAPI.
   A followed redirect could hide that the first hop already received the
   request, so a later connect failure was not safe to retry. A redirect from
   `http` to `https` on the same host is reported as `BadArgument` with a hint
-  to connect with TLS; other redirects are `Response` errors that name the
+  to connect with TLS; other redirects are `HttpStatus` errors that name the
   target origin.
 - Presigned uploads and downloads still follow object store redirects; a
   connect failure or an unsupported redirect target after a followed redirect
-  is `OutcomeUnknown`, not `ConnectFailed` or `BadArgument`. Downloads keep a
+  has an unknown outcome (`08007`), not a connect failure or `BadArgument`. Downloads keep a
   presigned `Content-Length` header; uploads still replace it with the actual
   size.
 - Query response fields that are sent back on later requests (`id`,
@@ -97,8 +99,6 @@ looks like a broken server response.
   query, does not lift this. Logout is still sent, without the sticky node. Invalid values passed directly to `query_page`,
   `presign_upload_to_stage` or `presign_download_from_stage` are
   `BadArgument`.
-- `databend_client::Error::innermost()` returns the error without its
-  `WithContext` wrappers, so callers can match on the variant.
 - Converting a row into a caller-provided type with `TryFrom<Row>` now fails
   with `Convert` instead of `Parsing`. The result decoders (JSON and Arrow)
   no longer return `Convert` or `IO` for malformed server values, including
@@ -121,14 +121,25 @@ Rust, Python and Node.js.
 - SQLSTATE comes from the server (`sql_state` in the error, sent since
   databendlabs/databend#21349). For older servers it is mapped from the error
   code with the server's table; unknown codes map to `XX000`, except
-  login failures, which map to `28000`. Errors raised
-  by the client use `22023` (invalid argument), `08001` (connection not
+  login failures, which map to `28000`, and a 404 for a query that no longer
+  exists, which maps to `55000`. Databend reports HTTP errors outside a query
+  with the HTTP status in `code`; `code()` returns `None` for those. Errors
+  of the Databend Cloud gateway map by their `kind` (for example
+  `NoAvailableInstance` is `08001`, `RequestInterrupted` `08007` and
+  `WarehouseNotFound` `42704`), and the codes of its management SQL, which
+  are not Databend codes, are not mapped. Errors raised by the client use `22023` (invalid argument), `08001` (connection not
   established), `08007` (outcome unknown), `08P01` (protocol), `58030` (I/O),
   `22000` (conversion), `55000` (query no longer exists), `28000` (HTTP 401
   or 403) and `58000` (other HTTP errors).
 - `databend_client::Error` is now a struct. Match on `error.kind()` with
   `databend_client::ErrorKind` instead of matching `Error` variants or peeling
-  off context. Read request metadata with `request_kind()`, `query_id()` and
+  off context. `ErrorKind` says where the failure happened: `BadArgument` and
+  `IO` (local), `Request` (sending or reading), `Protocol` (an
+  undecodable response), `HttpStatus { status, error, body }` (a non-2xx
+  response, replacing `Logic`, `Response`, `AuthFailure` and `QueryNotFound`)
+  and `QueryFailed` (a 2xx response that reports an error).
+  `databend_client::ErrorCode` has an optional `code`, the gateway's `kind`,
+  and `origin` (`ErrorOrigin::Databend` or `Gateway`). Read request metadata with `request_kind()`, `query_id()` and
   `retry_times()`. Server errors expose `code()`, `sql_state()` and
   `server_error()`. A SQL error now carries the query ID, so its message
   includes `query_id=...`. `std::io::Error` no longer converts implicitly to

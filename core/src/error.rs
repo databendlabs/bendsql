@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::error_code::ErrorCode;
+use crate::error_code::{ErrorCode, ErrorOrigin, ResponseWithErrorCode};
 use crate::sql_state;
 use reqwest::StatusCode;
 use std::error::Error as StdError;
@@ -116,69 +116,70 @@ struct ErrorData {
     request_kind: Option<RequestKind>,
     query_id: Option<String>,
     retry_times: Option<u32>,
+    /// The request may have reached the server and taken effect: the error
+    /// does not tell whether it did.
+    maybe_sent: bool,
+    /// Why the outcome is unknown, shown before the error.
+    unknown_outcome: Option<&'static str>,
 }
 
-/// The underlying failure, independent of any request metadata.
+/// Where the failure happened.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ErrorKind {
-    /// errors detected before sending request.
-    /// e.g. invalid DSN, header value, stage name.
+    /// A value the caller supplied is invalid, detected before sending: a
+    /// DSN, option, header value or stage name, or an unsupported operation.
     BadArgument(String),
-    /// Local I/O or credential preparation failed. HTTP transport errors,
-    /// including requests to presigned URLs, use separate variants.
+    /// Local I/O or credential preparation failed.
     IO {
         message: String,
         source: Option<std::io::Error>,
     },
-
-    /// The connection could not be established (DNS, TCP, TLS handshake or
-    /// connect timeout), so the request never reached the server and can be
-    /// retried safely. `source` keeps the underlying error for
-    /// `Error::source()`; the message already includes the source chain.
-    ConnectFailed {
-        message: String,
-        source: Option<Box<dyn std::error::Error + Send + Sync>>,
-    },
-
-    /// The request may have reached the server, but no complete response
-    /// arrived: a timeout, a dropped connection or a failed body read. The
-    /// server may or may not have processed it; whether a retry is safe
-    /// depends on the kind of request.
-    OutcomeUnknown {
-        message: String,
-        source: Option<Box<dyn std::error::Error + Send + Sync>>,
-    },
-
-    /// The server sent data the client cannot understand: an invalid JSON or
-    /// Arrow body, an unknown type, or a missing or malformed protocol header.
-    /// This points to a bug or a client/server version mismatch, not to bad
-    /// user input.
+    /// Sending the request or reading its response failed. Use
+    /// [`Error::sql_state`], [`Error::is_connect_failed`] and
+    /// [`Error::is_outcome_unknown`] to tell the cases apart.
+    Request(RequestError),
+    /// A response arrived, but the client cannot understand it: an invalid
+    /// JSON or Arrow body, an unknown type, or a missing or malformed
+    /// protocol header. This points to a bug or a version mismatch.
     Protocol(String),
-
-    /// http handler return 200, but query failed (.error != null)
-    QueryFailed(ErrorCode),
-
-    /// http handler return non-200, with JSON body of type QueryError.
-    Logic(StatusCode, ErrorCode),
-
-    /// other non-200 response
-    Response {
+    /// A non-2xx response. `error` is set when the body is an error from
+    /// Databend or the Cloud gateway; `body` is the raw body either way.
+    HttpStatus {
         status: StatusCode,
-        msg: String,
+        error: Option<ErrorCode>,
+        body: String,
     },
+    /// A 2xx response whose body reports an error, such as a failed query.
+    QueryFailed(ErrorCode),
+}
 
-    /// the following are more detail type of Logic
-    ///
-    /// possible reasons:
-    ///  - expired: if you have not polled the next_page_uri for too long, the session will be expired, you'll get a 404
-    ///    on accessing this next page uri.
-    ///  - routed to another server
-    ///  - server restarted
-    ///
-    /// TODO: try to distinguish them
-    QueryNotFound(String),
-    AuthFailure(ErrorCode),
+/// A failure of the HTTP client, from `reqwest`.
+#[derive(Debug)]
+pub struct RequestError(reqwest::Error);
+
+impl RequestError {
+    /// The connection could not be established: DNS, TCP, TLS handshake or
+    /// connect timeout.
+    pub fn is_connect(&self) -> bool {
+        self.0.is_connect()
+    }
+
+    /// The request timed out.
+    pub fn is_timeout(&self) -> bool {
+        self.0.is_timeout()
+    }
+
+    /// The request could not be built from the values supplied.
+    pub fn is_builder(&self) -> bool {
+        self.0.is_builder()
+    }
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&describe_reqwest_error(&self.0))
+    }
 }
 
 impl From<ErrorKind> for Error {
@@ -188,6 +189,8 @@ impl From<ErrorKind> for Error {
             request_kind: None,
             query_id: None,
             retry_times: None,
+            maybe_sent: false,
+            unknown_outcome: None,
         }))
     }
 }
@@ -217,10 +220,26 @@ impl Error {
         ErrorKind::Protocol(message).into()
     }
 
-    pub fn response_error(status: StatusCode, body: &[u8]) -> Self {
-        ErrorKind::Response {
+    /// A non-2xx response. A body with a Databend or gateway error is
+    /// decoded; a gateway error is recognized by its `kind`.
+    pub fn http_status(status: StatusCode, body: &[u8]) -> Self {
+        let error = serde_json::from_slice::<ResponseWithErrorCode>(body)
+            .ok()
+            .map(|resp| resp.error.with_origin(false));
+        ErrorKind::HttpStatus {
             status,
-            msg: String::from_utf8_lossy(body).to_string(),
+            error,
+            body: String::from_utf8_lossy(body).to_string(),
+        }
+        .into()
+    }
+
+    /// A non-2xx response described by the client instead of its body.
+    pub(crate) fn http_status_message(status: StatusCode, message: String) -> Self {
+        ErrorKind::HttpStatus {
+            status,
+            error: None,
+            body: message,
         }
         .into()
     }
@@ -241,7 +260,14 @@ impl Error {
         self
     }
 
-    /// The failure category, without request metadata.
+    /// Mark that the request may have taken effect although it failed.
+    pub(crate) fn with_unknown_outcome(mut self, reason: &'static str) -> Self {
+        self.0.maybe_sent = true;
+        self.0.unknown_outcome = Some(reason);
+        self
+    }
+
+    /// Where the failure happened, without request metadata.
     pub fn kind(&self) -> &ErrorKind {
         &self.0.kind
     }
@@ -260,66 +286,137 @@ impl Error {
         self.0.retry_times
     }
 
-    /// The Databend error code, for errors the server reported.
-    pub fn code(&self) -> Option<u16> {
-        self.server_error().map(|ec| ec.code)
-    }
-
-    /// The SQLSTATE of this error. Server errors use the one the server
-    /// sent, or the one of their code for older servers. Errors raised by
-    /// the client use the constants in [`crate::sql_state`].
-    pub fn sql_state(&self) -> &str {
-        if let Some(ec) = self.server_error() {
-            let state = ec.sql_state();
-            // Some login failures use codes outside the server's table.
-            if state == sql_state::INTERNAL_ERROR
-                && ec.sql_state.is_none()
-                && matches!(self.kind(), ErrorKind::AuthFailure(_))
-            {
-                return sql_state::INVALID_AUTHORIZATION;
-            }
-            return state;
-        }
-        match self.kind() {
-            ErrorKind::BadArgument(_) => sql_state::INVALID_PARAMETER_VALUE,
-            ErrorKind::IO { .. } => sql_state::IO_ERROR,
-            ErrorKind::ConnectFailed { .. } => sql_state::CONNECTION_NOT_ESTABLISHED,
-            ErrorKind::OutcomeUnknown { .. } => sql_state::OUTCOME_UNKNOWN,
-            ErrorKind::Protocol(_) => sql_state::PROTOCOL_VIOLATION,
-            ErrorKind::QueryNotFound(_) => sql_state::OBJECT_NOT_IN_PREREQUISITE_STATE,
-            ErrorKind::Response { status, .. }
-                if *status == StatusCode::UNAUTHORIZED || *status == StatusCode::FORBIDDEN =>
-            {
-                sql_state::INVALID_AUTHORIZATION
-            }
-            ErrorKind::Response { .. } => sql_state::SYSTEM_ERROR,
-            ErrorKind::QueryFailed(_) | ErrorKind::Logic(..) | ErrorKind::AuthFailure(_) => {
-                sql_state::INTERNAL_ERROR
-            }
-        }
-    }
-
     /// The ID of the query the error belongs to, if known.
     pub fn query_id(&self) -> Option<&str> {
         self.0.query_id.as_deref()
     }
 
-    /// The error the server reported, with its code and message.
+    /// The connection could not be established, so the request never
+    /// reached the server and can be retried safely.
+    pub fn is_connect_failed(&self) -> bool {
+        !self.0.maybe_sent && matches!(self.kind(), ErrorKind::Request(e) if e.is_connect())
+    }
+
+    /// The request may have reached the server, but no complete answer
+    /// arrived: whether it took effect is unknown.
+    pub fn is_outcome_unknown(&self) -> bool {
+        self.0.maybe_sent
+    }
+
+    /// The error reported in the response body, by Databend or the gateway.
     pub fn server_error(&self) -> Option<&ErrorCode> {
         match self.kind() {
-            ErrorKind::QueryFailed(ec) | ErrorKind::Logic(_, ec) | ErrorKind::AuthFailure(ec) => {
-                Some(ec)
-            }
+            ErrorKind::QueryFailed(ec)
+            | ErrorKind::HttpStatus {
+                error: Some(ec), ..
+            } => Some(ec),
             _ => None,
         }
     }
 
+    /// The Databend error code. `None` for gateway errors, whose codes are
+    /// numbered separately, and for the HTTP status that Databend reports
+    /// in the `code` field of errors outside a query.
+    pub fn code(&self) -> Option<u16> {
+        let ec = self.server_error()?;
+        if ec.origin != ErrorOrigin::Databend || self.code_is_http_status(ec) {
+            return None;
+        }
+        ec.code
+    }
+
+    fn code_is_http_status(&self, ec: &ErrorCode) -> bool {
+        matches!(self.kind(), ErrorKind::HttpStatus { status, .. }
+            if ec.sql_state.is_none() && ec.code == Some(status.as_u16()))
+    }
+
     pub fn status_code(&self) -> Option<StatusCode> {
         match self.kind() {
-            ErrorKind::Logic(status, ..) | ErrorKind::Response { status, .. } => Some(*status),
+            ErrorKind::HttpStatus { status, .. } => Some(*status),
             _ => None,
         }
     }
+
+    /// A query endpoint reported that the query ID is unknown: it expired,
+    /// the request reached another node, or the server restarted.
+    pub(crate) fn is_query_not_found(&self) -> bool {
+        let ErrorKind::HttpStatus {
+            status: StatusCode::NOT_FOUND,
+            error,
+            body,
+        } = self.kind()
+        else {
+            return false;
+        };
+        match error {
+            Some(ec) if ec.origin == ErrorOrigin::Databend => {
+                matches!(self.request_kind(), Some(RequestKind::QueryPage))
+                    || is_query_not_found_message(&ec.message)
+            }
+            Some(_) => false,
+            // Native Cloud `/kill` answers `{"error":"QueryNotFound"}`.
+            None => serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| {
+                v.get("error").and_then(serde_json::Value::as_str) == Some("QueryNotFound")
+            }),
+        }
+    }
+
+    /// The SQLSTATE of this error. Server errors use the one the server
+    /// sent, or the one of their code or gateway kind. Other errors use the
+    /// constants in [`crate::sql_state`].
+    pub fn sql_state(&self) -> &str {
+        if self.is_outcome_unknown() {
+            return sql_state::OUTCOME_UNKNOWN;
+        }
+        let status = self.status_code();
+        match self.kind() {
+            ErrorKind::BadArgument(_) => sql_state::INVALID_PARAMETER_VALUE,
+            ErrorKind::IO { .. } => sql_state::IO_ERROR,
+            ErrorKind::Request(e) if e.is_connect() => sql_state::CONNECTION_NOT_ESTABLISHED,
+            ErrorKind::Request(e) if e.is_builder() => sql_state::INVALID_PARAMETER_VALUE,
+            ErrorKind::Request(_) => sql_state::OUTCOME_UNKNOWN,
+            ErrorKind::Protocol(_) => sql_state::PROTOCOL_VIOLATION,
+            ErrorKind::QueryFailed(_) | ErrorKind::HttpStatus { .. } => {
+                let ec = self.server_error();
+                if let Some(state) = ec.and_then(|ec| ec.sql_state.as_deref()) {
+                    if state.len() == 5 {
+                        return state;
+                    }
+                }
+                if self.is_query_not_found() {
+                    return sql_state::OBJECT_NOT_IN_PREREQUISITE_STATE;
+                }
+                if let Some(state) = ec
+                    .filter(|ec| !self.code_is_http_status(ec))
+                    .and_then(ErrorCode::sql_state)
+                {
+                    return state;
+                }
+                // Some login failures use codes outside the server's table:
+                // a 401 or 403, or the error in a login response.
+                let login_rejected = matches!(self.kind(), ErrorKind::QueryFailed(_))
+                    && matches!(self.request_kind(), Some(RequestKind::Login));
+                if login_rejected
+                    || matches!(
+                        status,
+                        Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                    )
+                {
+                    return sql_state::INVALID_AUTHORIZATION;
+                }
+                if ec.is_some() {
+                    sql_state::INTERNAL_ERROR
+                } else {
+                    sql_state::SYSTEM_ERROR
+                }
+            }
+        }
+    }
+}
+
+/// The server answers `Query ID <id> not found on node <node>`.
+fn is_query_not_found_message(message: &str) -> bool {
+    message.starts_with("Query ID ") && message.contains(" not found")
 }
 
 impl std::fmt::Display for Error {
@@ -340,17 +437,33 @@ impl std::fmt::Display for Error {
         if separator == " " {
             write!(f, "]: ")?;
         }
+        if self.is_outcome_unknown() {
+            write!(f, "OutcomeUnknown: ")?;
+            if let Some(reason) = self.0.unknown_outcome {
+                write!(f, "{reason}: ")?;
+            }
+        }
         match self.kind() {
             ErrorKind::Protocol(msg) => write!(f, "ProtocolError: {msg}"),
             ErrorKind::BadArgument(msg) => write!(f, "BadArgument: {msg}"),
-            ErrorKind::ConnectFailed { message, .. } => write!(f, "ConnectFailed: {message}"),
-            ErrorKind::OutcomeUnknown { message, .. } => write!(f, "OutcomeUnknown: {message}"),
-            ErrorKind::Response { msg, status } => write!(f, "ResponseError: ({status}){msg}"),
             ErrorKind::IO { message, .. } => write!(f, "IOError: {message}"),
-            ErrorKind::Logic(status_code, ec) => write!(f, "BadRequest:({status_code}){ec}"),
-            ErrorKind::QueryNotFound(msg) => write!(f, "QueryNotFound: {msg}"),
+            ErrorKind::Request(e) if self.is_outcome_unknown() => write!(f, "{e}"),
+            ErrorKind::Request(e) if e.is_connect() => write!(f, "ConnectFailed: {e}"),
+            ErrorKind::Request(e) => write!(f, "RequestError: {e}"),
+            ErrorKind::HttpStatus {
+                status,
+                error: Some(ec),
+                ..
+            } if self.code_is_http_status(ec) => write!(f, "HttpError: ({status}) {}", ec.message),
+            ErrorKind::HttpStatus {
+                status,
+                error: Some(ec),
+                ..
+            } => write!(f, "HttpError: ({status}) {ec}"),
+            ErrorKind::HttpStatus { status, body, .. } => {
+                write!(f, "HttpError: ({status}) {body}")
+            }
             ErrorKind::QueryFailed(ec) => write!(f, "QueryFailed: {ec}"),
-            ErrorKind::AuthFailure(ec) => write!(f, "AuthFailure: {ec}"),
         }
     }
 }
@@ -362,11 +475,7 @@ impl std::error::Error for Error {
                 source: Some(source),
                 ..
             } => Some(source),
-            ErrorKind::ConnectFailed { source, .. } | ErrorKind::OutcomeUnknown { source, .. } => {
-                source
-                    .as_deref()
-                    .map(|e| e as &(dyn std::error::Error + 'static))
-            }
+            ErrorKind::Request(e) => Some(&e.0),
             _ => None,
         }
     }
@@ -379,39 +488,25 @@ impl Error {
     /// supplied reach the builder: server values are validated when the
     /// response arrives.
     pub(crate) fn from_build(e: reqwest::Error) -> Self {
-        Error::bad_argument(describe_reqwest_error(&e.without_url()))
+        ErrorKind::Request(RequestError(e.without_url())).into()
     }
 
     /// Sending a request failed. `maybe_sent` says whether this or an
     /// earlier attempt of the same request may have reached the server.
     pub(crate) fn from_send(e: reqwest::Error, maybe_sent: bool) -> Self {
         let e = e.without_url();
-        let message = describe_reqwest_error(&e);
-        if !maybe_sent && e.is_builder() {
-            ErrorKind::BadArgument(message)
-        } else if !maybe_sent && e.is_connect() {
-            ErrorKind::ConnectFailed {
-                message,
-                source: Some(Box::new(e)),
-            }
-        } else {
-            // Includes builder errors raised after a request may have reached the server.
-            ErrorKind::OutcomeUnknown {
-                message,
-                source: Some(Box::new(e)),
-            }
-        }
-        .into()
+        // Only connect and builder failures prove the request was not sent.
+        let maybe_sent = maybe_sent || !(e.is_connect() || e.is_builder());
+        let mut error = Error::from(ErrorKind::Request(RequestError(e)));
+        error.0.maybe_sent = maybe_sent;
+        error
     }
 
     /// Reading a response body failed: the request was sent.
     pub(crate) fn from_body(e: reqwest::Error) -> Self {
-        let e = e.without_url();
-        ErrorKind::OutcomeUnknown {
-            message: describe_reqwest_error(&e),
-            source: Some(Box::new(e)),
-        }
-        .into()
+        let mut error = Error::from(ErrorKind::Request(RequestError(e.without_url())));
+        error.0.maybe_sent = true;
+        error
     }
 }
 
@@ -445,22 +540,16 @@ mod tests {
 
     #[test]
     fn request_metadata_updates_independently_of_the_error_kind() {
-        let error = Error::from(ErrorKind::Logic(
+        let error = Error::http_status(
             StatusCode::BAD_REQUEST,
-            ErrorCode {
-                code: 1025,
-                message: "Unknown table".into(),
-                detail: None,
-                sql_state: Some("42P01".into()),
-            },
-        ))
+            br#"{"error":{"code":1025,"message":"Unknown table","sql_state":"42P01"}}"#,
+        )
         .with_query_id("statement-id")
         .with_retry_times(2)
         .with_request_kind(RequestKind::QueryStart)
         .with_request_kind(RequestKind::QueryKill)
         .with_query_id("target-id");
 
-        assert!(matches!(error.kind(), ErrorKind::Logic(..)));
         assert_eq!(error.code(), Some(1025));
         assert_eq!(error.sql_state(), "42P01");
         assert_eq!(error.status_code(), Some(StatusCode::BAD_REQUEST));
@@ -468,31 +557,99 @@ mod tests {
         assert_eq!(error.retry_times(), Some(2));
         assert_eq!(
             error.to_string(),
-            "[request_kind=query/kill query_id=target-id retry_times=2]: BadRequest:(400 Bad Request)[1025]Unknown table"
+            "[request_kind=query/kill query_id=target-id retry_times=2]: HttpError: (400 Bad Request) [1025]Unknown table"
         );
     }
 
     #[test]
-    fn connection_error_keeps_its_source_with_request_metadata() {
-        let source = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
-        let error = Error::from(ErrorKind::ConnectFailed {
-            message: "connection failed".into(),
-            source: Some(Box::new(source)),
-        })
-        .with_request_kind(RequestKind::Login)
-        .with_retry_times(1);
+    fn http_status_errors_by_origin() {
+        let state = |status: StatusCode, body: &str, kind: Option<RequestKind>| {
+            let mut error = Error::http_status(status, body.as_bytes());
+            if let Some(kind) = kind {
+                error = error.with_request_kind(kind);
+            }
+            (error.code(), error.sql_state().to_string())
+        };
+        let not_found = StatusCode::NOT_FOUND;
+        // Databend reports HTTP errors outside a query with the status as code.
+        let page_gone = r#"{"error":{"code":404,"message":"Query ID q not found on node n"}}"#;
+        assert_eq!(state(not_found, page_gone, None), (None, "55000".into()));
+        let page_404 = r#"{"error":{"code":404,"message":"expired"}}"#;
+        assert_eq!(
+            state(not_found, page_404, Some(RequestKind::QueryPage)),
+            (None, "55000".into())
+        );
+        assert_eq!(state(not_found, page_404, None), (None, "XX000".into()));
+        // Old servers send no SQLSTATE: map the code.
+        let old = r#"{"error":{"code":1025,"message":"Unknown table"}}"#;
+        assert_eq!(
+            state(StatusCode::BAD_REQUEST, old, None),
+            (Some(1025), "42P01".into())
+        );
+        // Login failures with codes outside the server's table.
+        let cloud = r#"{"error":{"code":3900,"message":"unauthorized"}}"#;
+        assert_eq!(
+            state(StatusCode::UNAUTHORIZED, cloud, None),
+            (Some(3900), "28000".into())
+        );
+        // Gateway errors: no Databend code, SQLSTATE from the kind.
+        let gateway = r#"{"error":{"kind":"NoAvailableInstance","message":"busy"}}"#;
+        assert_eq!(
+            state(StatusCode::SERVICE_UNAVAILABLE, gateway, None),
+            (None, "08001".into())
+        );
+        let gateway = r#"{"error":{"kind":"Something","message":"new"}}"#;
+        assert_eq!(
+            state(StatusCode::FORBIDDEN, gateway, None),
+            (None, "28000".into())
+        );
+        // Not an error body, such as a proxy page.
+        assert_eq!(
+            state(StatusCode::BAD_GATEWAY, "<html>", None),
+            (None, "58000".into())
+        );
+        assert_eq!(
+            state(not_found, r#"{"error":"QueryNotFound"}"#, None),
+            (None, "55000".into())
+        );
+    }
 
-        assert_eq!(error.sql_state(), sql_state::CONNECTION_NOT_ESTABLISHED);
-        let source = error
-            .source()
-            .unwrap()
-            .downcast_ref::<std::io::Error>()
-            .unwrap();
-        assert_eq!(source.kind(), std::io::ErrorKind::ConnectionRefused);
-        assert_eq!(error.retry_times(), Some(1));
+    #[test]
+    fn login_failures_outside_the_server_table() {
+        let ec: ErrorCode =
+            serde_json::from_str(r#"{"code":3900,"message":"unauthorized"}"#).unwrap();
+        let error = Error::from(ErrorKind::QueryFailed(ec)).with_request_kind(RequestKind::Login);
+        assert_eq!(error.sql_state(), "28000");
+        // A login request that failed for another reason is not one.
+        let error = Error::http_status(
+            StatusCode::NOT_FOUND,
+            br#"{"error":{"code":404,"message":"not found"}}"#,
+        )
+        .with_request_kind(RequestKind::Login);
+        assert_eq!(error.sql_state(), "XX000");
+    }
+
+    #[test]
+    fn gateway_management_sql_codes_are_not_databend_codes() {
+        let ec: ErrorCode =
+            serde_json::from_str(r#"{"code":1004,"message":"Syntax error"}"#).unwrap();
+        let error = Error::from(ErrorKind::QueryFailed(ec.with_origin(true)));
+        assert_eq!(error.code(), None);
+        assert_eq!(error.sql_state(), "XX000");
+    }
+
+    #[test]
+    fn unknown_outcome_overrides_the_error() {
+        let error = Error::http_status(
+            StatusCode::BAD_GATEWAY,
+            br#"{"error":{"code":1025,"message":"Unknown table"}}"#,
+        )
+        .with_unknown_outcome("password change outcome is unknown");
+        assert!(error.is_outcome_unknown());
+        assert_eq!(error.sql_state(), sql_state::OUTCOME_UNKNOWN);
         assert_eq!(
             error.to_string(),
-            "[request_kind=login]: ConnectFailed: connection failed"
+            "OutcomeUnknown: password change outcome is unknown: HttpError: (502 Bad Gateway) [1025]Unknown table"
         );
     }
 

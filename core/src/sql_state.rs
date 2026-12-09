@@ -18,7 +18,9 @@
 //! error. For older servers, [`server_sql_state`] maps the Databend error
 //! code with the same table, copied from
 //! `src/common/exception/src/exception_code.rs` at databendlabs/databend
-//! 1c7feb4c3f. Errors raised by the client itself use the constants below.
+//! 1c7feb4c3f. Errors of the Databend Cloud gateway carry a `kind` instead
+//! of a code; [`gateway_sql_state`] maps it. Errors raised by the client
+//! itself use the constants below.
 
 /// Internal error: the default for an unknown error code.
 pub const INTERNAL_ERROR: &str = "XX000";
@@ -43,10 +45,55 @@ pub const OBJECT_NOT_IN_PREREQUISITE_STATE: &str = "55000";
 
 /// SQLSTATE of a Databend error code, for servers that do not send one.
 pub fn server_sql_state(code: u16) -> &'static str {
-    match SERVER_SQL_STATES.binary_search_by_key(&code, |&(code, _)| code) {
-        Ok(i) => SERVER_SQL_STATES[i].1,
-        Err(_) => INTERNAL_ERROR,
-    }
+    find_server_sql_state(code).unwrap_or(INTERNAL_ERROR)
+}
+
+pub(crate) fn find_server_sql_state(code: u16) -> Option<&'static str> {
+    SERVER_SQL_STATES
+        .binary_search_by_key(&code, |&(code, _)| code)
+        .ok()
+        .map(|i| SERVER_SQL_STATES[i].1)
+}
+
+/// SQLSTATE of a Databend Cloud gateway error `kind`, from `gateway/errors`
+/// of the cloud platform. `None` for an unknown kind.
+pub fn gateway_sql_state(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        // The request was not forwarded to a warehouse.
+        "HealthCheckFailed" | "NoAvailableInstance" | "ProvisionWarehouseTimeout" => {
+            CONNECTION_NOT_ESTABLISHED
+        }
+        // Forwarded, but the warehouse connection broke before a response.
+        "RequestInterrupted" => OUTCOME_UNKNOWN,
+        "AuthorizationRequired" | "AuthorizationFailed" => INVALID_AUTHORIZATION,
+        "ForbiddenAccessUser" | "WarehouseAccessDenied" => "42501",
+        "BadTenant" | "TenantNotFound" => "08004",
+        "TenantFeatureNotEnabled" | "AdvancedOptionsNotAllowed" => "0A000",
+        "WarehouseNotFound" | "TableConfigNotFound" => "42704",
+        "TableConfigAlreadyExists" => "42710",
+        "WarehouseResumeRequired" => OBJECT_NOT_IN_PREREQUISITE_STATE,
+        "WarehouseLimitExceeded" => "54000",
+        "ClientCanceled" => "57014",
+        "BadWarehouse"
+        | "BadRequest"
+        | "TenantHeaderRequired"
+        | "WarehouseHeaderRequired"
+        | "DatabaseHeaderRequired"
+        | "TableHeaderRequired"
+        | "IllegalHostName"
+        | "AutoSuspendTooShort"
+        | "InvalidWarehouseName"
+        | "InvalidInternalWarehouseName"
+        | "InvalidAutoSuspendInterval"
+        | "InvalidAutoScaleClusters"
+        | "InvalidQueryEnvOverrides"
+        | "TooManyTags"
+        | "EmptyTagName"
+        | "TagNameTooLong"
+        | "TagValueTooLong" => INVALID_PARAMETER_VALUE,
+        "Unexpected" | "InternalError" => INTERNAL_ERROR,
+        _ => return None,
+    })
 }
 
 /// Sorted by code.
