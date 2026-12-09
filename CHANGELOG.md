@@ -131,7 +131,10 @@ Rust, Python and Node.js.
   off context. Read request metadata with `request_kind()`, `query_id()` and
   `retry_times()`. Server errors expose `code()`, `sql_state()` and
   `server_error()`. A SQL error now carries the query ID, so its message
-  includes `query_id=...`.
+  includes `query_id=...`. `std::io::Error` no longer converts implicitly to
+  `databend_client::Error`; use `map_err` with `ErrorKind::IO { message, source }`
+  for local I/O failures. Presigned downloads report the failed file operation
+  and path and preserve the original error as the source.
 - Python: every `databend_driver.Error` has `code`, `sqlstate` and
   `query_id`. The exception class now follows the SQLSTATE class, as in
   psycopg: `22` is `DataError`, `23` `IntegrityError`, `21`, `3D` and `42`

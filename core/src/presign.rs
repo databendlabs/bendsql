@@ -143,8 +143,10 @@ pub async fn presign_download_from_stage(
     presigned: PresignedResponse,
     local_path: &Path,
 ) -> Result<u64> {
-    if let Some(p) = local_path.parent() {
-        tokio::fs::create_dir_all(p).await?;
+    if let Some(parent) = local_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| Error::file_io("create directory", parent, e))?;
     }
     let (url, headers) = parse_presigned(&presigned, false).map_err(Error::bad_argument)?;
     let (client, redirected) = presign_client()?;
@@ -157,13 +159,23 @@ pub async fn presign_download_from_stage(
     let status = resp.status();
     match status {
         StatusCode::OK => {
-            let mut file = tokio::fs::File::create(local_path).await?;
+            let mut file = tokio::fs::File::create(local_path)
+                .await
+                .map_err(|e| Error::file_io("create file", local_path, e))?;
             let mut body = resp.bytes_stream();
             while let Some(chunk) = body.next().await {
-                file.write_all(&chunk.map_err(Error::from_body)?).await?;
+                let chunk = chunk.map_err(Error::from_body)?;
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| Error::file_io("write to file", local_path, e))?;
             }
-            file.flush().await?;
-            let metadata = file.metadata().await?;
+            file.flush()
+                .await
+                .map_err(|e| Error::file_io("flush file", local_path, e))?;
+            let metadata = file
+                .metadata()
+                .await
+                .map_err(|e| Error::file_io("read file metadata for", local_path, e))?;
             Ok(metadata.len())
         }
         _ => Err(Error::response_error(status, b"")),
@@ -197,6 +209,26 @@ mod tests {
         presign_upload_to_stage(presigned(&url, &[]), data, 3)
             .await
             .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn download_directory_error_preserves_context_and_source() {
+        use std::error::Error as _;
+
+        let parent = tempfile::NamedTempFile::new().unwrap();
+        let local_path = parent.path().join("download.csv");
+        // The local directory error occurs before the URL is used.
+        let err = presign_download_from_stage(presigned("unused", &[]), &local_path)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err.kind(), crate::ErrorKind::IO { .. }));
+        assert_eq!(err.sql_state(), crate::sql_state::IO_ERROR);
+        assert!(err.to_string().contains(&format!(
+            "cannot create directory {}: ",
+            parent.path().display()
+        )));
+        assert!(err.source().unwrap().is::<std::io::Error>());
     }
 
     #[tokio::test]

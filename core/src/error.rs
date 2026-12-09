@@ -125,10 +125,12 @@ pub enum ErrorKind {
     /// errors detected before sending request.
     /// e.g. invalid DSN, header value, stage name.
     BadArgument(String),
-    /// errors when
-    /// 1. accessing local file and presign_url
-    /// 2. From(std::io::Error)
-    IO(String),
+    /// Local I/O or credential preparation failed. HTTP transport errors,
+    /// including requests to presigned URLs, use separate variants.
+    IO {
+        message: String,
+        source: Option<std::io::Error>,
+    },
 
     /// The connection could not be established (DNS, TCP, TLS handshake or
     /// connect timeout), so the request never reached the server and can be
@@ -196,7 +198,19 @@ impl Error {
     }
 
     pub(crate) fn io(message: String) -> Self {
-        ErrorKind::IO(message).into()
+        ErrorKind::IO {
+            message,
+            source: None,
+        }
+        .into()
+    }
+
+    pub(crate) fn file_io(operation: &str, path: &std::path::Path, source: std::io::Error) -> Self {
+        ErrorKind::IO {
+            message: format!("cannot {operation} {}: {source}", path.display()),
+            source: Some(source),
+        }
+        .into()
     }
 
     pub(crate) fn protocol(message: String) -> Self {
@@ -268,7 +282,7 @@ impl Error {
         }
         match self.kind() {
             ErrorKind::BadArgument(_) => sql_state::INVALID_PARAMETER_VALUE,
-            ErrorKind::IO(_) => sql_state::IO_ERROR,
+            ErrorKind::IO { .. } => sql_state::IO_ERROR,
             ErrorKind::ConnectFailed { .. } => sql_state::CONNECTION_NOT_ESTABLISHED,
             ErrorKind::OutcomeUnknown { .. } => sql_state::OUTCOME_UNKNOWN,
             ErrorKind::Protocol(_) => sql_state::PROTOCOL_VIOLATION,
@@ -332,7 +346,7 @@ impl std::fmt::Display for Error {
             ErrorKind::ConnectFailed { message, .. } => write!(f, "ConnectFailed: {message}"),
             ErrorKind::OutcomeUnknown { message, .. } => write!(f, "OutcomeUnknown: {message}"),
             ErrorKind::Response { msg, status } => write!(f, "ResponseError: ({status}){msg}"),
-            ErrorKind::IO(msg) => write!(f, "IOError: {msg}"),
+            ErrorKind::IO { message, .. } => write!(f, "IOError: {message}"),
             ErrorKind::Logic(status_code, ec) => write!(f, "BadRequest:({status_code}){ec}"),
             ErrorKind::QueryNotFound(msg) => write!(f, "QueryNotFound: {msg}"),
             ErrorKind::QueryFailed(ec) => write!(f, "QueryFailed: {ec}"),
@@ -344,6 +358,10 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self.kind() {
+            ErrorKind::IO {
+                source: Some(source),
+                ..
+            } => Some(source),
             ErrorKind::ConnectFailed { source, .. } | ErrorKind::OutcomeUnknown { source, .. } => {
                 source
                     .as_deref()
@@ -419,12 +437,6 @@ fn describe_reqwest_error(e: &reqwest::Error) -> String {
         String::new()
     };
     format!("reqwest::Error: {}{}{}", e, source_chain, hint)
-}
-
-impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self {
-        Error::io(e.to_string())
-    }
 }
 
 #[cfg(test)]

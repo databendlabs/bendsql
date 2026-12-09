@@ -2694,7 +2694,8 @@ mod test {
     }
 
     #[tokio::test]
-    async fn parse_dsn_with_private_key_uses_keypair_auth() -> Result<()> {
+    async fn parse_dsn_with_private_key_uses_keypair_auth() -> Result<(), Box<dyn std::error::Error>>
+    {
         let output = std::process::Command::new("openssl")
             .args([
                 "genpkey",
@@ -2744,7 +2745,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn parse_dsn_with_private_key_requires_user() -> Result<()> {
+    async fn parse_dsn_with_private_key_requires_user() -> Result<(), Box<dyn std::error::Error>> {
         let output = std::process::Command::new("openssl")
             .args([
                 "genpkey",
