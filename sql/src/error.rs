@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::any::Any;
 use std::sync::LazyLock;
 
 use databend_client::ErrorKind;
@@ -70,12 +71,47 @@ impl Error {
         }
     }
 
-    /// Used at the result decoders: they read data sent by the server from
-    /// memory, so a failed read there means the data is malformed.
-    pub(crate) fn into_protocol(self) -> Self {
+    /// For data the driver itself asked the server for: a failed in-memory
+    /// read or conversion there means the server sent malformed data.
+    #[doc(hidden)]
+    pub fn into_protocol(self) -> Self {
         match self.0.kind() {
             ErrorKind::IO { message, .. } => Error::protocol(message),
+            ErrorKind::FromValue(e) => Error::protocol(e),
             _ => self,
+        }
+    }
+
+    /// The message to nest in another error: no kind prefix or version.
+    fn cause_message(&self) -> String {
+        match self.0.kind() {
+            ErrorKind::FromValue(e) => e.to_string(),
+            _ => self.0.to_string(),
+        }
+    }
+}
+
+/// Why converting a value failed, to nest in the error for its column.
+pub(crate) fn conversion_cause<E: std::fmt::Display + 'static>(e: &E) -> String {
+    match (e as &dyn Any).downcast_ref::<Error>() {
+        Some(e) => e.cause_message(),
+        None => e.to_string(),
+    }
+}
+
+/// The error for a row that cannot become a `T`. Errors of the driver's own
+/// conversions are kept; other `TryFrom<Row>` errors become a
+/// [`FromValueError`].
+#[doc(hidden)]
+pub fn from_row_error<T, E: std::fmt::Display + 'static>(e: E) -> Error {
+    let e: Box<dyn Any> = Box::new(e);
+    match e.downcast::<Error>() {
+        Ok(e) => *e,
+        Err(e) => {
+            let e = e.downcast::<E>().expect("boxed from E");
+            FromValueError::new(std::any::type_name::<T>(), "row".to_string())
+                .with_message(e.to_string())
+                .into()
         }
     }
 }

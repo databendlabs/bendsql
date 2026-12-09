@@ -108,6 +108,14 @@ looks like a broken server response.
   `FromValueError` (`22000`): the value is fine, the requested type does not
   match. `databend_driver_core::error::ConvertError` is renamed
   `FromValueError`.
+- `TryFrom<Row>` for tuples, `#[derive(TryFromRow)]` and `#[derive(serde_bend)]`,
+  and `TryFrom<Value>` for tuples, now fail with `databend_driver::Error`
+  (`FromValueError`, `22000`) instead of `String`, so `row.try_into()?` works in
+  functions returning the driver's `Result`. The message names the column and
+  keeps the cause, for example `cannot convert column 1 (String) to i64:
+  cannot convert String("x") to number`, instead of dropping it. Field types
+  need a `TryFrom<Value>` error that implements `Display`; `try_collect`, the
+  ORM cursors and `query_as` require it to be `'static` too.
 - Arrow errors are protocol errors that keep the `ArrowError` as their
   `source()`; messages start with `ProtocolError: cannot decode Arrow data`
   instead of `ArrowError:`.

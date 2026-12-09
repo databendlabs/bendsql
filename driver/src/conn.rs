@@ -62,7 +62,7 @@ pub trait IConnection: Send + Sync {
         let row = self.query_row("SELECT version()").await?;
         let version = match row {
             Some(row) => {
-                let (version,): (String,) = row.try_into().map_err(Error::protocol)?;
+                let (version,): (String,) = row.try_into().map_err(Error::into_protocol)?;
                 version
             }
             None => "".to_string(),
@@ -120,7 +120,7 @@ pub trait IConnection: Send + Sync {
             .await?
             .ok_or_else(|| Error::protocol("Empty response from server for presigned request"))?;
         let (method, headers, url): (String, String, String) =
-            row.try_into().map_err(Error::protocol)?;
+            row.try_into().map_err(Error::into_protocol)?;
         let headers: BTreeMap<String, String> = serde_json::from_str(&headers)
             .map_err(|e| Error::protocol(format!("invalid headers for presigned request: {e}")))?;
         let presigned = PresignedResponse {
@@ -255,7 +255,7 @@ pub trait IConnection: Send + Sync {
         let schema = Arc::new(put_get_schema());
         while let Some(row) = response.next().await {
             let (name, _, _, _, _): (String, u64, Option<String>, String, Option<String>) =
-                row?.try_into().map_err(Error::protocol)?;
+                row?.try_into().map_err(Error::into_protocol)?;
             if let Some(file) = normalize_stage_list_entry(&location, &name)? {
                 files.push(file);
             }

@@ -28,7 +28,7 @@ use crate::Params;
 
 use databend_client::{is_cloud_webapi_host, PresignedResponse};
 use databend_common_ast::ast::Statement;
-use databend_driver_core::error::{Error, FromValueError, Result};
+use databend_driver_core::error::{from_row_error, Error, Result};
 use databend_driver_core::rows::{Row, RowIterator, RowStatsIterator, ServerStats};
 use databend_driver_core::value::Value;
 use tokio_stream::StreamExt;
@@ -266,7 +266,7 @@ impl Connection {
     pub fn query_as<T>(&self, sql: &str) -> ORMQueryBuilder<'_, T>
     where
         T: TryFrom<Row> + RowORM,
-        T::Error: std::fmt::Display,
+        T::Error: std::fmt::Display + 'static,
     {
         ORMQueryBuilder::new(self, sql)
     }
@@ -287,7 +287,7 @@ pub struct QueryCursor<T> {
 impl<T> QueryCursor<T>
 where
     T: TryFrom<Row>,
-    T::Error: std::fmt::Display,
+    T::Error: std::fmt::Display + 'static,
 {
     fn new(iter: RowIterator) -> Self {
         Self {
@@ -301,10 +301,7 @@ where
         match self.iter.next().await {
             Some(row) => {
                 let row = row?;
-                let typed_row = T::try_from(row).map_err(|e| {
-                    FromValueError::new(std::any::type_name::<T>(), "row".to_string())
-                        .with_message(e.to_string())
-                })?;
+                let typed_row = T::try_from(row).map_err(from_row_error::<T, _>)?;
                 Ok(Some(typed_row))
             }
             None => Ok(None),
@@ -394,7 +391,7 @@ pub struct ORMQueryBuilder<'a, T> {
 impl<'a, T> ORMQueryBuilder<'a, T>
 where
     T: TryFrom<Row> + RowORM,
-    T::Error: std::fmt::Display,
+    T::Error: std::fmt::Display + 'static,
 {
     fn new(connection: &'a Connection, sql: &str) -> Self {
         Self {
@@ -425,7 +422,7 @@ where
 impl<'a, T> std::future::IntoFuture for ORMQueryBuilder<'a, T>
 where
     T: TryFrom<Row> + RowORM + Send + 'a,
-    T::Error: std::fmt::Display,
+    T::Error: std::fmt::Display + 'static,
 {
     type Output = Result<QueryCursor<T>>;
     type IntoFuture =
@@ -531,7 +528,7 @@ impl<'a> QueryBuilder<'a> {
     pub async fn cursor_as<T>(self) -> Result<QueryCursor<T>>
     where
         T: TryFrom<Row> + RowORM,
-        T::Error: std::fmt::Display,
+        T::Error: std::fmt::Display + 'static,
     {
         let sql_with_fields = replace_query_fields_placeholder(&self.sql, &T::query_field_names());
         let final_sql = if let Some(params) = self.params {
