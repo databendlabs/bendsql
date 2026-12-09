@@ -30,6 +30,7 @@ struct RecordedRequest {
     path: String,
     authorization: Option<String>,
     accept: Option<String>,
+    query_id: Option<String>,
 }
 
 type ResponseHandler = dyn Fn(usize, &RecordedRequest) -> (u16, &'static str, String) + Send + Sync;
@@ -202,6 +203,7 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
     let mut content_length = 0usize;
     let mut authorization = None::<String>;
     let mut accept = None;
+    let mut query_id = None;
 
     for line in lines {
         if line.is_empty() {
@@ -219,6 +221,8 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
             authorization = Some(value);
         } else if key == "accept" {
             accept = Some(value);
+        } else if key == "x-databend-query-id" {
+            query_id = Some(value);
         }
     }
 
@@ -233,6 +237,7 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
         path,
         authorization,
         accept,
+        query_id,
     })
 }
 
@@ -892,6 +897,108 @@ async fn malformed_password_change_response_names_the_query() {
         .err()
         .unwrap();
     assert!(err.is_outcome_unknown(), "{err}");
+    assert_eq!(err.query_id(), Some("query-id"), "{err}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn only_gateway_kinds_prove_a_submission_did_not_run() {
+    for body in [
+        // Forwarded, whatever SQLSTATE the body claims.
+        r#"{"error":{"kind":"RequestInterrupted","message":"m","sql_state":"08001"}}"#,
+        // A SQLSTATE alone does not say who did not run it.
+        r#"{"error":{"code":1001,"message":"m","sql_state":"08001"}}"#,
+    ] {
+        let handler: Arc<ResponseHandler> =
+            Arc::new(move |_, _| (503, "application/json", body.to_string()));
+        let (port, requests, server) = spawn_test_server(handler);
+        let client = APIClient::new(&build_dsn(port, 3, ""), None).await.unwrap();
+        let err = client
+            .query_all("INSERT INTO t VALUES (1)", None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 1, "{body}: {err}");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn truncated_401_still_rejects_a_password_change() {
+    // A 401 whose body is cut short: the status alone proves the rejection.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let posts = Arc::new(Mutex::new(0usize));
+    let seen = posts.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            if read_request(&mut stream).await.is_err() {
+                continue;
+            }
+            let first = {
+                let mut posts = seen.lock().unwrap();
+                *posts += 1;
+                *posts == 1
+            };
+            if first {
+                let head = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"error\"";
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            } else {
+                let body = password_change_response("Succeeded", None).to_string();
+                let _ = write_response(&mut stream, 200, "application/json", &body, &[]).await;
+            }
+        }
+    });
+    let client = APIClient::new(&password_change_dsn(port), None)
+        .await
+        .unwrap();
+    let err = client
+        .query_all("ALTER USER USER() IDENTIFIED BY 'new'", None)
+        .await
+        .err()
+        .unwrap();
+    assert!(!err.is_outcome_unknown(), "{err}");
+    assert_eq!(err.sql_state(), "28000", "{err}");
+    // The connection is not locked against another change.
+    client
+        .query_all("ALTER USER USER() IDENTIFIED BY 'new'", None)
+        .await
+        .unwrap();
+    assert_eq!(*posts.lock().unwrap(), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn unusable_server_ids_fall_back_to_the_submitted_id() {
+    for id in ["bad\nid", ""] {
+        let handler: Arc<ResponseHandler> = Arc::new(move |_, _| {
+            let mut response: Value = serde_json::from_str(&ok_query_response("1")).unwrap();
+            response["id"] = json!(id);
+            if id.is_empty() {
+                response["state"] = json!("Failed");
+                response["error"] = json!({"code": 1025, "message": "Unknown table"});
+            }
+            (200, "application/json", response.to_string())
+        });
+        let (port, requests, server) = spawn_test_server(handler);
+        let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+        let err = client.query_all("SELECT 1", None).await.err().unwrap();
+        let submitted = requests.lock().unwrap()[0].query_id.clone();
+        assert!(submitted.is_some());
+        assert_eq!(err.query_id(), submitted.as_deref(), "{id:?}: {err}");
+        server.abort();
+    }
+    // A usable server ID still wins.
+    let handler: Arc<ResponseHandler> = Arc::new(|_, _| {
+        let mut response: Value = serde_json::from_str(&ok_query_response("1")).unwrap();
+        response["state"] = json!("Failed");
+        response["error"] = json!({"code": 1025, "message": "Unknown table"});
+        (200, "application/json", response.to_string())
+    });
+    let (port, _requests, server) = spawn_test_server(handler);
+    let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+    let err = client.query_all("SELECT 1", None).await.err().unwrap();
     assert_eq!(err.query_id(), Some("query-id"), "{err}");
     server.abort();
 }

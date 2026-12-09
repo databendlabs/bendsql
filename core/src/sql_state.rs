@@ -63,14 +63,19 @@ pub(crate) fn find_server_sql_state(code: u16) -> Option<&'static str> {
         .map(|i| SERVER_SQL_STATES[i].1)
 }
 
+/// Gateway error kinds raised before the request is forwarded to a
+/// warehouse: the request did not run.
+pub(crate) const GATEWAY_NOT_FORWARDED: &[&str] = &[
+    "HealthCheckFailed",
+    "NoAvailableInstance",
+    "ProvisionWarehouseTimeout",
+];
+
 /// SQLSTATE of a Databend Cloud gateway error `kind`, from `gateway/errors`
 /// of the cloud platform. `None` for an unknown kind.
 pub fn gateway_sql_state(kind: &str) -> Option<&'static str> {
     Some(match kind {
-        // The request was not forwarded to a warehouse.
-        "HealthCheckFailed" | "NoAvailableInstance" | "ProvisionWarehouseTimeout" => {
-            CONNECTION_NOT_ESTABLISHED
-        }
+        kind if GATEWAY_NOT_FORWARDED.contains(&kind) => CONNECTION_NOT_ESTABLISHED,
         // Forwarded, but the warehouse connection broke before a response.
         "RequestInterrupted" => OUTCOME_UNKNOWN,
         "AuthorizationRequired" | "AuthorizationFailed" => INVALID_AUTHORIZATION,

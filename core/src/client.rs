@@ -19,9 +19,11 @@ use crate::auth::{
 use crate::capability::Capability;
 use crate::client_mgr::{GLOBAL_CLIENT_MANAGER, GLOBAL_RUNTIME};
 use crate::cloud_api::{is_cloud_webapi_host, CloudApiAuth, DEFAULT_CLOUD_WEBAPI_HOST};
+use crate::error_code::ResponseWithErrorCode;
 use crate::login::{decode_login_version, LoginRequest};
 use crate::presign::{presign_upload_to_stage, PresignMode, PresignedResponse, Reader};
 use crate::response::LoadResponse;
+use crate::sql_state::GATEWAY_NOT_FORWARDED;
 use crate::stage::StageLocation;
 use crate::transport::{Transport, UploadKind};
 use crate::{
@@ -992,13 +994,14 @@ impl APIClient {
             .submit_query(sql, None, force_json_body, params, change.as_mut())
             .await
         {
-            Ok((resp, batches, accept_arrow)) => Pages::new_for_submission(
+            Ok((resp, batches, accept_arrow, query_id)) => Pages::new_for_submission(
                 self.clone(),
                 resp,
                 batches,
                 need_progress,
                 accept_arrow,
                 change,
+                Some(&query_id),
             ),
             Err(error) => Err(match change {
                 Some(change) => change.finish_error(error),
@@ -1015,7 +1018,7 @@ impl APIClient {
         force_json_body: bool,
         params: Option<serde_json::Value>,
     ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
-        let (response, batches, _) = self
+        let (response, batches, _, _) = self
             .submit_query(sql, stage_attachment_config, force_json_body, params, None)
             .await?;
         self.check_response_fields(&response)?;
@@ -1029,7 +1032,7 @@ impl APIClient {
         force_json_body: bool,
         params: Option<serde_json::Value>,
         password_change: Option<&mut PasswordChange>,
-    ) -> Result<(QueryResponse, Vec<RecordBatch>, bool)> {
+    ) -> Result<(QueryResponse, Vec<RecordBatch>, bool, String)> {
         self.transport
             .validate_query_payload(stage_attachment_config.is_some(), params.is_some())?;
         if !self.in_active_transaction() {
@@ -1093,7 +1096,7 @@ impl APIClient {
                     // The server ID, if the response had one, else the submitted ID.
                     self.auth.sanitize_error(error.or_query_id(&query_id))
                 })?;
-        Ok((response, batches, accept_arrow))
+        Ok((response, batches, accept_arrow, query_id))
     }
 
     fn is_arrow_data(headers: &HeaderMap) -> bool {
@@ -1160,6 +1163,9 @@ impl APIClient {
         // `check_response_fields`, after the state that depends on this
         // response (ownership, session, node id, password change) is applied.
         let id_valid = is_header_value(&resp.id);
+        // An error names the server's ID only if it identifies the query;
+        // the caller falls back to the submitted ID.
+        let error_id = is_query_id(&resp.id).then(|| resp.id.clone());
         let node_id = resp.node_id.clone().filter(|n| is_header_value(n));
         if let (Some(submitted_id), true) = (submitted_id, id_valid) {
             let outcome = if resp.error.is_none() && resp.next_uri.is_some() {
@@ -1191,10 +1197,9 @@ impl APIClient {
                             self.owned_queries.lock().result_released(&resp.id);
                         }
                         let error = Error::protocol(format!("failed to decode arrow batch: {e}"));
-                        return Err(self.auth.sanitize_error(if id_valid {
-                            error.with_query_id(resp.id.clone())
-                        } else {
-                            error
+                        return Err(self.auth.sanitize_error(match &error_id {
+                            Some(id) => error.with_query_id(id.clone()),
+                            None => error,
                         }));
                     }
                 }
@@ -1219,10 +1224,9 @@ impl APIClient {
             let error = Error::new(ErrorKind::QueryFailed(
                 err.clone().with_origin(from_gateway),
             ));
-            let error = if id_valid {
-                error.with_query_id(resp.id.clone())
-            } else {
-                error
+            let error = match &error_id {
+                Some(id) => error.with_query_id(id.clone()),
+                None => error,
             };
             // Redact after the metadata is attached: it is reported too.
             return Err(self.auth.sanitize_error(error));
@@ -1695,11 +1699,18 @@ impl APIClient {
             file_format_options: Some(file_format_options),
             copy_options: Some(copy_options),
         });
-        let (resp, batches, accept_arrow) = self
+        let (resp, batches, accept_arrow, query_id) = self
             .submit_query(sql, stage_attachment, true, None, None)
             .await?;
-        let mut pages =
-            Pages::new_for_submission(self.clone(), resp, batches, false, accept_arrow, None)?;
+        let mut pages = Pages::new_for_submission(
+            self.clone(),
+            resp,
+            batches,
+            false,
+            accept_arrow,
+            None,
+            Some(&query_id),
+        )?;
         let mut all = Page::default();
         while let Some(page) = pages.next().await {
             all.update(page?);
@@ -2179,6 +2190,9 @@ impl APIClient {
                 .map_err(|error| error.with_request_kind(request_kind.clone()))?;
             let body = match response.bytes().await {
                 Ok(body) => body,
+                // The status alone establishes the rejection; the body only
+                // describes it.
+                Err(_) if status == StatusCode::UNAUTHORIZED => Bytes::new(),
                 Err(err) => {
                     if let Some(reason) = Self::retry_reason_for_reqwest(&err)
                         .or_else(|| self.transport.body_error_fallback())
@@ -2217,9 +2231,8 @@ impl APIClient {
             // Some answers prove that this attempt did not run: an
             // authentication rejection, or a gateway with no warehouse to
             // forward it to. It then adds no uncertainty to earlier attempts.
-            let not_run = status == StatusCode::UNAUTHORIZED
-                || Error::http_status_from(status, &body, is_gateway_response(&headers))
-                    .is_connect_failed();
+            let not_run =
+                status == StatusCode::UNAUTHORIZED || gateway_did_not_forward(status, &body);
             if not_run {
                 maybe_sent = sent_before;
                 if let Some(state) = submission.as_mut() {
@@ -2460,6 +2473,23 @@ fn redirect_error(url: &Url, status: StatusCode, headers: &HeaderMap) -> Option<
 
 pub(crate) fn is_header_value(value: &str) -> bool {
     HeaderValue::from_str(value).is_ok()
+}
+
+/// A query ID that can identify the query in an error and in later requests.
+pub(crate) fn is_query_id(value: &str) -> bool {
+    !value.is_empty() && is_header_value(value)
+}
+
+/// A 503 from the gateway saying it forwarded the request to no warehouse.
+/// Only this, not the SQLSTATE of a body, proves a submission did not run.
+fn gateway_did_not_forward(status: StatusCode, body: &[u8]) -> bool {
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && serde_json::from_slice::<ResponseWithErrorCode>(body).is_ok_and(|resp| {
+            resp.error
+                .kind
+                .as_deref()
+                .is_some_and(|kind| GATEWAY_NOT_FORWARDED.contains(&kind))
+        })
 }
 
 /// Drop a session warehouse that cannot be sent back as a header, so the

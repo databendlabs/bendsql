@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::client::{is_header_value, PasswordChange, QueryState};
+use crate::client::{is_query_id, PasswordChange, QueryState};
 use crate::error::Result;
 use crate::response::QueryResponse;
 use crate::schema::Schema;
@@ -102,6 +102,7 @@ impl Pages {
             need_progress,
             accept_arrow,
             None,
+            None,
         )
     }
 
@@ -112,6 +113,7 @@ impl Pages {
         need_progress: bool,
         accept_arrow: bool,
         password_change: Option<PasswordChange>,
+        submitted_id: Option<&str>,
     ) -> Result<Self> {
         let mut s = Self {
             query_id: first_response.id.clone(),
@@ -129,9 +131,9 @@ impl Pages {
         // Settle a confirmed password change before reporting an unrelated
         // invalid routing field.
         s.handle_password_change_response(&first_response)
-            .map_err(|error| s.first_response_error(error))?;
+            .map_err(|error| s.first_response_error(error, submitted_id))?;
         if let Err(error) = s.client.check_response_fields(&first_response) {
-            let error = s.first_response_error(error);
+            let error = s.first_response_error(error, submitted_id);
             // A running result is not registered for heartbeats yet, so
             // `Drop` would not release it.
             if s.next_uri.take().is_some() {
@@ -147,15 +149,18 @@ impl Pages {
         Ok(s)
     }
 
-    /// A valid server ID still identifies the query an error of its first
-    /// response belongs to.
-    fn first_response_error(&self, error: Error) -> Error {
-        if is_header_value(&self.query_id) {
-            self.client
-                .sanitize_error(error.or_query_id(&self.query_id))
-        } else {
-            error
+    /// Name the query an error of its first response belongs to: by the
+    /// server's ID if it is usable, else by the ID this client submitted.
+    fn first_response_error(&self, error: Error, submitted_id: Option<&str>) -> Error {
+        match self.reported_id().or(submitted_id) {
+            Some(id) => self.client.sanitize_error(error.or_query_id(id)),
+            None => error,
         }
+    }
+
+    /// The query ID to name in errors, if the server gave a usable one.
+    fn reported_id(&self) -> Option<&str> {
+        Some(self.query_id.as_str()).filter(|id| is_query_id(id))
     }
 
     fn handle_password_change_response(&mut self, response: &QueryResponse) -> Result<()> {
@@ -179,8 +184,8 @@ impl Pages {
 
     /// The ID of the query to report in errors, with Cloud credentials
     /// redacted.
-    pub fn error_query_id(&self) -> String {
-        self.client.redacted(&self.query_id)
+    pub fn error_query_id(&self) -> Option<String> {
+        self.reported_id().map(|id| self.client.redacted(id))
     }
 
     pub async fn wait_for_schema(
@@ -189,10 +194,16 @@ impl Pages {
     ) -> Result<(Self, Schema, ResultFormatSettings)> {
         // Errors decoding the first pages belong to this query too.
         let client = self.client.clone();
-        let query_id = self.query_id.clone();
+        let query_id = self.reported_id().map(str::to_string);
         self.wait_for_schema_inner(need_progress)
             .await
-            .map_err(|error| client.sanitize_error(error.or_query_id(&query_id)))
+            .map_err(|error| {
+                let error = match &query_id {
+                    Some(id) => error.or_query_id(id),
+                    None => error,
+                };
+                client.sanitize_error(error)
+            })
     }
 
     async fn wait_for_schema_inner(
@@ -260,7 +271,10 @@ impl Stream for Pages {
         // first page validated.
         match self.as_mut().poll_pages(cx) {
             Poll::Ready(Some(Err(error))) => {
-                let error = error.or_query_id(&self.query_id);
+                let error = match self.reported_id() {
+                    Some(id) => error.or_query_id(id),
+                    None => error,
+                };
                 Poll::Ready(Some(Err(self.client.sanitize_error(error))))
             }
             other => other,
