@@ -199,6 +199,25 @@ async fn detached_kill_returns_server_error_codes() {
 }
 
 #[tokio::test]
+async fn detached_kill_errors_redact_an_echoed_target_id() {
+    let server = MockServer::new(|_| {
+        MockReply::json(kill_statement_reply(Some(
+            json!({"code": 1053, "message": "denied"}),
+        )))
+    })
+    .await;
+    let client = query_id_client(&server, true).await;
+    let err = client.kill_query(TOKEN).await.unwrap_err();
+    assert_eq!(err.query_id(), Some("**REDACTED**"), "{err}");
+    for text in [err.to_string(), format!("{err:?}")] {
+        assert!(!text.contains(TOKEN), "{text}");
+    }
+    // The statement still names the real target.
+    let body: Value = serde_json::from_slice(&server.requests.lock()[0].body).unwrap();
+    assert_eq!(body["sql"], format!("KILL QUERY '{TOKEN}'"));
+}
+
+#[tokio::test]
 async fn finished_query_is_no_longer_killed_through_its_session() {
     let server = MockServer::new(|request| {
         let body: Value = serde_json::from_slice(&request.body).unwrap();

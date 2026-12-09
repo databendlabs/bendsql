@@ -251,7 +251,11 @@ impl PasswordChange {
     }
 
     pub(crate) fn finish_error(mut self, error: Error) -> Error {
-        if matches!(error.kind(), ErrorKind::QueryFailed(_)) {
+        if error.is_outcome_unknown() {
+            // The server or transport says the change may have run.
+            self.may_have_reached_server = true;
+        } else if matches!(error.kind(), ErrorKind::QueryFailed(_)) {
+            // The server answered that the statement failed.
             self.may_have_reached_server = false;
         }
         if self.may_have_reached_server {
@@ -1072,21 +1076,23 @@ impl APIClient {
         let response = self
             .query_request_helper_with_replay(
                 request,
-                // A 503 that says the submission did not run is retried on
+                // A 503 that proves the submission did not run is retried on
                 // the native transport; password changes are never replayed.
                 !is_password_change && !self.transport.is_cloud_webapi(),
                 RequestKind::QueryStart,
                 Some(&mut submission),
                 self.transport.allow_replay(&RequestKind::QueryStart),
             )
-            .await?;
-        // A submission rejected by authentication did not execute. Password
-        // changes cannot be replayed after an attempt may have reached the server.
-        if is_password_change && response.status == StatusCode::UNAUTHORIZED {
-            submission.may_have_reached_server = false;
-        }
+            .await
+            .map_err(|error| self.auth.sanitize_error(error.or_query_id(&query_id)))?;
         // Without a decoded response the query stays owned under this ID.
-        let (response, batches) = self.handle_page(response, Some(&query_id)).await?;
+        let (response, batches) =
+            self.handle_page(response, Some(&query_id))
+                .await
+                .map_err(|error| {
+                    // The server ID, if the response had one, else the submitted ID.
+                    self.auth.sanitize_error(error.or_query_id(&query_id))
+                })?;
         Ok((response, batches, accept_arrow))
     }
 
@@ -1438,9 +1444,10 @@ impl APIClient {
         let sql = format!("KILL QUERY {}", sql_string_literal(query_id)?);
         self.exec_detached(&sql).await.map_err(|error| {
             // Report the kill and its target rather than the detached statement.
-            error
+            let error = error
                 .with_request_kind(RequestKind::QueryKill)
-                .with_query_id(query_id)
+                .with_query_id(query_id);
+            self.auth.sanitize_error(error)
         })
     }
 
@@ -2111,6 +2118,7 @@ impl APIClient {
             self.transport
                 .prepare_request(&mut request, &self.endpoint)?;
             let req = request.try_clone().expect("request not cloneable");
+            let sent_before = maybe_sent;
             let previously_may_have_reached_server = submission
                 .as_deref_mut()
                 .map(QuerySubmission::begin_attempt)
@@ -2206,15 +2214,24 @@ impl APIClient {
                 }
             };
 
-            // A 503 means the server did not run the request, except from a
-            // gateway that lost the warehouse's answer: a submission is not
-            // replayed then.
+            // Some answers prove that this attempt did not run: an
+            // authentication rejection, or a gateway with no warehouse to
+            // forward it to. It then adds no uncertainty to earlier attempts.
+            let not_run = status == StatusCode::UNAUTHORIZED
+                || Error::http_status_from(status, &body, is_gateway_response(&headers))
+                    .is_connect_failed();
+            if not_run {
+                maybe_sent = sent_before;
+                if let Some(state) = submission.as_mut() {
+                    state.attempt_not_sent(previously_may_have_reached_server);
+                }
+            }
+
+            // A submission is replayed only on proof that it did not run; any
+            // other 503 may come from a proxy after the server ran it.
             if retry_if_503
                 && status == StatusCode::SERVICE_UNAVAILABLE
-                && (allow_replay
-                    || is_submission
-                        && !Error::http_status_from(status, &body, is_gateway_response(&headers))
-                            .is_outcome_unknown())
+                && (allow_replay || is_submission && not_run)
             {
                 if retries >= max_retries.saturating_sub(1) {
                     return Ok(HttpResponseData {

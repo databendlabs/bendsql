@@ -128,14 +128,10 @@ impl Pages {
         };
         // Settle a confirmed password change before reporting an unrelated
         // invalid routing field.
-        s.handle_password_change_response(&first_response)?;
+        s.handle_password_change_response(&first_response)
+            .map_err(|error| s.first_response_error(error))?;
         if let Err(error) = s.client.check_response_fields(&first_response) {
-            // A valid ID still identifies the query the error belongs to.
-            let error = if is_header_value(&s.query_id) {
-                s.client.sanitize_error(error.or_query_id(&s.query_id))
-            } else {
-                error
-            };
+            let error = s.first_response_error(error);
             // A running result is not registered for heartbeats yet, so
             // `Drop` would not release it.
             if s.next_uri.take().is_some() {
@@ -149,6 +145,17 @@ impl Pages {
         }
         s.first_page = Some(Page::from_response(first_response, record_batches));
         Ok(s)
+    }
+
+    /// A valid server ID still identifies the query an error of its first
+    /// response belongs to.
+    fn first_response_error(&self, error: Error) -> Error {
+        if is_header_value(&self.query_id) {
+            self.client
+                .sanitize_error(error.or_query_id(&self.query_id))
+        } else {
+            error
+        }
     }
 
     fn handle_password_change_response(&mut self, response: &QueryResponse) -> Result<()> {

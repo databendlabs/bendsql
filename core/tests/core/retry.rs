@@ -677,35 +677,39 @@ async fn pagination_keeps_the_result_format_used_at_submission() {
     server.abort();
 }
 
+fn gateway_error_body(kind: &str) -> String {
+    format!(r#"{{"error":{{"kind":"{kind}","message":"gateway"}}}}"#)
+}
+
 #[tokio::test]
-async fn retry_503_then_success() {
+async fn opaque_503_does_not_replay_a_submission() {
+    // A plain 503 may come from a proxy after the server ran the statement:
+    // only a gateway that says it forwarded nothing makes a retry safe.
     let handler: Arc<ResponseHandler> = Arc::new(|idx, req| {
         assert_eq!(req.method, "POST");
         assert_eq!(req.path, "/v1/query");
         if idx == 0 {
-            (
-                503,
-                "text/plain",
-                "server unavailable, retry later".to_string(),
-            )
+            (503, "text/plain", "service unavailable".to_string())
         } else {
             (200, "application/json", ok_query_response("42"))
         }
     });
     let (port, requests, server) = spawn_test_server(handler);
 
-    let dsn = build_dsn(port, 2, "");
-    let client = APIClient::new(&dsn, None).await.unwrap();
-    let result = client.query_all("select 42", None).await.unwrap();
-
-    assert_eq!(result.data, vec![vec![Some("42".to_string())]]);
-    assert_eq!(requests.lock().unwrap().len(), 2);
-
+    let client = APIClient::new(&build_dsn(port, 2, ""), None).await.unwrap();
+    let err = client
+        .query_all("INSERT INTO t VALUES (1)", None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        err.status_code(),
+        Some(reqwest::StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    // The error names the submission.
+    assert!(err.query_id().is_some(), "{err}");
     server.abort();
-}
-
-fn gateway_error_body(kind: &str) -> String {
-    format!(r#"{{"error":{{"kind":"{kind}","message":"gateway"}}}}"#)
 }
 
 #[tokio::test]
@@ -736,6 +740,7 @@ async fn start_query_is_not_replayed_after_an_unknown_outcome() {
         err.is_outcome_unknown() && !err.is_connect_failed(),
         "{err}"
     );
+    assert!(err.query_id().is_some(), "{err}");
     assert_eq!(requests.lock().unwrap().len(), 1);
     server.abort();
 
@@ -783,6 +788,111 @@ async fn start_query_is_not_replayed_after_the_connection_drops() {
         .unwrap();
     assert!(err.is_outcome_unknown(), "{err}");
     assert_eq!(*attempts.lock().unwrap(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn unforwarded_attempt_then_refused_connection_is_safe_to_retry() {
+    // The gateway forwarded nothing, then the next connection is refused:
+    // neither attempt ran.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_request(&mut stream).await.unwrap();
+        let body = gateway_error_body("NoAvailableInstance");
+        write_response(&mut stream, 503, "application/json", &body, &[])
+            .await
+            .unwrap();
+        // Dropping the listener refuses the retry.
+    });
+    let client = APIClient::new(&build_dsn(port, 2, ""), None).await.unwrap();
+    let err = client
+        .query_all("INSERT INTO t VALUES (1)", None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.sql_state(), "08001", "{err}");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn password_change_guard_follows_the_submission_outcome() {
+    // The server reports an unknown outcome: another change must wait.
+    let handler: Arc<ResponseHandler> = Arc::new(|idx, _| {
+        assert_eq!(idx, 0);
+        let mut response = password_change_response("Failed", None);
+        response["error"] =
+            json!({"code": 1136, "message": "outcome unknown", "sql_state": "08007"});
+        (200, "application/json", response.to_string())
+    });
+    let (port, requests, server) = spawn_test_server(handler);
+    let client = APIClient::new(&password_change_dsn(port), None)
+        .await
+        .unwrap();
+    let err = client
+        .query_all("ALTER USER USER() IDENTIFIED BY 'new'", None)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.is_outcome_unknown(), "{err}");
+    let err = client
+        .query_all("ALTER USER USER() IDENTIFIED BY 'other'", None)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("reconnect"), "{err}");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    server.abort();
+
+    // The gateway forwarded nothing: the next change may proceed.
+    let handler: Arc<ResponseHandler> = Arc::new(|idx, _| match idx {
+        0 => (
+            503,
+            "application/json",
+            gateway_error_body("NoAvailableInstance"),
+        ),
+        _ => (
+            200,
+            "application/json",
+            password_change_response("Succeeded", None).to_string(),
+        ),
+    });
+    let (port, requests, server) = spawn_test_server(handler);
+    let client = APIClient::new(&password_change_dsn(port), None)
+        .await
+        .unwrap();
+    let err = client
+        .query_all("ALTER USER USER() IDENTIFIED BY 'new'", None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.sql_state(), "08001", "{err}");
+    client
+        .query_all("ALTER USER USER() IDENTIFIED BY 'new'", None)
+        .await
+        .unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn malformed_password_change_response_names_the_query() {
+    let handler: Arc<ResponseHandler> = Arc::new(|_, _| {
+        let response = password_change_response("Running", None);
+        (200, "application/json", response.to_string())
+    });
+    let (port, _requests, server) = spawn_test_server(handler);
+    let client = APIClient::new(&password_change_dsn(port), None)
+        .await
+        .unwrap();
+    let err = client
+        .query_all("ALTER USER USER() IDENTIFIED BY 'new'", None)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.is_outcome_unknown(), "{err}");
+    assert_eq!(err.query_id(), Some("query-id"), "{err}");
     server.abort();
 }
 
