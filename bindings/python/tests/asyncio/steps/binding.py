@@ -447,6 +447,7 @@ async def _(context):
         assert err.code == 1025, err
         assert err.sqlstate == "42P01", err
         assert err.query_id, err
+        assert err.attempts == 1, err
         assert isinstance(err, databend_driver.ProgrammingError), err
     else:
         raise AssertionError("expected an unknown table error")

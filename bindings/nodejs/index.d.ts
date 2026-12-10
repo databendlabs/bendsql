@@ -47,6 +47,11 @@ export interface DatabendError extends Error {
   sqlState: string;
   /** ID of the query the error belongs to, if known. */
   queryId?: string;
+  /**
+   * How many times the driver sent the failed request, including the first:
+   * above 1 if it retried; 0 if no request was sent.
+   */
+  attempts: number;
 }
 
 // Augment the native type so queryIter() sees the methods installed by index.js.

@@ -108,6 +108,16 @@ struct HttpResponseData {
     status: StatusCode,
     headers: HeaderMap,
     body: Bytes,
+    /// How many times the request was sent to get this response.
+    attempts: u32,
+}
+
+impl HttpResponseData {
+    /// Name how many times the request was sent on an error decoding this
+    /// response.
+    fn with_attempts<T>(&self, result: Result<T>) -> Result<T> {
+        result.map_err(|error| error.with_attempts(self.attempts))
+    }
 }
 
 #[derive(Default)]
@@ -327,7 +337,9 @@ pub struct APIClient {
 
     queries_need_heartbeat: Mutex<HashMap<String, QueryState>>,
 
-    retry_count: u32,
+    /// The most times a request is sent, including the first: the DSN's
+    /// `retry_count`. At least 1.
+    max_attempts: u32,
     retry_delay_secs: u64,
 }
 
@@ -385,34 +397,35 @@ impl APIClient {
         }
     }
 
-    /// Name the request that failed and its retries. The operation names
-    /// its query; see `finish`.
+    /// Name the request that failed and how many times it was sent. The
+    /// operation names its query; see `finish`.
     fn with_request_context(
         &self,
         error: Error,
         request_kind: &RequestKind,
-        retry_times: Option<u32>,
+        attempts: u32,
     ) -> Error {
-        let error = error.with_request_kind(request_kind.clone());
-        let error = if let Some(retry_times) = retry_times {
-            error.with_retry_times(retry_times)
-        } else {
-            error
-        };
+        let error = error
+            .with_request_kind(request_kind.clone())
+            .with_attempts(attempts);
         self.auth.sanitize_error(error)
     }
 
-    /// `from_gateway` comes from the response headers: the gateway answered
-    /// itself, so a `code` in the body is not a Databend code.
-    fn status_body_to_error(&self, status: StatusCode, body: &[u8], from_gateway: bool) -> Error {
-        if self.transport.is_org_not_found(status, body) {
-            return Error::http_status_message(
+    /// The error of a non-2xx response. A response the gateway answered
+    /// itself, by its headers, has no Databend code in its body.
+    fn status_error(&self, response: &HttpResponseData) -> Error {
+        let (status, body) = (response.status, &response.body[..]);
+        let error = if self.transport.is_org_not_found(status, body) {
+            Error::http_status_message(
                 status,
                 "Organization ID does not exist or has been changed; check org in your DSN or --org <ORG>".into(),
-            );
-        }
-        self.auth
-            .sanitize_error(Error::http_status_from(status, body, from_gateway))
+            )
+        } else {
+            let from_gateway = is_gateway_response(&response.headers);
+            self.auth
+                .sanitize_error(Error::http_status_from(status, body, from_gateway))
+        };
+        error.with_attempts(response.attempts)
     }
 
     /// The exit of every public operation: name the operation, if given,
@@ -673,8 +686,10 @@ impl APIClient {
                         }
                     }
                 }
+                // The DSN counts every attempt, despite its name; 0 still
+                // sends the request once.
                 "retry_count" => {
-                    client.retry_count = parse_dsn_option("retry_count", &v)?;
+                    client.max_attempts = parse_dsn_option::<u32>("retry_count", &v)?.max(1);
                 }
                 "retry_delay_secs" => {
                     client.retry_delay_secs = parse_dsn_option("retry_delay_secs", &v)?;
@@ -1134,14 +1149,22 @@ impl APIClient {
         response: HttpResponseData,
         submitted_id: Option<&str>,
     ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
+        let attempts = response.attempts;
+        // The response is consumed: carry its count over.
+        self.handle_page_inner(response, submitted_id)
+            .await
+            .map_err(|error| error.with_attempts(attempts))
+    }
+
+    async fn handle_page_inner(
+        &self,
+        response: HttpResponseData,
+        submitted_id: Option<&str>,
+    ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
         let is_first = submitted_id.is_some();
         let status = response.status;
         if status != StatusCode::OK {
-            let error = self.status_body_to_error(
-                status,
-                &response.body,
-                is_gateway_response(&response.headers),
-            );
+            let error = self.status_error(&response);
             // A 404 on a page means the query is gone; see `is_query_not_found`.
             return Err(if is_first {
                 error
@@ -1531,12 +1554,12 @@ impl APIClient {
     }
 
     fn decode_detached_page(&self, response: HttpResponseData) -> Result<QueryResponse> {
+        response.with_attempts(self.decode_detached_page_inner(&response))
+    }
+
+    fn decode_detached_page_inner(&self, response: &HttpResponseData) -> Result<QueryResponse> {
         if response.status != StatusCode::OK {
-            return Err(self.status_body_to_error(
-                response.status,
-                &response.body,
-                is_gateway_response(&response.headers),
-            ));
+            return Err(self.status_error(response));
         }
         let from_gateway = is_gateway_response(&response.headers);
         let resp: QueryResponse = self.decode_response(&response.body)?;
@@ -1615,27 +1638,28 @@ impl APIClient {
                 .query_request_helper(request, true, request_kind.clone())
                 .await?;
             if response.status != StatusCode::OK {
-                return Err(self.status_body_to_error(
-                    response.status,
-                    &response.body,
-                    is_gateway_response(&response.headers),
-                ));
+                return Err(self.status_error(&response));
             }
             return Ok(());
         }
-        let resp = builder
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| Error::from_send(e, false))?;
-        check_redirect(&resp)?;
-        if resp.status() != 200 {
-            let status = resp.status();
-            let from_gateway = is_gateway_response(resp.headers());
-            let body = resp.bytes().await.map_err(Error::from_body)?;
-            return Err(Error::http_status_from(status, &body, from_gateway));
+        // One attempt from here: sent once, never retried.
+        let result = async {
+            let resp = builder
+                .headers(headers)
+                .send()
+                .await
+                .map_err(|e| Error::from_send(e, false))?;
+            check_redirect(&resp)?;
+            if resp.status() != 200 {
+                let status = resp.status();
+                let from_gateway = is_gateway_response(resp.headers());
+                let body = resp.bytes().await.map_err(Error::from_body)?;
+                return Err(Error::http_status_from(status, &body, from_gateway));
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        result.map_err(|error| error.with_attempts(1))
     }
 
     pub async fn query_all(
@@ -1862,20 +1886,25 @@ impl APIClient {
         let part = Part::stream_with_length(stream, size).file_name(location.path);
         let form = Form::new().part("upload", part);
         let builder = self.auth.wrap(self.cli.put(endpoint))?;
-        let resp = builder
-            .headers(headers)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| Error::from_send(e, false))?;
-        check_redirect(&resp)?;
-        let status = resp.status();
-        if status != 200 {
-            let from_gateway = is_gateway_response(resp.headers());
-            let body = resp.bytes().await.map_err(Error::from_body)?;
-            return Err(Error::http_status_from(status, &body, from_gateway));
+        // One attempt from here: sent once, never retried.
+        let result = async {
+            let resp = builder
+                .headers(headers)
+                .multipart(form)
+                .send()
+                .await
+                .map_err(|e| Error::from_send(e, false))?;
+            check_redirect(&resp)?;
+            let status = resp.status();
+            if status != 200 {
+                let from_gateway = is_gateway_response(resp.headers());
+                let body = resp.bytes().await.map_err(Error::from_body)?;
+                return Err(Error::http_status_from(status, &body, from_gateway));
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        result.map_err(|error| error.with_attempts(1))
     }
 
     // use base64 encode whenever possible for safety
@@ -1939,45 +1968,50 @@ impl APIClient {
             header_value(HEADER_QUERY_CONTEXT, &session)?,
         );
         let form = Form::new().part("upload", part);
-        let resp = builder
-            .headers(headers)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| Error::from_send(e, false))?;
-        check_redirect(&resp)?;
-        let status = resp.status();
-        if let Some(value) = resp.headers().get(HEADER_QUERY_CONTEXT) {
-            let decoded = value
-                .to_str()
-                .map_err(|e| format!("session header is not valid utf-8: {e}"))
-                .and_then(|value| {
-                    Self::decode_json_header::<SessionState>(HEADER_QUERY_CONTEXT, value)
-                        .map_err(|e| e.to_string())
-                });
-            match decoded {
-                Ok(session) => *self.session_state.lock() = without_invalid_warehouse(session),
-                Err(e) => {
-                    error!("Error decoding session state when loading data: {e}");
+        // One attempt from here: sent once, never retried.
+        let result = async {
+            let resp = builder
+                .headers(headers)
+                .multipart(form)
+                .send()
+                .await
+                .map_err(|e| Error::from_send(e, false))?;
+            check_redirect(&resp)?;
+            let status = resp.status();
+            if let Some(value) = resp.headers().get(HEADER_QUERY_CONTEXT) {
+                let decoded = value
+                    .to_str()
+                    .map_err(|e| format!("session header is not valid utf-8: {e}"))
+                    .and_then(|value| {
+                        Self::decode_json_header::<SessionState>(HEADER_QUERY_CONTEXT, value)
+                            .map_err(|e| e.to_string())
+                    });
+                match decoded {
+                    Ok(session) => *self.session_state.lock() = without_invalid_warehouse(session),
+                    Err(e) => {
+                        error!("Error decoding session state when loading data: {e}");
+                    }
                 }
+            };
+            if status != 200 {
+                let from_gateway = is_gateway_response(resp.headers());
+                let body = resp.bytes().await.map_err(Error::from_body)?;
+                return Err(Error::http_status_from(status, &body, from_gateway));
             }
-        };
-        if status != 200 {
-            let from_gateway = is_gateway_response(resp.headers());
+            // A failed body read means the outcome is unknown; an undecodable
+            // body is a protocol error. The message leaves out the body.
             let body = resp.bytes().await.map_err(Error::from_body)?;
-            return Err(Error::http_status_from(status, &body, from_gateway));
+            serde_json::from_slice(&body).map_err(|e| {
+                Error::protocol(format!(
+                    "fail to decode streaming load response: {:?} error at line {} column {}",
+                    e.classify(),
+                    e.line(),
+                    e.column()
+                ))
+            })
         }
-        // A failed body read means the outcome is unknown; an undecodable
-        // body is a protocol error. The message leaves out the body.
-        let body = resp.bytes().await.map_err(Error::from_body)?;
-        serde_json::from_slice(&body).map_err(|e| {
-            Error::protocol(format!(
-                "fail to decode streaming load response: {:?} error at line {} column {}",
-                e.classify(),
-                e.line(),
-                e.column()
-            ))
-        })
+        .await;
+        result.map_err(|error| error.with_attempts(1))
     }
 
     async fn login(&mut self) -> Result<()> {
@@ -2009,11 +2043,7 @@ impl APIClient {
         }
         if response.status != StatusCode::OK {
             return Err(self
-                .status_body_to_error(
-                    response.status,
-                    &response.body,
-                    is_gateway_response(&response.headers),
-                )
+                .status_error(&response)
                 .with_request_kind(RequestKind::Login));
         }
         let server_version =
@@ -2022,6 +2052,7 @@ impl APIClient {
                     self.auth
                         .sanitize_error(error)
                         .with_request_kind(RequestKind::Login)
+                        .with_attempts(response.attempts)
                 },
             )?;
         if let Some(session_id) = response
@@ -2095,14 +2126,10 @@ impl APIClient {
             .await?;
         if response.status != StatusCode::OK {
             return Err(self
-                .status_body_to_error(
-                    response.status,
-                    &response.body,
-                    is_gateway_response(&response.headers),
-                )
+                .status_error(&response)
                 .with_request_kind(RequestKind::Heartbeat));
         }
-        let json: Value = self.decode_response(&response.body)?;
+        let json: Value = response.with_attempts(self.decode_response(&response.body))?;
         if self.transport.is_cloud_webapi() {
             // Do not log arbitrary Cloud response fields or session values.
             info!("Cloud heartbeat success");
@@ -2197,8 +2224,8 @@ impl APIClient {
         mut submission: Option<&mut QuerySubmission<'_>>,
         allow_replay: bool,
     ) -> Result<HttpResponseData> {
-        let mut retries = 0;
-        let max_retries = self.retry_count;
+        let mut attempts = 0;
+        let max_attempts = self.max_attempts;
         let retry_delay = Duration::from_secs(self.retry_delay_secs);
         // Whether an earlier attempt of this request may have reached the
         // server; a final connect failure then does not make it safe.
@@ -2206,6 +2233,7 @@ impl APIClient {
         let is_submission = matches!(request_kind, RequestKind::QueryStart);
 
         loop {
+            attempts += 1;
             // Use the latest Cloud session header on retries, even if the
             // previous response body could not be read.
             self.transport
@@ -2232,21 +2260,16 @@ impl APIClient {
                     if let Some(reason) = Self::retry_reason_for_reqwest(&err)
                         .filter(|_| allow_replay || err.is_connect())
                     {
-                        if retries >= max_retries.saturating_sub(1) {
+                        if attempts >= max_attempts {
                             return Err(self.with_request_context(
                                 Error::from_send(err, maybe_sent),
                                 &request_kind,
-                                Some(retries),
+                                attempts,
                             ));
                         }
-                        retries += 1;
                         warn!(
-                            "retry {}/{} for {} due to: {} (error: {}), retrying after {} seconds",
-                            retries,
-                            max_retries,
+                            "attempt {attempts}/{max_attempts} for {} failed: {reason} (error: {err}), retrying after {} seconds",
                             request.url(),
-                            reason,
-                            err,
                             retry_delay.as_secs(),
                         );
                         sleep(jitter(retry_delay)).await;
@@ -2255,7 +2278,7 @@ impl APIClient {
                     return Err(self.with_request_context(
                         Error::from_send(err, maybe_sent),
                         &request_kind,
-                        Some(retries),
+                        attempts,
                     ));
                 }
             };
@@ -2263,11 +2286,11 @@ impl APIClient {
             let status = response.status();
             let headers = response.headers().clone();
             if let Some(err) = redirect_error(request.url(), status, &headers) {
-                return Err(err.with_request_kind(request_kind.clone()));
+                return Err(self.with_request_context(err, &request_kind, attempts));
             }
             self.transport
                 .observe_response(&headers)
-                .map_err(|error| error.with_request_kind(request_kind.clone()))?;
+                .map_err(|error| self.with_request_context(error, &request_kind, attempts))?;
             let body = match response.bytes().await {
                 Ok(body) => body,
                 // The status alone establishes the rejection; the body only
@@ -2278,21 +2301,16 @@ impl APIClient {
                         .or_else(|| self.transport.body_error_fallback())
                         .filter(|_| self.transport.allow_replay_body(&request_kind))
                     {
-                        if retries >= max_retries.saturating_sub(1) {
+                        if attempts >= max_attempts {
                             return Err(self.with_request_context(
                                 Error::from_body(err),
                                 &request_kind,
-                                Some(retries),
+                                attempts,
                             ));
                         }
-                        retries += 1;
                         warn!(
-                            "retry {}/{} for {} due to: {} (error: {}), retrying after {} seconds",
-                            retries,
-                            max_retries,
+                            "attempt {attempts}/{max_attempts} for {} failed: {reason} (error: {err}), retrying after {} seconds",
                             request.url(),
-                            reason,
-                            err,
                             retry_delay.as_secs(),
                         );
                         sleep(jitter(retry_delay)).await;
@@ -2301,7 +2319,7 @@ impl APIClient {
                     return Err(self.with_request_context(
                         Error::from_body(err),
                         &request_kind,
-                        Some(retries),
+                        attempts,
                     ));
                 }
             };
@@ -2324,18 +2342,16 @@ impl APIClient {
                 && status == StatusCode::SERVICE_UNAVAILABLE
                 && (allow_replay || is_submission && not_run)
             {
-                if retries >= max_retries.saturating_sub(1) {
+                if attempts >= max_attempts {
                     return Ok(HttpResponseData {
                         status,
                         headers,
                         body,
+                        attempts,
                     });
                 }
-                retries += 1;
                 warn!(
-                    "retry {}/{} for {} due to: service unavailable (503), server may be starting, retrying after {} seconds",
-                    retries,
-                    max_retries,
+                    "attempt {attempts}/{max_attempts} for {} failed: service unavailable (503), retrying after {} seconds",
                     request.url(),
                     retry_delay.as_secs()
                 );
@@ -2345,9 +2361,8 @@ impl APIClient {
 
             if status == StatusCode::UNAUTHORIZED
                 && self.auth.can_reload()
-                && retries < max_retries.saturating_sub(1)
+                && attempts < max_attempts
             {
-                retries += 1;
                 request.headers_mut().remove(reqwest::header::AUTHORIZATION);
                 let builder = RequestBuilder::from_parts(self.cli.clone(), request);
                 request = self
@@ -2356,9 +2371,7 @@ impl APIClient {
                     .build()
                     .map_err(Error::from_build)?;
                 warn!(
-                    "retry {}/{} for {} due to: authentication token reloaded, retrying after {} seconds",
-                    retries,
-                    max_retries,
+                    "attempt {attempts}/{max_attempts} for {} failed: authentication token reloaded, retrying after {} seconds",
                     request.url(),
                     retry_delay.as_secs()
                 );
@@ -2368,11 +2381,12 @@ impl APIClient {
 
             self.transport
                 .validate_query_session(status, &request_kind, &body)
-                .map_err(|error| error.with_request_kind(request_kind.clone()))?;
+                .map_err(|error| self.with_request_context(error, &request_kind, attempts))?;
             return Ok(HttpResponseData {
                 status,
                 headers,
                 body,
+                attempts,
             });
         }
     }
@@ -2642,7 +2656,7 @@ impl Default for APIClient {
             server_version: None,
             capability: Default::default(),
             queries_need_heartbeat: Default::default(),
-            retry_count: 3,
+            max_attempts: 3,
             retry_delay_secs: 10,
         }
     }
@@ -2720,7 +2734,7 @@ mod test {
             message.contains("set sslmode=disable in the DSN"),
             "{message}"
         );
-        assert!(!message.contains("retry_times="), "{message}");
+        assert!(!message.contains("attempts="), "{message}");
     }
 
     #[tokio::test]

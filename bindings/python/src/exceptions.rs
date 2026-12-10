@@ -67,7 +67,7 @@ fn exception_for_sql_state(sql_state: &str, msg: String) -> PyErr {
 }
 
 /// Map a driver error to a PEP-249 exception carrying `code`, `sqlstate`
-/// and `query_id` attributes. The class follows the SQLSTATE.
+/// `query_id` and `attempts` attributes. The class follows the SQLSTATE.
 pub fn map_error_to_exception(error: DriverError) -> PyErr {
     let exception = exception_for_sql_state(error.sql_state(), error.to_string());
     // Async calls convert errors on a Tokio worker: attach only while the
@@ -79,6 +79,7 @@ pub fn map_error_to_exception(error: DriverError) -> PyErr {
         let _ = value.setattr("code", error.code());
         let _ = value.setattr("sqlstate", error.sql_state());
         let _ = value.setattr("query_id", error.query_id());
+        let _ = value.setattr("attempts", error.attempts());
     });
     exception
 }

@@ -115,7 +115,8 @@ struct ErrorData {
     kind: ErrorKind,
     request_kind: Option<RequestKind>,
     query_id: Option<String>,
-    retry_times: Option<u32>,
+    /// How many times the request that failed was sent; 0 if none was.
+    attempts: u32,
     /// The request may have reached the server and taken effect: the error
     /// does not tell whether it did.
     maybe_sent: bool,
@@ -239,7 +240,7 @@ impl Error {
             kind,
             request_kind: None,
             query_id: None,
-            retry_times: None,
+            attempts: 0,
             maybe_sent: false,
             unknown_outcome: None,
         }))
@@ -327,8 +328,12 @@ impl Error {
         self
     }
 
-    pub fn with_retry_times(mut self, retry_times: u32) -> Self {
-        self.0.retry_times = Some(retry_times);
+    /// Record how many times the request that failed was sent, unless the
+    /// innermost request already did.
+    pub(crate) fn with_attempts(mut self, attempts: u32) -> Self {
+        if self.0.attempts == 0 {
+            self.0.attempts = attempts;
+        }
         self
     }
 
@@ -349,9 +354,12 @@ impl Error {
         self.0.request_kind.as_ref()
     }
 
-    /// The number of retries after the first attempt, if recorded.
-    pub fn retry_times(&self) -> Option<u32> {
-        self.0.retry_times
+    /// How many times the driver sent the request that failed, including
+    /// the first time: more than 1 if it retried it. `0` if no request was
+    /// sent, such as for an invalid argument. It reaches the DSN's
+    /// `retry_count` once the driver gave up retrying.
+    pub fn attempts(&self) -> u32 {
+        self.0.attempts
     }
 
     /// The ID of the query the error belongs to, if known, to look the
@@ -594,8 +602,8 @@ impl std::fmt::Display for Error {
             write!(f, "{separator}query_id={id}")?;
             separator = " ";
         }
-        if let Some(retries) = self.retry_times().filter(|n| *n > 1) {
-            write!(f, "{separator}retry_times={retries}")?;
+        if self.attempts() > 1 {
+            write!(f, "{separator}attempts={}", self.attempts())?;
             separator = " ";
         }
         if separator == " " {
@@ -714,7 +722,8 @@ mod tests {
             br#"{"error":{"code":1025,"message":"Unknown table","sql_state":"42P01"}}"#,
         )
         .with_query_id("statement-id")
-        .with_retry_times(2)
+        .with_attempts(2)
+        .with_attempts(3)
         .with_request_kind(RequestKind::QueryStart)
         .with_request_kind(RequestKind::QueryKill)
         .with_query_id("target-id");
@@ -723,10 +732,11 @@ mod tests {
         assert_eq!(error.sql_state(), "42P01");
         assert_eq!(error.status_code(), Some(StatusCode::BAD_REQUEST));
         assert_eq!(error.query_id(), Some("target-id"));
-        assert_eq!(error.retry_times(), Some(2));
+        // The innermost request's count is kept.
+        assert_eq!(error.attempts(), 2);
         assert_eq!(
             error.to_string(),
-            "[request_kind=query/kill query_id=target-id retry_times=2]: HttpError: (400 Bad Request) [1025]Unknown table"
+            "[request_kind=query/kill query_id=target-id attempts=2]: HttpError: (400 Bad Request) [1025]Unknown table"
         );
     }
 

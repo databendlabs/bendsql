@@ -139,7 +139,10 @@ Rust, Python and Node.js.
   replacement, a kill's target, or a streaming load. Errors decoding or
   converting a query's results carry it too; local errors carry none.
   Whether it is set does not say whether the request reached the server:
-  decide on retries by `sql_state()`. `RowIterator::query_id()` and
+  decide on retries by `sql_state()`. `attempts()` (Python `attempts`, Node
+  `attempts`) is how many times the driver sent the failed request,
+  including the first: it equals the DSN's `retry_count`, which limits all
+  attempts, once the driver gave up retrying. `RowIterator::query_id()` and
   `RowStatsIterator::query_id()` return the ID of the query the rows belong
   to.
 - SQLSTATE comes from the server (`sql_state` in the error, sent since
@@ -186,7 +189,9 @@ Rust, Python and Node.js.
   variant with an optional `source`, and `FromValue` is new. `ErrorKind` no
   longer converts into `Error`; build errors with `Error::bad_argument`,
   `protocol`, `protocol_with_source`, `io` or `from_value`. Read request metadata with `request_kind()`, `query_id()` and
-  `retry_times()`. Server errors expose `code()`, `sql_state()` and
+  `attempts()`, which replaces `retry_times()`: it counts the first attempt
+  too, is `0` when no request was sent, and is set for every failed request,
+  including one that ended in an HTTP error after retries. Server errors expose `code()`, `sql_state()` and
   `server_error()`. A SQL error now carries the query ID, so its message
   includes `query_id=...`. `std::io::Error` no longer converts implicitly to
   `databend_client::Error`; use `.map_err(|e| Error::io(e.to_string()))` for

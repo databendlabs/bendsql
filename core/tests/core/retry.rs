@@ -1335,6 +1335,43 @@ async fn a_kill_rejected_locally_names_its_target() {
 }
 
 #[tokio::test]
+async fn errors_count_every_attempt_of_the_failed_request() {
+    let unavailable = r#"{"error":{"kind":"NoAvailableInstance","message":"busy"}}"#;
+    // Retried until the DSN's retry_count, which limits all attempts.
+    for retry_count in [1u32, 3] {
+        let handler: Arc<ResponseHandler> =
+            Arc::new(move |_, _| (503, "application/json", unavailable.to_string()));
+        let (port, requests, server) = spawn_test_server(handler);
+        let client = APIClient::new(&build_dsn(port, retry_count, ""), None)
+            .await
+            .unwrap();
+        let err = client.query_all("SELECT 1", None).await.err().unwrap();
+        assert_eq!(requests.lock().unwrap().len(), retry_count as usize);
+        assert_eq!(err.attempts(), retry_count, "{err}");
+        server.abort();
+    }
+    // A SQL error and a load: sent once.
+    let handler: Arc<ResponseHandler> = Arc::new(|_, _| {
+        let body = r#"{"error":{"code":1025,"message":"Unknown table"}}"#;
+        (400, "application/json", body.to_string())
+    });
+    let (port, _requests, server) = spawn_test_server(handler);
+    let client = APIClient::new(&build_dsn(port, 3, ""), None).await.unwrap();
+    let err = client.query_all("SELECT 1", None).await.err().unwrap();
+    assert_eq!(err.attempts(), 1, "{err}");
+    let err = client
+        .streaming_load("INSERT INTO t VALUES", reader(), "f")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.attempts(), 1, "{err}");
+    // Nothing sent.
+    let err = client.kill_query("").await.err().unwrap();
+    assert_eq!(err.attempts(), 0, "{err}");
+    server.abort();
+}
+
+#[tokio::test]
 async fn gateway_codes_in_http_errors_are_not_databend_codes() {
     for (gateway, code, state) in [(true, None, "XX000"), (false, Some(1004), "3D000")] {
         let handler: Arc<ResponseHandler> = Arc::new(|_, _| {
@@ -1430,6 +1467,7 @@ async fn retry_401_auth_reload_stops_at_max_retries() {
     assert_eq!(err.code(), Some(3900), "{err}");
     assert_eq!(err.sql_state(), "28000", "{err}");
     assert_eq!(requests.lock().unwrap().len(), retry_count as usize);
+    assert_eq!(err.attempts(), retry_count, "{err}");
 
     server.abort();
     let _ = std::fs::remove_file(&token_file);

@@ -27,6 +27,9 @@ class Error(Exception):
     sqlstate: str
     # ID of the query the error belongs to, if known.
     query_id: Optional[str]
+    # How many times the driver sent the failed request, including the first:
+    # above 1 if it retried; 0 if no request was sent.
+    attempts: int
 
 class InterfaceError(Error): ...
 class DatabaseError(Error): ...

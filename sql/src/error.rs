@@ -64,6 +64,14 @@ impl Error {
         self.0.query_id()
     }
 
+    /// How many times the driver sent the request that failed, including
+    /// the first time: more than 1 if it retried it, and the DSN's
+    /// `retry_count` once it gave up. `0` if no request was sent, such as for
+    /// an invalid argument or a result conversion.
+    pub fn attempts(&self) -> u32 {
+        self.0.attempts()
+    }
+
     /// Record the query the error belongs to, if known and none is yet. For
     /// the driver's result conversions; not part of the public API.
     #[doc(hidden)]

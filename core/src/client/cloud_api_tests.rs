@@ -337,7 +337,7 @@ async fn unsent_submission_restores_previous_query_id() {
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("retry_times=2"), "{error}");
+            assert!(error.contains("attempts=3"), "{error}");
             assert_eq!(client.last_query_id(), previous_id);
         }
     }
@@ -1544,5 +1544,5 @@ async fn cloud_submission_retries_connect_errors_before_sending_bytes() {
         .await
         .err()
         .unwrap();
-    assert_eq!(err.retry_times(), Some(2), "{err:?}");
+    assert_eq!(err.attempts(), 3, "{err:?}");
 }

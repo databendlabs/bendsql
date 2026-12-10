@@ -16,7 +16,7 @@ use databend_driver::{Error as DriverError, Result as DriverResult};
 use napi::{bindgen_prelude::*, Env, JsError, JsObject};
 
 /// A driver result for an async method: rejects with a JS `Error` that
-/// carries `code`/`sqlState`, `errorCode` and `queryId`.
+/// carries `code`/`sqlState`, `errorCode`, `queryId` and `attempts`.
 ///
 /// The JS object can only be built on the JS thread, where napi-rs converts
 /// the return value. An `Err` already converted to `napi::Error` could not
@@ -79,5 +79,6 @@ fn error_object(env: Env, error: &DriverError) -> Result<JsObject> {
     if let Some(query_id) = error.query_id() {
         object.set_named_property("queryId", query_id)?;
     }
+    object.set_named_property("attempts", error.attempts())?;
     Ok(object)
 }

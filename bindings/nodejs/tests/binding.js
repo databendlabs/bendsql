@@ -481,6 +481,7 @@ Then("SQL error should report code, SQLSTATE and query ID", async function () {
     assert.equal(err.sqlState, "42P01", err.message);
     assert.equal(err.code, "42P01", err.message);
     assert.ok(err.queryId, err.message);
+    assert.equal(err.attempts, 1, err.message);
   }
 });
 

@@ -376,7 +376,7 @@ async fn detached_kill_is_not_replayed_after_its_response_began() {
         assert_eq!(requests(&server).len(), 1, "cloud={cloud}: {err:?}");
         assert!(matches!(err.request_kind(), Some(RequestKind::QueryKill)));
         assert_eq!(err.query_id(), Some("other"));
-        assert_eq!(err.retry_times(), Some(0));
+        assert_eq!(err.attempts(), 1);
         assert!(
             !err.to_string().contains("request_kind=query/start"),
             "{err}"
@@ -400,7 +400,10 @@ async fn detached_kill_is_not_replayed_after_a_timeout() {
     .await
     .unwrap();
     client.build_client(None).await.unwrap();
-    assert!(client.retry_count > 1, "native retries timeouts by default");
+    assert!(
+        client.max_attempts > 1,
+        "native retries timeouts by default"
+    );
     assert!(client.kill_query("other").await.is_err());
     assert_eq!(
         requests(&server).len(),
@@ -421,7 +424,12 @@ fn only_query_not_found_404s_are_recognized() {
         ),
         (
             APIClient::default()
-                .status_body_to_error(StatusCode::NOT_FOUND, query_body.as_bytes(), false)
+                .status_error(&HttpResponseData {
+                    status: StatusCode::NOT_FOUND,
+                    headers: HeaderMap::new(),
+                    body: Bytes::from(query_body),
+                    attempts: 1,
+                })
                 .with_request_kind(RequestKind::QueryKill),
             true,
         ),
@@ -518,6 +526,7 @@ async fn corrupt_arrow_batch_still_records_the_server_query_id() {
         status: StatusCode::OK,
         headers,
         body: Bytes::from(bytes),
+        attempts: 1,
     };
     let err = client
         .handle_page(response, Some("client-id"))
