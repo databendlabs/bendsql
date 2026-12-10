@@ -401,6 +401,37 @@ async fn password_change_poll_retries_with_new_password_after_401() {
 }
 
 #[tokio::test]
+async fn a_failed_password_change_poll_counts_both_sends() {
+    let poll_uri = "/v1/query/query-id/page/1";
+    let handler: Arc<ResponseHandler> = Arc::new(move |idx, _| match idx {
+        0 => (
+            200,
+            "application/json",
+            password_change_response("Running", Some(poll_uri)).to_string(),
+        ),
+        // The old password is rejected, and the poll with the new one fails.
+        1 => (401, "application/json", unauthorized_json_body()),
+        _ => (
+            500,
+            "application/json",
+            r#"{"error":{"code":1001,"message":"boom"}}"#.to_string(),
+        ),
+    });
+    let (port, requests, server) = spawn_test_server(handler);
+    let client = APIClient::new(&password_change_dsn(port), None)
+        .await
+        .unwrap();
+    let err = client
+        .query_all("ALTER USER 'alice' IDENTIFIED BY 'new'", None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert_eq!(err.attempts(), 2, "{err}");
+    server.abort();
+}
+
+#[tokio::test]
 async fn password_change_failure_and_other_user_keep_old_credentials() {
     let poll_uri = "/v1/query/query-id/page/1";
     let handler: Arc<ResponseHandler> = Arc::new(move |idx, req| {

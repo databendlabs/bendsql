@@ -124,19 +124,29 @@ pub async fn presign_upload_to_stage(
     let (url, mut headers) = parse_presigned(&presigned, true).map_err(Error::bad_argument)?;
     headers.insert(CONTENT_LENGTH, HeaderValue::from(size));
     let (client, redirected) = presign_client()?;
-    let builder = client.put(url).headers(headers);
     let stream = Body::wrap_stream(ReaderStream::new(data));
-    let resp = builder
+    // Built before sending, so an invalid request is reported as not sent.
+    let request = client
+        .put(url)
+        .headers(headers)
         .body(stream)
-        .send()
-        .await
-        .map_err(|e| Error::from_send(e, redirected.load(Ordering::Relaxed)))?;
-    let status = resp.status();
-    let body = resp.bytes().await.map_err(Error::from_body)?;
-    match status {
-        StatusCode::OK => Ok(()),
-        _ => Err(Error::http_status(status, &body)),
+        .build()
+        .map_err(Error::from_build)?;
+    // Sent once, never retried.
+    let result = async {
+        let resp = client
+            .execute(request)
+            .await
+            .map_err(|e| Error::from_send(e, redirected.load(Ordering::Relaxed)))?;
+        let status = resp.status();
+        let body = resp.bytes().await.map_err(Error::from_body)?;
+        match status {
+            StatusCode::OK => Ok(()),
+            _ => Err(Error::http_status(status, &body)),
+        }
     }
+    .await;
+    result.map_err(|error| error.with_attempts(1))
 }
 
 pub async fn presign_download_from_stage(
@@ -150,12 +160,17 @@ pub async fn presign_download_from_stage(
     }
     let (url, headers) = parse_presigned(&presigned, false).map_err(Error::bad_argument)?;
     let (client, redirected) = presign_client()?;
-    let resp = client
+    let request = client
         .get(url)
         .headers(headers)
-        .send()
+        .build()
+        .map_err(Error::from_build)?;
+    // Sent once, never retried. A local file error is not the request's.
+    let sent = |error: Error| error.with_attempts(1);
+    let resp = client
+        .execute(request)
         .await
-        .map_err(|e| Error::from_send(e, redirected.load(Ordering::Relaxed)))?;
+        .map_err(|e| sent(Error::from_send(e, redirected.load(Ordering::Relaxed))))?;
     let status = resp.status();
     match status {
         StatusCode::OK => {
@@ -164,7 +179,7 @@ pub async fn presign_download_from_stage(
                 .map_err(|e| Error::file_io("create file", local_path, e))?;
             let mut body = resp.bytes_stream();
             while let Some(chunk) = body.next().await {
-                let chunk = chunk.map_err(Error::from_body)?;
+                let chunk = chunk.map_err(|e| sent(Error::from_body(e)))?;
                 file.write_all(&chunk)
                     .await
                     .map_err(|e| Error::file_io("write to file", local_path, e))?;
@@ -178,7 +193,7 @@ pub async fn presign_download_from_stage(
                 .map_err(|e| Error::file_io("read file metadata for", local_path, e))?;
             Ok(metadata.len())
         }
-        _ => Err(Error::http_status(status, b"")),
+        _ => Err(sent(Error::http_status(status, b""))),
     }
 }
 
@@ -229,6 +244,7 @@ mod tests {
             parent.path().display()
         )));
         assert!(err.source().unwrap().is::<std::io::Error>());
+        assert_eq!(err.attempts(), 0);
     }
 
     #[tokio::test]
@@ -236,6 +252,7 @@ mod tests {
         let closed = closed_port().await;
         let err = upload(format!("http://127.0.0.1:{closed}/key")).await;
         assert!(err.is_connect_failed(), "{err:?}");
+        assert_eq!(err.attempts(), 1, "{err:?}");
 
         // The first hop receives the whole PUT, then redirects to a closed
         // port or to an unsupported scheme.
@@ -245,7 +262,49 @@ mod tests {
         ] {
             let err = upload_redirected_to(location).await;
             assert!(err.is_outcome_unknown(), "{err:?}");
+            assert_eq!(err.attempts(), 1, "{err:?}");
         }
+    }
+
+    /// Answer one request with `status` and a body cut short when `cut`.
+    async fn answer_once(status: u16, cut: bool) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut chunk = [0_u8; 1024];
+            let _ = stream.read(&mut chunk).await;
+            let reply = if cut {
+                format!("HTTP/1.1 {status} X\r\nContent-Length: 100\r\nConnection: close\r\n\r\nab")
+            } else {
+                format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            };
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn presigned_requests_count_one_attempt_once_sent() {
+        // A non-200 answer and a body cut short, for upload and download.
+        for (status, cut) in [(403, false), (200, true)] {
+            let port = answer_once(status, cut).await;
+            let err = upload(format!("http://127.0.0.1:{port}/key")).await;
+            assert_eq!(err.attempts(), 1, "{status} {cut}: {err:?}");
+
+            let dir = tempfile::tempdir().unwrap();
+            let port = answer_once(status, cut).await;
+            let mut download = presigned(&format!("http://127.0.0.1:{port}/key"), &[]);
+            download.method = "GET".to_string();
+            let err = presign_download_from_stage(download, &dir.path().join("f"))
+                .await
+                .unwrap_err();
+            assert_eq!(err.attempts(), 1, "{status} {cut}: {err:?}");
+        }
+        // Not sent: an invalid presigned request, or a local file error.
+        let err = upload("not a url".to_string()).await;
+        assert_eq!(err.attempts(), 0, "{err:?}");
     }
 
     async fn upload_redirected_to(location: String) -> Error {

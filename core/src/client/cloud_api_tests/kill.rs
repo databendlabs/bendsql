@@ -724,7 +724,15 @@ async fn kill_gives_up_after_the_registration_wait_for_a_dropped_submission() {
     let start = Instant::now();
     let result = client.kill_query(&sent_id).await;
     let elapsed = start.elapsed();
-    assert!(result.is_err_and(|e| e.is_query_not_found()));
+    let err = result.unwrap_err();
+    assert!(err.is_query_not_found());
+    // Every resend of the kill counts.
+    let kills = requests(&server)
+        .iter()
+        .filter(|(_, path)| path.ends_with("/kill"))
+        .count();
+    assert!(kills > 1, "{kills}");
+    assert_eq!(err.attempts() as usize, kills, "{err}");
     assert!(elapsed >= KILL_REGISTRATION_SLACK - Duration::from_millis(100));
     assert!(
         elapsed < KILL_REGISTRATION_SLACK + Duration::from_secs(2),

@@ -337,6 +337,14 @@ impl Error {
         self
     }
 
+    /// Count `earlier` attempts the driver made of the same request before
+    /// the call that failed, such as before resending it with new
+    /// credentials.
+    pub(crate) fn add_attempts(mut self, earlier: u32) -> Self {
+        self.0.attempts = self.0.attempts.saturating_add(earlier);
+        self
+    }
+
     /// Mark that the request may have taken effect although it failed.
     pub(crate) fn with_unknown_outcome(mut self, reason: &'static str) -> Self {
         self.0.maybe_sent = true;
@@ -365,11 +373,13 @@ impl Error {
     /// The ID of the query the error belongs to, if known, to look the
     /// query up on the server.
     ///
-    /// Errors of a request carry the ID of the query the operation was about:
-    /// the submitted one, or the server's replacement, for a query; the
-    /// target for a kill; the load for a streaming load. Errors converting a
-    /// result carry it when the result knows it, and local errors, such as an
-    /// invalid argument, none.
+    /// Errors of an operation carry the ID of the query it was about: the
+    /// submitted one, or the server's replacement, for a query; the target
+    /// for a kill; the load for a streaming load. That includes an error
+    /// raised before the request was sent, such as an invalid argument, with
+    /// the ID the operation would have sent: the server then never saw it.
+    /// Errors converting a result carry it when the result knows it; errors
+    /// outside an operation carry none.
     ///
     /// Whether it is set says nothing about whether the request reached the
     /// server: use [`Error::sql_state`] to decide on a retry.

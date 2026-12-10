@@ -137,11 +137,12 @@ Rust, Python and Node.js.
   start with `APIError:`. `query_id()` names the query an operation was
   about, to look it up on the server: the submitted one or the server's
   replacement, a kill's target, or a streaming load. Errors decoding or
-  converting a query's results carry it too; local errors carry none.
+  converting a query's results carry it too. An error raised before the
+  request was sent can carry the ID it would have sent.
   Whether it is set does not say whether the request reached the server:
   decide on retries by `sql_state()`. `attempts()` (Python `attempts`, Node
   `attempts`) is how many times the driver sent the failed request,
-  including the first: it equals the DSN's `max_attempts` once the driver
+  including the first: it reaches the DSN's `max_attempts` once the driver
   gave up retrying.
 - The DSN option `max_attempts` (default 3) limits how many times a request
   is sent, including the first. `retry_count` is a deprecated alias with

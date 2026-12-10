@@ -1422,9 +1422,13 @@ impl APIClient {
                     .wrap_with_password(builder(), password)
                     .build()
                     .map_err(Error::from_build)?;
+                // One poll, sent again: count the attempts of both sends.
+                let earlier = response.attempts;
                 response = self
                     .query_request_helper(request, false, RequestKind::QueryPage)
-                    .await?;
+                    .await
+                    .map_err(|error| error.add_attempts(earlier))?;
+                response.attempts = response.attempts.saturating_add(earlier);
             }
         }
         Ok(response)
@@ -1466,14 +1470,19 @@ impl APIClient {
         // `None` if the deadline does not fit in an `Instant`: no deadline.
         let deadline = Instant::now().checked_add(self.kill_registration_wait());
         let mut delay = Duration::from_millis(50);
+        // One kill, sent again while the query registers: an error counts
+        // the attempts of every send.
+        let mut earlier = 0;
         loop {
             let result = self
                 .end_query_inner(query_id, true, target.node_id.as_deref())
-                .await;
+                .await
+                .map_err(|error| error.add_attempts(earlier));
             let error = match result {
                 Err(e) if target.retry_not_found && e.is_query_not_found() => e,
                 result => return result,
             };
+            earlier = error.attempts();
             let now = Instant::now();
             if deadline.is_some_and(|deadline| now >= deadline) {
                 return Err(error);
