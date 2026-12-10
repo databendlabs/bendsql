@@ -102,7 +102,6 @@ impl Pages {
             need_progress,
             accept_arrow,
             None,
-            None,
         )
     }
 
@@ -113,7 +112,6 @@ impl Pages {
         need_progress: bool,
         accept_arrow: bool,
         password_change: Option<PasswordChange>,
-        submitted_id: Option<&str>,
     ) -> Result<Self> {
         let mut s = Self {
             query_id: first_response.id.clone(),
@@ -131,9 +129,9 @@ impl Pages {
         // Settle a confirmed password change before reporting an unrelated
         // invalid routing field.
         s.handle_password_change_response(&first_response)
-            .map_err(|error| s.first_response_error(error, submitted_id))?;
+            .map_err(|error| s.query_error(error))?;
         if let Err(error) = s.client.check_response_fields(&first_response) {
-            let error = s.first_response_error(error, submitted_id);
+            let error = s.query_error(error);
             // A running result is not registered for heartbeats yet, so
             // `Drop` would not release it.
             // An unusable ID cannot name the query in a cleanup request.
@@ -150,25 +148,15 @@ impl Pages {
         Ok(s)
     }
 
-    /// Name the query an error of its first response belongs to: by the
-    /// server's ID if it is usable, else by the ID this client submitted.
-    fn first_response_error(&self, error: Error, submitted_id: Option<&str>) -> Error {
-        match self.reported_id().or(submitted_id) {
-            Some(id) => self.client.sanitize_error(error.or_query_id(id)),
-            None => error,
-        }
+    /// The exit of every error of this query: name it by the server's ID if
+    /// usable, then redact. The submission names it by the submitted ID
+    /// otherwise.
+    fn query_error(&self, error: Error) -> Error {
+        Self::name_error(&self.client, self.reported_id(), error)
     }
 
-    /// An error of a later request is reported for the whole statement,
-    /// which the server already accepted: a page that failed to reach the
-    /// server does not make resubmitting the statement safe.
-    fn statement_error(client: &APIClient, query_id: Option<&str>, error: Error) -> Error {
-        let error = error.after_acceptance();
-        let error = match query_id {
-            Some(id) => error.or_query_id(id),
-            None => error,
-        };
-        client.sanitize_error(error)
+    fn name_error(client: &APIClient, query_id: Option<&str>, error: Error) -> Error {
+        client.sanitize_error(error.or_query_id(query_id))
     }
 
     /// The query ID to name in errors, if the server gave a usable one.
@@ -210,7 +198,11 @@ impl Pages {
         let query_id = self.reported_id().map(str::to_string);
         self.wait_for_schema_inner(need_progress)
             .await
-            .map_err(|error| Self::statement_error(&client, query_id.as_deref(), error))
+            // A later request failing to arrive does not make resubmitting
+            // the accepted statement safe.
+            .map_err(|error| {
+                Self::name_error(&client, query_id.as_deref(), error.after_acceptance())
+            })
     }
 
     async fn wait_for_schema_inner(
@@ -277,11 +269,9 @@ impl Stream for Pages {
         // Every error of a later page belongs to this query, whose ID the
         // first page validated.
         match self.as_mut().poll_pages(cx) {
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(Self::statement_error(
-                &self.client,
-                self.reported_id(),
-                error,
-            )))),
+            Poll::Ready(Some(Err(error))) => {
+                Poll::Ready(Some(Err(self.query_error(error.after_acceptance()))))
+            }
             other => other,
         }
     }

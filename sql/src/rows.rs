@@ -345,13 +345,7 @@ impl RowIterator {
         T: TryFrom<Row>,
         T::Error: std::fmt::Display + 'static,
     {
-        T::try_from(row).map_err(|e| {
-            let error = from_row_error::<T, _>(e);
-            match &self.query_id {
-                Some(id) => error.with_query_id(id),
-                None => error,
-            }
-        })
+        T::try_from(row).map_err(|e| from_row_error::<T, _>(e).with_query_id(self.query_id()))
     }
 
     pub async fn try_collect<T>(mut self) -> Result<Vec<T>>

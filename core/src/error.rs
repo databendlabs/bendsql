@@ -354,7 +354,17 @@ impl Error {
         self.0.retry_times
     }
 
-    /// The ID of the query the error belongs to, if known.
+    /// The ID of the query the error belongs to, if known, to look the
+    /// query up on the server.
+    ///
+    /// Errors of a request carry the ID of the query the operation was about:
+    /// the submitted one, or the server's replacement, for a query; the
+    /// target for a kill; the load for a streaming load. Errors converting a
+    /// result carry it when the result knows it, and local errors, such as an
+    /// invalid argument, none.
+    ///
+    /// Whether it is set says nothing about whether the request reached the
+    /// server: use [`Error::sql_state`] to decide on a retry.
     pub fn query_id(&self) -> Option<&str> {
         self.0.query_id.as_deref()
     }
@@ -395,11 +405,10 @@ impl Error {
     }
 
     /// Set the query ID unless one is known.
-    pub(crate) fn or_query_id(self, query_id: &str) -> Self {
-        if self.0.query_id.is_some() {
-            self
-        } else {
-            self.with_query_id(query_id)
+    pub(crate) fn or_query_id(self, query_id: Option<&str>) -> Self {
+        match query_id {
+            Some(id) if self.0.query_id.is_none() => self.with_query_id(id),
+            _ => self,
         }
     }
 

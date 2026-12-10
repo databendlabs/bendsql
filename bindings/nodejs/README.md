@@ -114,7 +114,9 @@ A failed call rejects with an `Error` (typed as `DatabendError`) that has:
   maps it from `errorCode`. Errors raised by the driver use, for example,
   `08001` when the connection cannot be established and `22023` for an
   invalid argument.
-- `queryId`: the ID of the query the error belongs to, if known.
+- `queryId`: the ID of the query the error belongs to, if known. It is for
+  looking the query up on the server; whether it is set does not say whether
+  the request reached the server, so decide on retries by `code`.
 
 `RowIterator.next()` and `RowIteratorExt.next()` resolve to such an `Error`
 instead of rejecting.

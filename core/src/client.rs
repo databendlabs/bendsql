@@ -385,31 +385,17 @@ impl APIClient {
         }
     }
 
-    fn request_query_id(request: &Request) -> Option<String> {
-        request
-            .headers()
-            .get(HEADER_QUERY_ID)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.to_string())
-    }
-
-    /// Attach the request metadata, then redact credentials: the metadata is
-    /// reported too.
+    /// Name the request that failed and its retries. The operation names
+    /// its query; see `finish`.
     fn with_request_context(
         &self,
         error: Error,
         request_kind: &RequestKind,
-        request: &Request,
         retry_times: Option<u32>,
     ) -> Error {
         let error = error.with_request_kind(request_kind.clone());
         let error = if let Some(retry_times) = retry_times {
             error.with_retry_times(retry_times)
-        } else {
-            error
-        };
-        let error = if let Some(query_id) = Self::request_query_id(request) {
-            error.with_query_id(query_id)
         } else {
             error
         };
@@ -427,6 +413,26 @@ impl APIClient {
         }
         self.auth
             .sanitize_error(Error::http_status_from(status, body, from_gateway))
+    }
+
+    /// The exit of every public operation: name the operation, if given,
+    /// over the request that failed inside it, and the operation's query,
+    /// unless a server response named one; then redact credentials, which
+    /// the metadata may carry too. Requests name only themselves, and a
+    /// response only the query it names; no other code attaches a query ID.
+    fn finish<T>(
+        &self,
+        result: Result<T>,
+        kind: Option<RequestKind>,
+        query_id: Option<&str>,
+    ) -> Result<T> {
+        result.map_err(|error| {
+            let error = match kind {
+                Some(kind) => error.with_request_kind(kind),
+                None => error,
+            };
+            self.auth.sanitize_error(error.or_query_id(query_id))
+        })
     }
 
     /// Remove credentials from an error the server's data went into.
@@ -988,24 +994,33 @@ impl APIClient {
         let mut change = pending_password
             .map(|password| PasswordChange::begin(self.clone(), password))
             .transpose()?;
-        match self
-            .submit_query(sql, None, force_json_body, params, change.as_mut())
+        let query_id = self.gen_query_id();
+        let result = match self
+            .submit_query(
+                &query_id,
+                sql,
+                None,
+                force_json_body,
+                params,
+                change.as_mut(),
+            )
             .await
         {
-            Ok((resp, batches, accept_arrow, query_id)) => Pages::new_for_submission(
+            Ok((resp, batches, accept_arrow)) => Pages::new_for_submission(
                 self.clone(),
                 resp,
                 batches,
                 need_progress,
                 accept_arrow,
                 change,
-                Some(&query_id),
             ),
             Err(error) => Err(match change {
                 Some(change) => change.finish_error(error),
                 None => error,
             }),
-        }
+        };
+        // The server's ID, if its response named a usable one, else ours.
+        self.finish(result, None, Some(&query_id))
     }
 
     #[cfg(test)]
@@ -1016,21 +1031,35 @@ impl APIClient {
         force_json_body: bool,
         params: Option<serde_json::Value>,
     ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
-        let (response, batches, _, _) = self
-            .submit_query(sql, stage_attachment_config, force_json_body, params, None)
-            .await?;
-        self.check_response_fields(&response)?;
-        Ok((response, batches))
+        let query_id = self.gen_query_id();
+        let result = async {
+            let (response, batches, _) = self
+                .submit_query(
+                    &query_id,
+                    sql,
+                    stage_attachment_config,
+                    force_json_body,
+                    params,
+                    None,
+                )
+                .await?;
+            self.check_response_fields(&response)?;
+            Ok((response, batches))
+        }
+        .await;
+        // Like `start_query_pages`, the boundary it stands in for.
+        self.finish(result, None, Some(&query_id))
     }
 
     async fn submit_query(
         &self,
+        query_id: &str,
         sql: &str,
         stage_attachment_config: Option<StageAttachmentConfig<'_>>,
         force_json_body: bool,
         params: Option<serde_json::Value>,
         password_change: Option<&mut PasswordChange>,
-    ) -> Result<(QueryResponse, Vec<RecordBatch>, bool, String)> {
+    ) -> Result<(QueryResponse, Vec<RecordBatch>, bool)> {
         self.transport
             .validate_query_payload(stage_attachment_config.is_some(), params.is_some())?;
         if !self.in_active_transaction() {
@@ -1048,12 +1077,11 @@ impl APIClient {
             .with_params(params);
 
         // headers
-        let query_id = self.gen_query_id();
-        let mut submission = QuerySubmission::new(self, query_id.clone());
+        let mut submission = QuerySubmission::new(self, query_id.to_string());
         let is_password_change = password_change.is_some();
         submission.password_change_sent =
             password_change.map(|change| &mut change.may_have_reached_server);
-        let mut headers = self.make_headers(Some(&query_id))?;
+        let mut headers = self.make_headers(Some(query_id))?;
         let accept_arrow = self.accepts_arrow() && !force_json_body;
         if accept_arrow {
             debug!("accept arrow data");
@@ -1084,17 +1112,10 @@ impl APIClient {
                 Some(&mut submission),
                 self.transport.allow_replay(&RequestKind::QueryStart),
             )
-            .await
-            .map_err(|error| self.auth.sanitize_error(error.or_query_id(&query_id)))?;
+            .await?;
         // Without a decoded response the query stays owned under this ID.
-        let (response, batches) =
-            self.handle_page(response, Some(&query_id))
-                .await
-                .map_err(|error| {
-                    // The server ID, if the response had one, else the submitted ID.
-                    self.auth.sanitize_error(error.or_query_id(&query_id))
-                })?;
-        Ok((response, batches, accept_arrow, query_id))
+        let (response, batches) = self.handle_page(response, Some(query_id)).await?;
+        Ok((response, batches, accept_arrow))
     }
 
     fn is_arrow_data(headers: &HeaderMap) -> bool {
@@ -1196,10 +1217,7 @@ impl APIClient {
                             self.owned_queries.lock().result_released(&resp.id);
                         }
                         let error = Error::protocol(format!("failed to decode arrow batch: {e}"));
-                        return Err(self.auth.sanitize_error(match &error_id {
-                            Some(id) => error.with_query_id(id.clone()),
-                            None => error,
-                        }));
+                        return Err(error.or_query_id(error_id.as_deref()));
                     }
                 }
             }
@@ -1223,12 +1241,7 @@ impl APIClient {
             let error = Error::new(ErrorKind::QueryFailed(
                 err.clone().with_origin(from_gateway),
             ));
-            let error = match &error_id {
-                Some(id) => error.with_query_id(id.clone()),
-                None => error,
-            };
-            // Redact after the metadata is attached: it is reported too.
-            return Err(self.auth.sanitize_error(error));
+            return Err(error.or_query_id(error_id.as_deref()));
         }
         if is_first {
             self.handle_warnings(&resp);
@@ -1304,14 +1317,7 @@ impl APIClient {
                 self.check_response_fields(&resp)?;
                 Ok((resp, batches))
             });
-        // Name the query the caller asked for, unless the server named it.
-        result.map_err(|error| {
-            if is_query_id(query_id) {
-                self.auth.sanitize_error(error.or_query_id(query_id))
-            } else {
-                error
-            }
-        })
+        self.finish(result, None, Some(query_id).filter(|id| is_query_id(id)))
     }
 
     pub(crate) async fn query_page_inner(
@@ -1403,6 +1409,15 @@ impl APIClient {
     /// that supports killing by query ID (newer than v1.2.965); with an older
     /// server version the call fails before sending anything.
     pub async fn kill_query(&self, query_id: &str) -> Result<()> {
+        // Name the target, not a statement sent to kill it, unless it is
+        // rejected as invalid: do not echo it then.
+        let target =
+            Some(query_id).filter(|id| !id.is_empty() && !id.chars().any(char::is_control));
+        let result = self.kill_query_inner(query_id).await;
+        self.finish(result, Some(RequestKind::QueryKill), target)
+    }
+
+    async fn kill_query_inner(&self, query_id: &str) -> Result<()> {
         if query_id.is_empty() {
             return Err(Error::bad_argument("query id must not be empty".into()));
         }
@@ -1415,7 +1430,7 @@ impl APIClient {
         let mut delay = Duration::from_millis(50);
         loop {
             let result = self
-                .end_query(query_id, true, target.node_id.as_deref())
+                .end_query_inner(query_id, true, target.node_id.as_deref())
                 .await;
             let error = match result {
                 Err(e) if target.retry_not_found && e.is_query_not_found() => e,
@@ -1447,24 +1462,6 @@ impl APIClient {
     }
 
     async fn kill_query_by_sql(&self, query_id: &str) -> Result<()> {
-        // Report the kill and its target rather than the detached statement,
-        // including a kill rejected before any request.
-        self.kill_query_by_sql_inner(query_id)
-            .await
-            .map_err(|error| {
-                let error = error.with_request_kind(RequestKind::QueryKill);
-                // A target with control characters is rejected; do not echo
-                // it in the error.
-                let error = if query_id.chars().any(char::is_control) {
-                    error
-                } else {
-                    error.with_query_id(query_id)
-                };
-                self.auth.sanitize_error(error)
-            })
-    }
-
-    async fn kill_query_by_sql_inner(&self, query_id: &str) -> Result<()> {
         // Reject an invalid target first, so no message echoes it.
         let sql = format!("KILL QUERY {}", sql_string_literal(query_id)?);
         if let Some(version) = &self.server_version {
@@ -1571,15 +1568,10 @@ impl APIClient {
         } else {
             RequestKind::QueryFinal
         };
-        // Every error names the operation and its target, including a send
-        // or body-read failure that leaves the outcome unknown.
-        self.end_query_inner(query_id, is_kill, node_id)
-            .await
-            .map_err(|error| {
-                // Redact after the metadata is attached: it is reported too.
-                self.auth
-                    .sanitize_error(error.with_request_kind(request_kind).or_query_id(query_id))
-            })
+        // Every error names the target, including a send or body-read
+        // failure that leaves the outcome unknown.
+        let result = self.end_query_inner(query_id, is_kill, node_id).await;
+        self.finish(result, Some(request_kind), Some(query_id))
     }
 
     async fn end_query_inner(
@@ -1752,23 +1744,21 @@ impl APIClient {
             file_format_options: Some(file_format_options),
             copy_options: Some(copy_options),
         });
-        let (resp, batches, accept_arrow, query_id) = self
-            .submit_query(sql, stage_attachment, true, None, None)
-            .await?;
-        let mut pages = Pages::new_for_submission(
-            self.clone(),
-            resp,
-            batches,
-            false,
-            accept_arrow,
-            None,
-            Some(&query_id),
-        )?;
-        let mut all = Page::default();
-        while let Some(page) = pages.next().await {
-            all.update(page?);
+        let query_id = self.gen_query_id();
+        let result = async {
+            let (resp, batches, accept_arrow) = self
+                .submit_query(&query_id, sql, stage_attachment, true, None, None)
+                .await?;
+            let mut pages =
+                Pages::new_for_submission(self.clone(), resp, batches, false, accept_arrow, None)?;
+            let mut all = Page::default();
+            while let Some(page) = pages.next().await {
+                all.update(page?);
+            }
+            Ok(all.stats)
         }
-        Ok(all.stats)
+        .await;
+        self.finish(result, None, Some(&query_id))
     }
 
     async fn get_presigned_upload_url(self: &Arc<Self>, stage: &str) -> Result<PresignedResponse> {
@@ -1777,10 +1767,11 @@ impl APIClient {
         // Name this query, not the connection's latest one, in an error
         // about its result.
         let (resp, query_id) = self.query_all_with_id(&sql, true, None).await?;
-        Self::presigned_upload_from_page(resp).map_err(|error| match &query_id {
-            Some(id) => self.auth.sanitize_error(error.or_query_id(id)),
-            None => error,
-        })
+        self.finish(
+            Self::presigned_upload_from_page(resp),
+            None,
+            query_id.as_deref(),
+        )
     }
 
     fn presigned_upload_from_page(resp: Page) -> Result<PresignedResponse> {
@@ -1847,15 +1838,10 @@ impl APIClient {
     ) -> Result<()> {
         info!("upload to stage with stream: {stage}, size: {size}");
         let query_id = self.gen_query_id();
-        self.upload_to_stage_with_id(stage, data, size, &query_id)
-            .await
-            .map_err(|error| {
-                self.auth.sanitize_error(
-                    error
-                        .with_request_kind(RequestKind::UploadToStage)
-                        .or_query_id(&query_id),
-                )
-            })
+        let result = self
+            .upload_to_stage_with_id(stage, data, size, &query_id)
+            .await;
+        self.finish(result, Some(RequestKind::UploadToStage), Some(&query_id))
     }
 
     async fn upload_to_stage_with_id(
@@ -1927,15 +1913,10 @@ impl APIClient {
         let query_id = self.gen_query_id();
         // Every error names the load: the caller needs it most when the
         // outcome is unknown.
-        self.streaming_load_with_id(sql, data, file_name, &query_id)
-            .await
-            .map_err(|error| {
-                self.auth.sanitize_error(
-                    error
-                        .with_request_kind(RequestKind::StreamingLoad)
-                        .or_query_id(&query_id),
-                )
-            })
+        let result = self
+            .streaming_load_with_id(sql, data, file_name, &query_id)
+            .await;
+        self.finish(result, Some(RequestKind::StreamingLoad), Some(&query_id))
     }
 
     async fn streaming_load_with_id(
@@ -2255,7 +2236,6 @@ impl APIClient {
                             return Err(self.with_request_context(
                                 Error::from_send(err, maybe_sent),
                                 &request_kind,
-                                &request,
                                 Some(retries),
                             ));
                         }
@@ -2275,7 +2255,6 @@ impl APIClient {
                     return Err(self.with_request_context(
                         Error::from_send(err, maybe_sent),
                         &request_kind,
-                        &request,
                         Some(retries),
                     ));
                 }
@@ -2303,7 +2282,6 @@ impl APIClient {
                             return Err(self.with_request_context(
                                 Error::from_body(err),
                                 &request_kind,
-                                &request,
                                 Some(retries),
                             ));
                         }
@@ -2323,7 +2301,6 @@ impl APIClient {
                     return Err(self.with_request_context(
                         Error::from_body(err),
                         &request_kind,
-                        &request,
                         Some(retries),
                     ));
                 }

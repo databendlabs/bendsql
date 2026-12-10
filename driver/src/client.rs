@@ -301,13 +301,8 @@ where
         match self.iter.next().await {
             Some(row) => {
                 // Name the cursor's own query, not the connection's latest.
-                let typed_row = T::try_from(row?).map_err(|e| {
-                    let error = from_row_error::<T, _>(e);
-                    match self.iter.query_id() {
-                        Some(id) => error.with_query_id(id),
-                        None => error,
-                    }
-                })?;
+                let typed_row = T::try_from(row?)
+                    .map_err(|e| from_row_error::<T, _>(e).with_query_id(self.iter.query_id()))?;
                 Ok(Some(typed_row))
             }
             None => Ok(None),

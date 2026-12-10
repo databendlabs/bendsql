@@ -376,10 +376,9 @@ impl Stream for RestAPIRows {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match self.as_mut().poll_rows(cx) {
             // Errors decoding the results belong to this query, too.
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(match &self.query_id {
-                Some(id) => e.with_query_id(id),
-                None => e,
-            }))),
+            Poll::Ready(Some(Err(e))) => {
+                Poll::Ready(Some(Err(e.with_query_id(self.query_id.as_deref()))))
+            }
             other => other,
         }
     }

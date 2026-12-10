@@ -60,7 +60,7 @@ pub trait IConnection: Send + Sync {
 
     async fn version(&self) -> Result<String> {
         let (row, query_id) = first_row(self.query_iter(VERSION_SQL).await?).await?;
-        version_from_row(row).map_err(|error| with_query_id(error, query_id))
+        version_from_row(row).map_err(|error| error.with_query_id(query_id.as_deref()))
     }
 
     async fn exec(&self, sql: &str) -> Result<i64>;
@@ -109,7 +109,7 @@ pub trait IConnection: Send + Sync {
         info!("get presigned url: {} {}", operation, stage);
         let sql = format!("PRESIGN {operation} {stage}");
         let (row, query_id) = first_row(self.query_iter(&sql).await?).await?;
-        presigned_from_row(operation, row).map_err(|error| with_query_id(error, query_id))
+        presigned_from_row(operation, row).map_err(|error| error.with_query_id(query_id.as_deref()))
     }
 
     async fn upload_to_stage(&self, stage: &str, data: Reader, size: u64) -> Result<()>;
@@ -235,14 +235,9 @@ pub trait IConnection: Send + Sync {
         let schema = Arc::new(put_get_schema());
         while let Some(row) = response.next().await {
             // A row of another shape is a protocol error of the LIST query.
-            let (name, _, _, _, _): (String, u64, Option<String>, String, Option<String>) =
-                row?.try_into().map_err(|e: Error| {
-                    let error = e.into_protocol();
-                    match response.query_id() {
-                        Some(id) => error.with_query_id(id),
-                        None => error,
-                    }
-                })?;
+            let (name, _, _, _, _): (String, u64, Option<String>, String, Option<String>) = row?
+                .try_into()
+                .map_err(|e: Error| e.into_protocol().with_query_id(response.query_id()))?;
             if let Some(file) = normalize_stage_list_entry(&location, &name)? {
                 files.push(file);
             }
@@ -394,13 +389,6 @@ async fn first_row(rows: RowIterator) -> Result<(Option<Row>, Option<String>)> {
     let query_id = rows.query_id().map(str::to_string);
     let rows = rows.collect::<Result<Vec<Row>>>().await?;
     Ok((rows.into_iter().next(), query_id))
-}
-
-fn with_query_id(error: Error, query_id: Option<String>) -> Error {
-    match query_id {
-        Some(id) => error.with_query_id(&id),
-        None => error,
-    }
 }
 
 /// The server version in the result of [`VERSION_SQL`].

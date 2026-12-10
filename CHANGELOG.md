@@ -134,8 +134,12 @@ Rust, Python and Node.js.
   kind. Classify errors by `sql_state()` instead of matching variants, and
   build them with `Error::bad_argument`, `Error::protocol` or `Error::io`.
   `code()` and `query_id()` return the other details. Messages no longer
-  start with `APIError:`. Errors decoding a query's results carry its query
-  ID too, including conversions to typed rows. `RowIterator::query_id()` and
+  start with `APIError:`. `query_id()` names the query an operation was
+  about, to look it up on the server: the submitted one or the server's
+  replacement, a kill's target, or a streaming load. Errors decoding or
+  converting a query's results carry it too; local errors carry none.
+  Whether it is set does not say whether the request reached the server:
+  decide on retries by `sql_state()`. `RowIterator::query_id()` and
   `RowStatsIterator::query_id()` return the ID of the query the rows belong
   to.
 - SQLSTATE comes from the server (`sql_state` in the error, sent since

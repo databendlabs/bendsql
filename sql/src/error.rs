@@ -56,18 +56,21 @@ impl Error {
         self.0.sql_state()
     }
 
-    /// The ID of the query the error belongs to, if known.
+    /// The ID of the query the error belongs to, if known, to look the
+    /// query up on the server. Whether it is set says nothing about whether
+    /// the request reached the server: use [`Error::sql_state`] to decide on
+    /// a retry. See `databend_client::Error::query_id`.
     pub fn query_id(&self) -> Option<&str> {
         self.0.query_id()
     }
 
-    /// Record the query the error belongs to, unless one is known.
+    /// Record the query the error belongs to, if known and none is yet. For
+    /// the driver's result conversions; not part of the public API.
     #[doc(hidden)]
-    pub fn with_query_id(self, query_id: &str) -> Self {
-        if self.0.query_id().is_some() {
-            self
-        } else {
-            Error(self.0.with_query_id(query_id))
+    pub fn with_query_id(self, query_id: Option<&str>) -> Self {
+        match query_id {
+            Some(id) if self.0.query_id().is_none() => Error(self.0.with_query_id(id)),
+            _ => self,
         }
     }
 
