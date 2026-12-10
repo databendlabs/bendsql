@@ -374,6 +374,17 @@ impl Error {
         self.sql_state() == sql_state::OUTCOME_UNKNOWN
     }
 
+    /// An error of a request made after the server accepted a statement:
+    /// that request failing to arrive does not make resubmitting the
+    /// statement safe.
+    pub(crate) fn after_acceptance(self) -> Self {
+        if self.is_connect_failed() {
+            self.with_unknown_outcome("the statement was accepted, but a later request failed")
+        } else {
+            self
+        }
+    }
+
     /// Set the query ID unless one is known.
     pub(crate) fn or_query_id(self, query_id: &str) -> Self {
         if self.0.query_id.is_some() {

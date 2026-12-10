@@ -16,7 +16,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use base64::prelude::{Engine, BASE64_STANDARD};
-use databend_client::{APIClient, Error, ErrorKind};
+use databend_client::{APIClient, Error, ErrorKind, RequestKind};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -1186,6 +1186,105 @@ async fn load_body_errors_keep_the_load_id() {
     let sent = sent.lock().unwrap().clone();
     assert!(sent.is_some());
     assert_eq!(err.query_id(), sent.as_deref(), "{err}");
+    server.abort();
+}
+
+fn running_response(id: &str) -> String {
+    let mut response: Value = serde_json::from_str(&ok_query_response("1")).unwrap();
+    response["id"] = json!(id);
+    response["state"] = json!("Running");
+    response["next_uri"] = json!(format!("/v1/query/{id}/page/1"));
+    response.to_string()
+}
+
+#[tokio::test]
+async fn a_failed_page_leaves_a_detached_kill_unknown() {
+    let unavailable = r#"{"error":{"kind":"NoAvailableInstance","message":"busy"}}"#;
+    for accepted in [true, false] {
+        let handler: Arc<ResponseHandler> = Arc::new(move |idx, _| {
+            if accepted && idx == 0 {
+                (200, "application/json", running_response("kill-q"))
+            } else {
+                (503, "application/json", unavailable.to_string())
+            }
+        });
+        let (port, _requests, server) = spawn_test_server(handler);
+        let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+        let err = client.kill_query("external-q").await.err().unwrap();
+        // Only a failed submission proves the kill did not run.
+        assert_eq!(err.is_connect_failed(), !accepted, "{err}");
+        assert_eq!(err.is_outcome_unknown(), accepted, "{err}");
+        assert_eq!(err.query_id(), Some("external-q"), "{err}");
+        assert!(matches!(err.request_kind(), Some(RequestKind::QueryKill)));
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn kill_and_login_errors_honor_the_gateway_header() {
+    let body = r#"{"error":{"code":1004,"message":"m"}}"#;
+    for (gateway, code, state) in [(true, None, "XX000"), (false, Some(1004), "3D000")] {
+        let headers = if gateway {
+            vec![("X-Databend-Query-Source", "gateway")]
+        } else {
+            vec![]
+        };
+        // A native kill of an owned query.
+        let handler: Arc<ResponseHandler> = Arc::new(move |_, request| {
+            if request.path.ends_with("/kill") {
+                (400, "application/json", body.to_string())
+            } else {
+                (200, "application/json", running_response("server-q"))
+            }
+        });
+        let (port, _requests, server) = spawn_test_server_with_headers(handler, headers.clone());
+        let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+        let _pages = client.start_query("SELECT 1", false, None).await.unwrap();
+        let err = client.kill_query("server-q").await.err().unwrap();
+        assert_eq!((err.code(), err.sql_state()), (code, state), "{err}");
+        server.abort();
+        // A login whose 200 response is an error.
+        let handler: Arc<ResponseHandler> =
+            Arc::new(move |_, _| (200, "application/json", body.to_string()));
+        let (port, _requests, server) = spawn_test_server_with_headers(handler, headers);
+        let dsn = format!("databend://u@127.0.0.1:{port}/default?sslmode=disable&retry_count=1");
+        let err = APIClient::new(&dsn, None).await.err().unwrap();
+        // A gateway login rejection has no Databend code to map.
+        let state = if gateway { "28000" } else { state };
+        assert_eq!((err.code(), err.sql_state()), (code, state), "{err}");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_cut_kill_response_keeps_its_target() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let kills = Arc::new(Mutex::new(0usize));
+    let seen = kills.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let Ok(request) = read_request(&mut stream).await else {
+                continue;
+            };
+            if request.path.ends_with("/kill") {
+                *seen.lock().unwrap() += 1;
+                let head = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"error\"";
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            } else {
+                let body = running_response("server-q");
+                let _ = write_response(&mut stream, 200, "application/json", &body, &[]).await;
+            }
+        }
+    });
+    let client = APIClient::new(&build_dsn(port, 3, ""), None).await.unwrap();
+    let _pages = client.start_query("SELECT 1", false, None).await.unwrap();
+    let err = client.kill_query("server-q").await.err().unwrap();
+    assert!(err.is_outcome_unknown(), "{err}");
+    assert_eq!(err.query_id(), Some("server-q"), "{err}");
+    assert!(matches!(err.request_kind(), Some(RequestKind::QueryKill)));
+    assert_eq!(*kills.lock().unwrap(), 1);
     server.abort();
 }
 

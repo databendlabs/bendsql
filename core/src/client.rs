@@ -1502,8 +1502,10 @@ impl APIClient {
             }
             let response = self
                 .send_page_request(&resp.id, &next_uri, &resp.node_id, false, None)
-                .await?;
-            resp = self.decode_detached_page(response)?;
+                .await
+                .and_then(|response| self.decode_detached_page(response))
+                .map_err(Error::after_acceptance)?;
+            resp = response;
         }
         Ok(())
     }
@@ -1536,6 +1538,28 @@ impl APIClient {
     }
 
     pub async fn end_query(
+        &self,
+        query_id: &str,
+        is_kill: bool,
+        node_id: Option<&str>,
+    ) -> Result<()> {
+        let request_kind = if is_kill {
+            RequestKind::QueryKill
+        } else {
+            RequestKind::QueryFinal
+        };
+        // Every error names the operation and its target, including a send
+        // or body-read failure that leaves the outcome unknown.
+        self.end_query_inner(query_id, is_kill, node_id)
+            .await
+            .map_err(|error| {
+                // Redact after the metadata is attached: it is reported too.
+                self.auth
+                    .sanitize_error(error.with_request_kind(request_kind).or_query_id(query_id))
+            })
+    }
+
+    async fn end_query_inner(
         &self,
         query_id: &str,
         is_kill: bool,
@@ -1576,16 +1600,11 @@ impl APIClient {
                 .query_request_helper(request, true, request_kind.clone())
                 .await?;
             if response.status != StatusCode::OK {
-                let error = self
-                    .status_body_to_error(
-                        response.status,
-                        &response.body,
-                        is_gateway_response(&response.headers),
-                    )
-                    .with_request_kind(request_kind)
-                    .with_query_id(query_id);
-                // Redact after the metadata is attached: it is reported too.
-                return Err(self.auth.sanitize_error(error));
+                return Err(self.status_body_to_error(
+                    response.status,
+                    &response.body,
+                    is_gateway_response(&response.headers),
+                ));
             }
             return Ok(());
         }
@@ -1596,13 +1615,10 @@ impl APIClient {
             .map_err(|e| Error::from_send(e, false))?;
         check_redirect(&resp)?;
         if resp.status() != 200 {
-            let error = Error::http_status(
-                resp.status(),
-                &resp.bytes().await.map_err(Error::from_body)?,
-            )
-            .with_request_kind(request_kind)
-            .with_query_id(query_id);
-            return Err(self.auth.sanitize_error(error));
+            let status = resp.status();
+            let from_gateway = is_gateway_response(resp.headers());
+            let body = resp.bytes().await.map_err(Error::from_body)?;
+            return Err(Error::http_status_from(status, &body, from_gateway));
         }
         Ok(())
     }
@@ -1986,11 +2002,14 @@ impl APIClient {
                 )
                 .with_request_kind(RequestKind::Login));
         }
-        let server_version = decode_login_version(&response.body).map_err(|error| {
-            self.auth
-                .sanitize_error(error)
-                .with_request_kind(RequestKind::Login)
-        })?;
+        let server_version =
+            decode_login_version(&response.body, is_gateway_response(&response.headers)).map_err(
+                |error| {
+                    self.auth
+                        .sanitize_error(error)
+                        .with_request_kind(RequestKind::Login)
+                },
+            )?;
         if let Some(session_id) = response
             .headers
             .get(HEADER_SESSION_ID)

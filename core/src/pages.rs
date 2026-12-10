@@ -163,11 +163,7 @@ impl Pages {
     /// which the server already accepted: a page that failed to reach the
     /// server does not make resubmitting the statement safe.
     fn statement_error(client: &APIClient, query_id: Option<&str>, error: Error) -> Error {
-        let error = if error.is_connect_failed() {
-            error.with_unknown_outcome("the statement was accepted, but a later request failed")
-        } else {
-            error
-        };
+        let error = error.after_acceptance();
         let error = match query_id {
             Some(id) => error.or_query_id(id),
             None => error,
