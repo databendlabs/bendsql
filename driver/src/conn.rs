@@ -232,8 +232,15 @@ pub trait IConnection: Send + Sync {
         let mut results = Vec::new();
         let schema = Arc::new(put_get_schema());
         while let Some(row) = response.next().await {
+            // A row of another shape is a protocol error of the LIST query.
             let (name, _, _, _, _): (String, u64, Option<String>, String, Option<String>) =
-                row?.try_into().map_err(Error::into_protocol)?;
+                row?.try_into().map_err(|e: Error| {
+                    let error = e.into_protocol();
+                    match response.query_id() {
+                        Some(id) => error.with_query_id(id),
+                        None => error,
+                    }
+                })?;
             if let Some(file) = normalize_stage_list_entry(&location, &name)? {
                 files.push(file);
             }

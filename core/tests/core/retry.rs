@@ -1327,6 +1327,11 @@ async fn a_kill_rejected_locally_names_its_target() {
         ("22023", Some("external-q"))
     );
     assert!(matches!(err.request_kind(), Some(RequestKind::QueryKill)));
+    // An invalid target is not echoed.
+    let err = client.kill_query("line1\nline2").await.err().unwrap();
+    assert_eq!((err.sql_state(), err.query_id()), ("22023", None));
+    assert!(matches!(err.request_kind(), Some(RequestKind::QueryKill)));
+    assert!(!err.to_string().contains('\n'), "{err}");
     // Only the login was sent.
     assert_eq!(requests.lock().unwrap().len(), 1);
     server.abort();

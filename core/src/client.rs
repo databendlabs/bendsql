@@ -1452,14 +1452,21 @@ impl APIClient {
         self.kill_query_by_sql_inner(query_id)
             .await
             .map_err(|error| {
-                let error = error
-                    .with_request_kind(RequestKind::QueryKill)
-                    .with_query_id(query_id);
+                let error = error.with_request_kind(RequestKind::QueryKill);
+                // A target with control characters is rejected; do not echo
+                // it in the error.
+                let error = if query_id.chars().any(char::is_control) {
+                    error
+                } else {
+                    error.with_query_id(query_id)
+                };
                 self.auth.sanitize_error(error)
             })
     }
 
     async fn kill_query_by_sql_inner(&self, query_id: &str) -> Result<()> {
+        // Reject an invalid target first, so no message echoes it.
+        let sql = format!("KILL QUERY {}", sql_string_literal(query_id)?);
         if let Some(version) = &self.server_version {
             if !self.capability.kill_query_by_id {
                 return Err(Error::bad_argument(format!(
@@ -1467,7 +1474,6 @@ impl APIClient {
                 )));
             }
         }
-        let sql = format!("KILL QUERY {}", sql_string_literal(query_id)?);
         self.exec_detached(&sql).await
     }
 

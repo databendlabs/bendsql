@@ -550,6 +550,18 @@ mod tests {
             (err.sql_state(), err.query_id()),
             ("22000", Some("server-id"))
         );
+        // A LIST row of another shape, before any download.
+        let dir = std::env::temp_dir().join("bendsql-list-shape-test");
+        let err = conn
+            .get_files("@~/x", &format!("fs://{}/", dir.display()))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            (err.sql_state(), err.query_id()),
+            ("08P01", Some("server-id"))
+        );
+        assert!(!dir.exists());
         let err = conn.version().await.unwrap_err();
         assert_eq!(err.sql_state(), "08P01", "{err}");
         assert_eq!(err.query_id(), Some("server-id"), "{err}");
