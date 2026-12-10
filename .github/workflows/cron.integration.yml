@@ -172,9 +172,11 @@ jobs:
           else
             pip install artifacts/*abi3*.whl
           fi
-      - name: Test AsyncIO interpreter shutdown
+      - name: Test interpreter shutdown
         working-directory: bindings/python
-        run: python tests/asyncio/test_shutdown.py
+        run: |
+          python tests/asyncio/test_shutdown.py
+          python tests/blocking/test_shutdown.py
       - name: Test AsyncIO
         working-directory: bindings/python
         run: behave tests/asyncio
