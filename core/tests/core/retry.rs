@@ -1337,7 +1337,7 @@ async fn a_kill_rejected_locally_names_its_target() {
 #[tokio::test]
 async fn errors_count_every_attempt_of_the_failed_request() {
     let unavailable = r#"{"error":{"kind":"NoAvailableInstance","message":"busy"}}"#;
-    // Retried until the DSN's retry_count, which limits all attempts.
+    // Retried until the DSN's retry_count, the deprecated alias of max_attempts.
     for retry_count in [1u32, 3] {
         let handler: Arc<ResponseHandler> =
             Arc::new(move |_, _| (503, "application/json", unavailable.to_string()));

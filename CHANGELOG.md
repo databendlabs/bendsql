@@ -141,8 +141,12 @@ Rust, Python and Node.js.
   Whether it is set does not say whether the request reached the server:
   decide on retries by `sql_state()`. `attempts()` (Python `attempts`, Node
   `attempts`) is how many times the driver sent the failed request,
-  including the first: it equals the DSN's `retry_count`, which limits all
-  attempts, once the driver gave up retrying. `RowIterator::query_id()` and
+  including the first: it equals the DSN's `max_attempts` once the driver
+  gave up retrying.
+- The DSN option `max_attempts` (default 3) limits how many times a request
+  is sent, including the first. `retry_count` is a deprecated alias with
+  the same meaning, which it always had despite its name; setting both is
+  an error. `RowIterator::query_id()` and
   `RowStatsIterator::query_id()` return the ID of the query the rows belong
   to.
 - SQLSTATE comes from the server (`sql_state` in the error, sent since

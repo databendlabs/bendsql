@@ -338,7 +338,7 @@ pub struct APIClient {
     queries_need_heartbeat: Mutex<HashMap<String, QueryState>>,
 
     /// The most times a request is sent, including the first: the DSN's
-    /// `retry_count`. At least 1.
+    /// `max_attempts`, or its deprecated alias `retry_count`. At least 1.
     max_attempts: u32,
     retry_delay_secs: u64,
 }
@@ -572,6 +572,9 @@ impl APIClient {
 
         let mut private_key_file: Option<String> = None;
         let mut private_key_passphrase_file: Option<String> = None;
+        // `max_attempts`, or its deprecated alias `retry_count`, which also
+        // counts every attempt despite its name.
+        let mut max_attempts: Option<(&'static str, u32)> = None;
 
         let mut scheme = "https";
         for (k, v) in u.query_pairs() {
@@ -686,10 +689,18 @@ impl APIClient {
                         }
                     }
                 }
-                // The DSN counts every attempt, despite its name; 0 still
-                // sends the request once.
-                "retry_count" => {
-                    client.max_attempts = parse_dsn_option::<u32>("retry_count", &v)?.max(1);
+                key @ ("max_attempts" | "retry_count") => {
+                    let key = if key == "max_attempts" {
+                        "max_attempts"
+                    } else {
+                        "retry_count"
+                    };
+                    if let Some((other, _)) = max_attempts.filter(|(other, _)| *other != key) {
+                        return Err(Error::bad_argument(format!(
+                            "set either {other} or {key}, not both: retry_count is a deprecated alias of max_attempts"
+                        )));
+                    }
+                    max_attempts = Some((key, parse_dsn_option(key, &v)?));
                 }
                 "retry_delay_secs" => {
                     client.retry_delay_secs = parse_dsn_option("retry_delay_secs", &v)?;
@@ -698,6 +709,10 @@ impl APIClient {
                     session_state.set(k, v);
                 }
             }
+        }
+        // 0 still sends a request once.
+        if let Some((_, n)) = max_attempts {
+            client.max_attempts = n.max(1);
         }
         // If private_key_file is specified, use KeyPairAuth.
         if let Some(key_file) = private_key_file {
@@ -2794,6 +2809,23 @@ mod test {
             Some("wh".to_string())
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn parse_dsn_max_attempts() {
+        async fn attempts(query: &str) -> Result<u32> {
+            APIClient::from_dsn(&format!("databend://app.databend.com/db1?{query}"))
+                .await
+                .map(|client| client.max_attempts)
+        }
+        assert_eq!(attempts("").await.unwrap(), 3);
+        assert_eq!(attempts("max_attempts=5").await.unwrap(), 5);
+        // The deprecated alias counts every attempt too.
+        assert_eq!(attempts("retry_count=1").await.unwrap(), 1);
+        // A request is always sent once.
+        assert_eq!(attempts("max_attempts=0").await.unwrap(), 1);
+        let err = attempts("max_attempts=2&retry_count=2").await.unwrap_err();
+        assert_eq!(err.sql_state(), "22023", "{err}");
     }
 
     #[tokio::test]

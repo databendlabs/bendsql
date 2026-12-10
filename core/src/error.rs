@@ -357,7 +357,7 @@ impl Error {
     /// How many times the driver sent the request that failed, including
     /// the first time: more than 1 if it retried it. `0` if no request was
     /// sent, such as for an invalid argument. It reaches the DSN's
-    /// `retry_count` once the driver gave up retrying.
+    /// `max_attempts` once the driver gave up retrying.
     pub fn attempts(&self) -> u32 {
         self.0.attempts
     }
