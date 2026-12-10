@@ -556,7 +556,9 @@ def _(context):
                 assert other.last_query_id() is None, (
                     "KILL must not change last_query_id"
                 )
-                with tc.assertRaisesRegex(Exception, r"(?i)\[(1043|1150)\].*(cancel|abort)"):
+                with tc.assertRaisesRegex(
+                    Exception, r"(?i)\[(1043|1150)\].*(cancel|abort)"
+                ):
                     next(rows)
             finally:
                 other.close()
