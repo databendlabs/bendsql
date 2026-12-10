@@ -135,9 +135,9 @@ Rust, Python and Node.js.
   build them with `Error::bad_argument`, `Error::protocol` or `Error::io`.
   `code()` and `query_id()` return the other details. Messages no longer
   start with `APIError:`. Errors decoding a query's results carry its query
-  ID too, including conversions to typed rows: `RowIterator` and
-  `RowStatsIterator` now carry the ID (`query_id()`, `with_query_id()`), and
-  `RowIterator::convert()` converts one row naming it.
+  ID too, including conversions to typed rows. `RowIterator::query_id()` and
+  `RowStatsIterator::query_id()` return the ID of the query the rows belong
+  to.
 - SQLSTATE comes from the server (`sql_state` in the error, sent since
   databendlabs/databend#21349). For older servers it is mapped from the error
   code with the server's table; unknown codes map to `XX000`, except

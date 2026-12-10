@@ -28,7 +28,7 @@ use crate::Params;
 
 use databend_client::{is_cloud_webapi_host, PresignedResponse};
 use databend_common_ast::ast::Statement;
-use databend_driver_core::error::{Error, Result};
+use databend_driver_core::error::{from_row_error, Error, Result};
 use databend_driver_core::rows::{Row, RowIterator, RowStatsIterator, ServerStats};
 use databend_driver_core::value::Value;
 use tokio_stream::StreamExt;
@@ -299,7 +299,17 @@ where
     pub async fn fetch(&mut self) -> Result<Option<T>> {
         use tokio_stream::StreamExt;
         match self.iter.next().await {
-            Some(row) => Ok(Some(self.iter.convert(row?)?)),
+            Some(row) => {
+                // Name the cursor's own query, not the connection's latest.
+                let typed_row = T::try_from(row?).map_err(|e| {
+                    let error = from_row_error::<T, _>(e);
+                    match self.iter.query_id() {
+                        Some(id) => error.with_query_id(id),
+                        None => error,
+                    }
+                })?;
+                Ok(Some(typed_row))
+            }
             None => Ok(None),
         }
     }

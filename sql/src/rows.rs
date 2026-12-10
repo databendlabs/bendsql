@@ -322,7 +322,9 @@ impl RowIterator {
         }
     }
 
-    /// Name the query the rows belong to, for errors converting them.
+    /// Name the query the rows belong to, for errors converting them. For
+    /// the driver; not part of the public API.
+    #[doc(hidden)]
     pub fn with_query_id(mut self, query_id: Option<String>) -> Self {
         self.query_id = query_id;
         self
@@ -338,7 +340,7 @@ impl RowIterator {
     }
 
     /// Convert a row of this result, naming its query on failure.
-    pub fn convert<T>(&self, row: Row) -> Result<T>
+    fn convert<T>(&self, row: Row) -> Result<T>
     where
         T: TryFrom<Row>,
         T::Error: std::fmt::Display + 'static,
@@ -403,7 +405,9 @@ impl RowStatsIterator {
         }
     }
 
-    /// Name the query the rows belong to, for errors converting them.
+    /// Name the query the rows belong to, for errors converting them. For
+    /// the driver; not part of the public API.
+    #[doc(hidden)]
     pub fn with_query_id(mut self, query_id: Option<String>) -> Self {
         self.query_id = query_id;
         self
