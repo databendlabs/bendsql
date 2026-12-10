@@ -1289,6 +1289,50 @@ async fn a_cut_kill_response_keeps_its_target() {
 }
 
 #[tokio::test]
+async fn direct_page_errors_name_the_requested_query() {
+    let handler: Arc<ResponseHandler> = Arc::new(|_, _| {
+        let body = r#"{"error":{"code":404,"message":"Query ID direct-q not found on node n"}}"#;
+        (404, "application/json", body.to_string())
+    });
+    let (port, _requests, server) = spawn_test_server(handler);
+    let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+    let err = client
+        .query_page("direct-q", "/v1/query/direct-q/page/1", &None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        (err.sql_state(), err.query_id()),
+        ("55000", Some("direct-q"))
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_kill_rejected_locally_names_its_target() {
+    // A server too old to kill by ID.
+    let handler: Arc<ResponseHandler> = Arc::new(|_, _| {
+        (
+            200,
+            "application/json",
+            json!({"version": "1.2.900"}).to_string(),
+        )
+    });
+    let (port, requests, server) = spawn_test_server(handler);
+    let dsn = format!("databend://127.0.0.1:{port}/default?sslmode=disable&retry_count=1");
+    let client = APIClient::new(&dsn, None).await.unwrap();
+    let err = client.kill_query("external-q").await.err().unwrap();
+    assert_eq!(
+        (err.sql_state(), err.query_id()),
+        ("22023", Some("external-q"))
+    );
+    assert!(matches!(err.request_kind(), Some(RequestKind::QueryKill)));
+    // Only the login was sent.
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn gateway_codes_in_http_errors_are_not_databend_codes() {
     for (gateway, code, state) in [(true, None, "XX000"), (false, Some(1004), "3D000")] {
         let handler: Arc<ResponseHandler> = Arc::new(|_, _| {

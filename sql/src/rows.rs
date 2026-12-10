@@ -310,6 +310,7 @@ impl_tuple_from_row!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14
 pub struct RowIterator {
     schema: SchemaRef,
     it: Option<Pin<Box<dyn Stream<Item = Result<Row>> + Send>>>,
+    query_id: Option<String>,
 }
 
 impl RowIterator {
@@ -317,11 +318,38 @@ impl RowIterator {
         Self {
             schema,
             it: Some(it),
+            query_id: None,
         }
+    }
+
+    /// Name the query the rows belong to, for errors converting them.
+    pub fn with_query_id(mut self, query_id: Option<String>) -> Self {
+        self.query_id = query_id;
+        self
+    }
+
+    /// The ID of the query the rows belong to, if known.
+    pub fn query_id(&self) -> Option<&str> {
+        self.query_id.as_deref()
     }
 
     pub fn schema(&self) -> SchemaRef {
         self.schema.clone()
+    }
+
+    /// Convert a row of this result, naming its query on failure.
+    pub fn convert<T>(&self, row: Row) -> Result<T>
+    where
+        T: TryFrom<Row>,
+        T::Error: std::fmt::Display + 'static,
+    {
+        T::try_from(row).map_err(|e| {
+            let error = from_row_error::<T, _>(e);
+            match &self.query_id {
+                Some(id) => error.with_query_id(id),
+                None => error,
+            }
+        })
     }
 
     pub async fn try_collect<T>(mut self) -> Result<Vec<T>>
@@ -329,11 +357,10 @@ impl RowIterator {
         T: TryFrom<Row>,
         T::Error: std::fmt::Display + 'static,
     {
-        if let Some(it) = &mut self.it {
+        if let Some(mut it) = self.it.take() {
             let mut ret = Vec::new();
             while let Some(row) = it.next().await {
-                let v = T::try_from(row?).map_err(from_row_error::<T, _>)?;
-                ret.push(v)
+                ret.push(self.convert(row?)?)
             }
             Ok(ret)
         } else {
@@ -361,6 +388,7 @@ impl Stream for RowIterator {
 pub struct RowStatsIterator {
     schema: SchemaRef,
     it: Option<Pin<Box<dyn Stream<Item = Result<RowWithStats>> + Send>>>,
+    query_id: Option<String>,
 }
 
 impl RowStatsIterator {
@@ -371,7 +399,19 @@ impl RowStatsIterator {
         Self {
             schema,
             it: Some(it),
+            query_id: None,
         }
+    }
+
+    /// Name the query the rows belong to, for errors converting them.
+    pub fn with_query_id(mut self, query_id: Option<String>) -> Self {
+        self.query_id = query_id;
+        self
+    }
+
+    /// The ID of the query the rows belong to, if known.
+    pub fn query_id(&self) -> Option<&str> {
+        self.query_id.as_deref()
     }
 
     pub fn schema(&self) -> SchemaRef {
@@ -385,7 +425,7 @@ impl RowStatsIterator {
                 Ok(_) => None,
                 Err(err) => Some(Err(err)),
             });
-            Ok(RowIterator::new(self.schema, Box::pin(it)))
+            Ok(RowIterator::new(self.schema, Box::pin(it)).with_query_id(self.query_id))
         } else {
             Err(Error::bad_argument("RowIterator already closed"))
         }

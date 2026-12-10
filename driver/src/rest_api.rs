@@ -215,7 +215,8 @@ impl IConnection for RestAPIConnection {
         info!("query iter ext: {}", mask_secrets(sql));
         let pages = self.client.start_query(sql, true, None).await?;
         let (schema, rows) = RestAPIRows::from_pages(pages).await?;
-        Ok(RowStatsIterator::new(Arc::new(schema), Box::pin(rows)))
+        let query_id = rows.query_id.clone();
+        Ok(RowStatsIterator::new(Arc::new(schema), Box::pin(rows)).with_query_id(query_id))
     }
 
     async fn query_iter_with_params(
@@ -237,7 +238,8 @@ impl IConnection for RestAPIConnection {
         info!("query iter ext with params: {}", mask_secrets(sql));
         let pages = self.client.start_query(sql, true, params).await?;
         let (schema, rows) = RestAPIRows::from_pages(pages).await?;
-        Ok(RowStatsIterator::new(Arc::new(schema), Box::pin(rows)))
+        let query_id = rows.query_id.clone();
+        Ok(RowStatsIterator::new(Arc::new(schema), Box::pin(rows)).with_query_id(query_id))
     }
 
     async fn upload_to_stage(&self, stage: &str, data: Reader, size: u64) -> Result<()> {
@@ -542,6 +544,12 @@ mod tests {
     #[tokio::test]
     async fn result_shape_errors_name_their_query() {
         let (conn, server) = connect(serde_json::json!([["1", "2"]])).await;
+        let rows = conn.query_iter("SELECT 1, 2").await.unwrap();
+        let err = rows.try_collect::<(i64,)>().await.unwrap_err();
+        assert_eq!(
+            (err.sql_state(), err.query_id()),
+            ("22000", Some("server-id"))
+        );
         let err = conn.version().await.unwrap_err();
         assert_eq!(err.sql_state(), "08P01", "{err}");
         assert_eq!(err.query_id(), Some("server-id"), "{err}");

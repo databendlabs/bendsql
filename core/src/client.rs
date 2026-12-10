@@ -1297,11 +1297,21 @@ impl APIClient {
         next_uri: &str,
         node_id: &Option<String>,
     ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
-        let (resp, batches) = self
+        let result = self
             .query_page_inner(query_id, next_uri, node_id, self.accepts_arrow(), None)
-            .await?;
-        self.check_response_fields(&resp)?;
-        Ok((resp, batches))
+            .await
+            .and_then(|(resp, batches)| {
+                self.check_response_fields(&resp)?;
+                Ok((resp, batches))
+            });
+        // Name the query the caller asked for, unless the server named it.
+        result.map_err(|error| {
+            if is_query_id(query_id) {
+                self.auth.sanitize_error(error.or_query_id(query_id))
+            } else {
+                error
+            }
+        })
     }
 
     pub(crate) async fn query_page_inner(
@@ -1437,6 +1447,19 @@ impl APIClient {
     }
 
     async fn kill_query_by_sql(&self, query_id: &str) -> Result<()> {
+        // Report the kill and its target rather than the detached statement,
+        // including a kill rejected before any request.
+        self.kill_query_by_sql_inner(query_id)
+            .await
+            .map_err(|error| {
+                let error = error
+                    .with_request_kind(RequestKind::QueryKill)
+                    .with_query_id(query_id);
+                self.auth.sanitize_error(error)
+            })
+    }
+
+    async fn kill_query_by_sql_inner(&self, query_id: &str) -> Result<()> {
         if let Some(version) = &self.server_version {
             if !self.capability.kill_query_by_id {
                 return Err(Error::bad_argument(format!(
@@ -1445,13 +1468,7 @@ impl APIClient {
             }
         }
         let sql = format!("KILL QUERY {}", sql_string_literal(query_id)?);
-        self.exec_detached(&sql).await.map_err(|error| {
-            // Report the kill and its target rather than the detached statement.
-            let error = error
-                .with_request_kind(RequestKind::QueryKill)
-                .with_query_id(query_id);
-            self.auth.sanitize_error(error)
-        })
+        self.exec_detached(&sql).await
     }
 
     /// Reuse the transport's client session (native cookie or Cloud

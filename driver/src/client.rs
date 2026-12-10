@@ -28,7 +28,7 @@ use crate::Params;
 
 use databend_client::{is_cloud_webapi_host, PresignedResponse};
 use databend_common_ast::ast::Statement;
-use databend_driver_core::error::{from_row_error, Error, Result};
+use databend_driver_core::error::{Error, Result};
 use databend_driver_core::rows::{Row, RowIterator, RowStatsIterator, ServerStats};
 use databend_driver_core::value::Value;
 use tokio_stream::StreamExt;
@@ -299,11 +299,7 @@ where
     pub async fn fetch(&mut self) -> Result<Option<T>> {
         use tokio_stream::StreamExt;
         match self.iter.next().await {
-            Some(row) => {
-                let row = row?;
-                let typed_row = T::try_from(row).map_err(from_row_error::<T, _>)?;
-                Ok(Some(typed_row))
-            }
+            Some(row) => Ok(Some(self.iter.convert(row?)?)),
             None => Ok(None),
         }
     }
@@ -655,5 +651,22 @@ mod tests {
         assert!(statement_is_dml(insert.as_ref()));
         assert!(statement_is_dml(update.as_ref()));
         assert!(!statement_is_dml(query.as_ref()));
+    }
+
+    #[tokio::test]
+    async fn cursor_conversion_names_the_query() {
+        use databend_driver_core::value::Value;
+        let row = Row::from_vec(Default::default(), vec![Value::String("x".into())]);
+        let rows = RowIterator::new(
+            Default::default(),
+            Box::pin(tokio_stream::iter(vec![Ok(row)])),
+        )
+        .with_query_id(Some("q".into()));
+        let err = QueryCursor::<(i64,)>::new(rows)
+            .fetch()
+            .await
+            .err()
+            .unwrap();
+        assert_eq!((err.sql_state(), err.query_id()), ("22000", Some("q")));
     }
 }
