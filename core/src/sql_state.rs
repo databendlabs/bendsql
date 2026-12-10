@@ -24,7 +24,9 @@
 
 /// Internal error: the default for an unknown error code.
 pub const INTERNAL_ERROR: &str = "XX000";
-/// A connection to the server could not be established.
+/// A connection to the server could not be established: the request did not
+/// run and can be retried safely. A server or gateway must send it only when
+/// the request did not run; see [`crate::Error::is_connect_failed`].
 pub const CONNECTION_NOT_ESTABLISHED: &str = "08001";
 /// The request may have reached the server, but its outcome is unknown.
 pub const OUTCOME_UNKNOWN: &str = "08007";

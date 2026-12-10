@@ -934,9 +934,6 @@ async fn only_gateway_kinds_prove_a_submission_did_not_run() {
             .err()
             .unwrap();
         assert_eq!(requests.lock().unwrap().len(), 1, "{body}: {err}");
-        // A caller must not retry it either.
-        assert!(!err.is_connect_failed(), "{body}: {err}");
-        assert!(err.is_outcome_unknown(), "{body}: {err}");
         server.abort();
     }
 }

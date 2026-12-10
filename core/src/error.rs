@@ -361,8 +361,17 @@ impl Error {
 
     /// The request never reached a server that could run it, so it can be
     /// retried safely: SQLSTATE `08001`. This includes a gateway that had no
-    /// warehouse to forward it to. Any other sender's `08001` proves nothing
-    /// about the request and reports `08007`.
+    /// warehouse to forward it to.
+    ///
+    /// The SQLSTATE of a server or gateway error is trusted as sent, like
+    /// the gateway's own answer that it did not forward a request. So a
+    /// server or gateway must send `08001` only when the request did not run,
+    /// never for a failure after forwarding or one of its own connections.
+    /// Neither sends it today: no Databend error code maps to `08001`
+    /// (`test_connection_sqlstates` pins the `08` codes), and the gateway
+    /// sends no `sql_state`; the client maps only its not-forwarded kinds
+    /// to `08001`. The driver's own replay of a submission is stricter: it
+    /// requires a not-forwarded gateway kind, whatever the SQLSTATE.
     pub fn is_connect_failed(&self) -> bool {
         self.sql_state() == sql_state::CONNECTION_NOT_ESTABLISHED
     }
@@ -501,16 +510,10 @@ impl Error {
             ErrorKind::Request(_) => sql_state::OUTCOME_UNKNOWN,
             ErrorKind::Protocol { .. } => sql_state::PROTOCOL_VIOLATION,
             ErrorKind::FromValue(_) => sql_state::DATA_EXCEPTION,
+            // Reported as sent; see `is_connect_failed` for what an `08001`
+            // from a server or gateway must mean.
             ErrorKind::QueryFailed(_) | ErrorKind::HttpStatus { .. } => {
-                let state = self.server_sql_state(status);
-                // A sender's 08001 promises a safe retry only when it proves
-                // the request was not forwarded, such as a proxy reporting
-                // an error after forwarding.
-                if state == sql_state::CONNECTION_NOT_ESTABLISHED && !self.is_not_forwarded() {
-                    sql_state::OUTCOME_UNKNOWN
-                } else {
-                    state
-                }
+                self.server_sql_state(status)
             }
         }
     }
@@ -755,17 +758,7 @@ mod tests {
             state(StatusCode::SERVICE_UNAVAILABLE, gateway, None),
             (None, "08001".into())
         );
-        // Only a gateway that did not forward the request proves 08001.
-        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
-        for body in [
-            r#"{"error":{"kind":"RequestInterrupted","message":"m","sql_state":"08001"}}"#,
-            r#"{"error":{"code":1001,"message":"m","sql_state":"08001"}}"#,
-        ] {
-            let error = Error::http_status(unavailable, body.as_bytes());
-            assert!(!error.is_connect_failed(), "{body}");
-            assert!(error.is_outcome_unknown(), "{body}");
-        }
-        let error = Error::http_status(unavailable, gateway.as_bytes());
+        let error = Error::http_status(StatusCode::SERVICE_UNAVAILABLE, gateway.as_bytes());
         assert!(error.is_connect_failed() && !error.is_outcome_unknown());
         // An HTTP status in `code`, even with a malformed SQLSTATE.
         let status_code = r#"{"error":{"code":401,"message":"m","sql_state":"invalid"}}"#;
