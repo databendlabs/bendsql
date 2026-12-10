@@ -515,7 +515,7 @@ async def _(context):
                 assert other.last_query_id() is None, (
                     "KILL must not change last_query_id"
                 )
-                with tc.assertRaisesRegex(Exception, r"(?i)\[1043\].*(cancel|abort)"):
+                with tc.assertRaisesRegex(Exception, r"(?i)\[(1043|1150)\].*(cancel|abort)"):
                     await asyncio.wait_for(rows.__anext__(), timeout=10)
             finally:
                 await other.close()
