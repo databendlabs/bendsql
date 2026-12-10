@@ -59,7 +59,8 @@ pub trait IConnection: Send + Sync {
     fn last_query_id(&self) -> Option<String>;
 
     async fn version(&self) -> Result<String> {
-        version_from_row(self.query_row(VERSION_SQL).await?)
+        let (row, query_id) = first_row(self.query_iter(VERSION_SQL).await?).await?;
+        version_from_row(row).map_err(|error| with_query_id(error, query_id))
     }
 
     async fn exec(&self, sql: &str) -> Result<i64>;
@@ -107,7 +108,8 @@ pub trait IConnection: Send + Sync {
     async fn get_presigned_url(&self, operation: &str, stage: &str) -> Result<PresignedResponse> {
         info!("get presigned url: {} {}", operation, stage);
         let sql = format!("PRESIGN {operation} {stage}");
-        presigned_from_row(operation, self.query_row(&sql).await?)
+        let (row, query_id) = first_row(self.query_iter(&sql).await?).await?;
+        presigned_from_row(operation, row).map_err(|error| with_query_id(error, query_id))
     }
 
     async fn upload_to_stage(&self, stage: &str, data: Reader, size: u64) -> Result<()>;
@@ -384,10 +386,25 @@ fn validate_local_scheme(scheme: &str) -> Result<()> {
     }
 }
 
-pub(crate) const VERSION_SQL: &str = "SELECT version()";
+const VERSION_SQL: &str = "SELECT version()";
+
+/// The first row of a result, with the ID of its query: an error about the
+/// shape of the result names this query, not the connection's latest one.
+async fn first_row(rows: RowIterator) -> Result<(Option<Row>, Option<String>)> {
+    let query_id = rows.query_id().map(str::to_string);
+    let rows = rows.collect::<Result<Vec<Row>>>().await?;
+    Ok((rows.into_iter().next(), query_id))
+}
+
+fn with_query_id(error: Error, query_id: Option<String>) -> Error {
+    match query_id {
+        Some(id) => error.with_query_id(&id),
+        None => error,
+    }
+}
 
 /// The server version in the result of [`VERSION_SQL`].
-pub(crate) fn version_from_row(row: Option<Row>) -> Result<String> {
+fn version_from_row(row: Option<Row>) -> Result<String> {
     match row {
         Some(row) => {
             let (version,): (String,) = row.try_into().map_err(Error::into_protocol)?;
@@ -398,7 +415,7 @@ pub(crate) fn version_from_row(row: Option<Row>) -> Result<String> {
 }
 
 /// The presigned request in the result of `PRESIGN <operation> <stage>`.
-pub(crate) fn presigned_from_row(operation: &str, row: Option<Row>) -> Result<PresignedResponse> {
+fn presigned_from_row(operation: &str, row: Option<Row>) -> Result<PresignedResponse> {
     let row =
         row.ok_or_else(|| Error::protocol("Empty response from server for presigned request"))?;
     let (method, headers, url): (String, String, String) =

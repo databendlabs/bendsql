@@ -1660,14 +1660,29 @@ impl APIClient {
         force_json_body: bool,
         params: Option<serde_json::Value>,
     ) -> Result<Page> {
+        Ok(self
+            .query_all_with_id(sql, force_json_body, params)
+            .await?
+            .0)
+    }
+
+    /// All pages of `sql`, with the ID to name the query in an error about
+    /// its result.
+    async fn query_all_with_id(
+        self: &Arc<Self>,
+        sql: &str,
+        force_json_body: bool,
+        params: Option<serde_json::Value>,
+    ) -> Result<(Page, Option<String>)> {
         let mut pages = self
             .start_query_pages(sql, force_json_body, false, params)
             .await?;
+        let query_id = pages.error_query_id();
         let mut all = Page::default();
         while let Some(page) = pages.next().await {
             all.update(page?);
         }
-        Ok(all)
+        Ok((all, query_id))
     }
 
     fn session_state(&self) -> SessionState {
@@ -1759,14 +1774,9 @@ impl APIClient {
     async fn get_presigned_upload_url(self: &Arc<Self>, stage: &str) -> Result<PresignedResponse> {
         info!("get presigned upload url: {stage}");
         let sql = format!("PRESIGN UPLOAD {stage}");
-        let mut pages = self.start_query_pages(&sql, true, false, None).await?;
         // Name this query, not the connection's latest one, in an error
         // about its result.
-        let query_id = pages.error_query_id();
-        let mut resp = Page::default();
-        while let Some(page) = pages.next().await {
-            resp.update(page?);
-        }
+        let (resp, query_id) = self.query_all_with_id(&sql, true, None).await?;
         Self::presigned_upload_from_page(resp).map_err(|error| match &query_id {
             Some(id) => self.auth.sanitize_error(error.or_query_id(id)),
             None => error,

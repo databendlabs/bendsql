@@ -22,15 +22,13 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 use tokio::fs::File;
 use tokio::io::BufReader;
-use tokio_stream::{Stream, StreamExt};
+use tokio_stream::Stream;
 
 use crate::client::LoadMethod;
-use crate::conn::{
-    presigned_from_row, version_from_row, ConnectionInfo, IConnection, Reader, VERSION_SQL,
-};
+use crate::conn::{ConnectionInfo, IConnection, Reader};
 use databend_client::schema::{Schema, SchemaRef};
+use databend_client::Pages;
 use databend_client::{mask_secrets, APIClient, ResultFormatSettings};
-use databend_client::{Pages, PresignedResponse};
 use databend_driver_core::error::{Error, Result};
 use databend_driver_core::rows::{
     Row, RowIterator, RowStatsIterator, RowWithStats, Rows, ServerStats,
@@ -192,18 +190,6 @@ impl IConnection for RestAPIConnection {
         Ok(self.client.kill_query(query_id).await?)
     }
 
-    async fn version(&self) -> Result<String> {
-        let (row, query_id) = self.query_row_with_id(VERSION_SQL).await?;
-        version_from_row(row).map_err(|error| with_query_id(error, query_id))
-    }
-
-    async fn get_presigned_url(&self, operation: &str, stage: &str) -> Result<PresignedResponse> {
-        info!("get presigned url: {} {}", operation, stage);
-        let sql = format!("PRESIGN {operation} {stage}");
-        let (row, query_id) = self.query_row_with_id(&sql).await?;
-        presigned_from_row(operation, row).map_err(|error| with_query_id(error, query_id))
-    }
-
     async fn query_iter(&self, sql: &str) -> Result<RowIterator> {
         info!("query iter: {}", mask_secrets(sql));
         let rows_with_progress = self.query_iter_ext(sql).await?;
@@ -337,20 +323,6 @@ impl IConnection for RestAPIConnection {
 }
 
 impl<'o> RestAPIConnection {
-    /// The first row of `sql`, with the ID that names this query, not the
-    /// connection's latest one, in an error about the shape of its result.
-    async fn query_row_with_id(&self, sql: &str) -> Result<(Option<Row>, Option<String>)> {
-        let pages = self.client.start_query(sql, true, None).await?;
-        let (schema, rows) = RestAPIRows::from_pages(pages).await?;
-        let query_id = rows.query_id.clone();
-        let rows = RowStatsIterator::new(Arc::new(schema), Box::pin(rows))
-            .filter_rows()
-            .await?
-            .collect::<Result<Vec<Row>>>()
-            .await?;
-        Ok((rows.into_iter().next(), query_id))
-    }
-
     pub async fn try_create(dsn: &str, name: String) -> Result<Self> {
         let client = APIClient::new(dsn, Some(name)).await?;
         Ok(Self { client })
@@ -463,13 +435,6 @@ impl RestAPIRows {
             }
             Poll::Pending => Poll::Pending,
         }
-    }
-}
-
-fn with_query_id(error: Error, query_id: Option<String>) -> Error {
-    match query_id {
-        Some(id) => error.with_query_id(&id),
-        None => error,
     }
 }
 
