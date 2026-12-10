@@ -760,6 +760,19 @@ mod tests {
         );
         let error = Error::http_status(StatusCode::SERVICE_UNAVAILABLE, gateway.as_bytes());
         assert!(error.is_connect_failed() && !error.is_outcome_unknown());
+        // Errors raised before a handler, such as a request body that does
+        // not parse, carry the HTTP status as `code` and no SQLSTATE
+        // (`json_response` in the server's HTTP middleware).
+        let before_handler = r#"{"error":{"code":400,"message":"parse error"}}"#;
+        assert_eq!(
+            state(StatusCode::BAD_REQUEST, before_handler, None),
+            (None, "XX000".into())
+        );
+        let error = Error::http_status(StatusCode::BAD_REQUEST, before_handler.as_bytes());
+        assert_eq!(
+            error.to_string(),
+            "HttpError: (400 Bad Request) parse error"
+        );
         // An HTTP status in `code`, even with a malformed SQLSTATE.
         let status_code = r#"{"error":{"code":401,"message":"m","sql_state":"invalid"}}"#;
         assert_eq!(
