@@ -373,7 +373,7 @@ Every `databend_driver.Error` also has these attributes:
 
 - `code`: the Databend error code, or `None` if the error did not come from the server.
 - `sqlstate`: the SQLSTATE. Newer servers send it; for older ones the driver maps it from `code`. Errors raised by the driver use, for example, `08001` when the connection cannot be established and `22023` for an invalid argument.
-- `query_id`: the ID of the query the error belongs to, or `None` if unknown. It is for looking the query up on the server; whether it is set does not say whether the request reached the server, so decide on retries by `sqlstate`.
+- `query_id`: the ID of the query the error belongs to, or `None` if unknown. It is for looking the query up on the server; whether it is set does not say whether the request reached the server (an error raised before sending, such as an invalid argument, can name the ID the driver would have sent), so decide on retries by `sqlstate`.
 - `attempts`: how many times the driver sent the failed request, including the first. Above 1 if it retried; it reaches the DSN's `max_attempts` once the driver gave up retrying. `0` if no request was sent, such as for an invalid argument.
 
 ```python

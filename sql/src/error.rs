@@ -58,8 +58,10 @@ impl Error {
 
     /// The ID of the query the error belongs to, if known, to look the
     /// query up on the server. Whether it is set says nothing about whether
-    /// the request reached the server: use [`Error::sql_state`] to decide on
-    /// a retry. See `databend_client::Error::query_id`.
+    /// the request reached the server: an error raised before sending, such
+    /// as an invalid argument, can name the ID the operation would have
+    /// sent. Use [`Error::sql_state`] to decide on a retry. See
+    /// `databend_client::Error::query_id`.
     pub fn query_id(&self) -> Option<&str> {
         self.0.query_id()
     }

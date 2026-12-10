@@ -433,6 +433,13 @@ impl APIClient {
     /// unless a server response named one; then redact credentials, which
     /// the metadata may carry too. Requests name only themselves, and a
     /// response only the query it names; no other code attaches a query ID.
+    ///
+    /// The ID is attached whether or not the request was sent, so an error
+    /// raised before sending, such as an invalid argument, names an ID the
+    /// server never saw. This is deliberate: telling the two apart would
+    /// need the send state of every step (the first response's checks fail
+    /// after sending with no attempt recorded), for a field that does not
+    /// decide retries. `Error::query_id` documents it.
     fn finish<T>(
         &self,
         result: Result<T>,
