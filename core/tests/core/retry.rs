@@ -1403,6 +1403,59 @@ async fn errors_count_every_attempt_of_the_failed_request() {
 }
 
 #[tokio::test]
+async fn request_errors_name_their_stage() {
+    let page = "/v1/query/server-q/page/1";
+    // (first response, page response, expected text)
+    let unavailable = r#"{"error":{"kind":"NoAvailableInstance","message":"busy"}}"#;
+    let failed = {
+        let mut response: Value = serde_json::from_str(&ok_query_response("1")).unwrap();
+        response["id"] = json!("server-q");
+        response["state"] = json!("Failed");
+        response["error"] = json!({"code": 1025, "message": "Unknown table"});
+        response.to_string()
+    };
+    let cases: Vec<(u16, String, u16, String, &str)> = vec![
+        (
+            503,
+            unavailable.to_string(),
+            0,
+            String::new(),
+            "]: HttpError(submit): (503",
+        ),
+        (
+            200,
+            running_response("server-q"),
+            200,
+            "not json".into(),
+            "]: ProtocolError(fetch): ",
+        ),
+        // A query's own error has no stage, wherever it arrives.
+        (
+            200,
+            running_response("server-q"),
+            200,
+            failed.clone(),
+            "]: QueryFailed: [1025]",
+        ),
+        (200, failed, 0, String::new(), "]: QueryFailed: [1025]"),
+    ];
+    for (first_status, first, page_status, page_body, expected) in cases {
+        let handler: Arc<ResponseHandler> = Arc::new(move |_, req| {
+            if req.path == page {
+                (page_status, "application/json", page_body.clone())
+            } else {
+                (first_status, "application/json", first.clone())
+            }
+        });
+        let (port, _requests, server) = spawn_test_server(handler);
+        let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+        let err = client.query_all("SELECT 1", None).await.err().unwrap();
+        assert!(err.to_string().contains(expected), "{expected}: {err}");
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn gateway_codes_in_http_errors_are_not_databend_codes() {
     for (gateway, code, state) in [(true, None, "XX000"), (false, Some(1004), "3D000")] {
         let handler: Arc<ResponseHandler> = Arc::new(|_, _| {

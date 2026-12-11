@@ -1269,7 +1269,7 @@ async fn cloud_rejects_invalid_response_session_headers_without_overwriting_stat
         let error = client.transport.observe_response(&headers).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "ProtocolError: invalid Cloud session response header"
+            "[08P01]: ProtocolError: invalid Cloud session response header"
         );
         let mut request = client.cli.get(server.url.clone()).build().unwrap();
         client

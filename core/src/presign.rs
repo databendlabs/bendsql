@@ -26,7 +26,7 @@ use tokio_util::io::ReaderStream;
 
 use url::Url;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, RequestKind, Result};
 
 pub type Reader = Box<dyn AsyncRead + Send + Sync + Unpin + 'static>;
 
@@ -146,7 +146,11 @@ pub async fn presign_upload_to_stage(
         }
     }
     .await;
-    result.map_err(|error| error.with_attempts(1))
+    result.map_err(|error| {
+        error
+            .with_attempts(1)
+            .with_request_kind(RequestKind::UploadToStage)
+    })
 }
 
 pub async fn presign_download_from_stage(
@@ -166,7 +170,11 @@ pub async fn presign_download_from_stage(
         .build()
         .map_err(Error::from_build)?;
     // Sent once, never retried. A local file error is not the request's.
-    let sent = |error: Error| error.with_attempts(1);
+    let sent = |error: Error| {
+        error
+            .with_attempts(1)
+            .with_request_kind(RequestKind::DownloadFromStage)
+    };
     let resp = client
         .execute(request)
         .await

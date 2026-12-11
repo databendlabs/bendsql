@@ -134,7 +134,15 @@ Rust, Python and Node.js.
   kind. Classify errors by `sql_state()` instead of matching variants, and
   build them with `Error::bad_argument`, `Error::protocol` or `Error::io`.
   `code()` and `query_id()` return the other details. Messages no longer
-  start with `APIError:`. `query_id()` names the query an operation was
+  start with `APIError:`; they read `[<SQLSTATE> query_id=… attempts=…]:
+  <label>: <text>`, for example `[42P01 query_id=…]: QueryFailed: [1025]…`.
+  The label says which layer failed. A failed request, or a response that
+  cannot be read, names its stage: `ConnectFailed(submit)`,
+  `HttpError(fetch)`, `ProtocolError(fetch)`; the stages are `submit`,
+  `fetch`, `kill`, `close`, `upload`, `download`, `load`, `login` and
+  `heartbeat`. A query's own error (`QueryFailed`) has none: it arrives with
+  the submission or a later page depending only on timing. Under
+  `OutcomeUnknown:` the label of the underlying error is kept. `query_id()` names the query an operation was
   about, to look it up on the server: the submitted one or the server's
   replacement, a kill's target, or a streaming load. Errors decoding or
   converting a query's results carry it too. An error raised before the
@@ -198,7 +206,9 @@ Rust, Python and Node.js.
   too, is `0` when no request was sent, and is set for every failed request,
   including one that ended in an HTTP error after retries. Server errors expose `code()`, `sql_state()` and
   `server_error()`. A SQL error now carries the query ID, so its message
-  includes `query_id=...`. `std::io::Error` no longer converts implicitly to
+  includes `query_id=...`. `RequestKind` displays as the stage names above
+  instead of `query/start`, `query/page` and so on; `From<&str>` accepts
+  both, and `DownloadFromStage` is new. `std::io::Error` no longer converts implicitly to
   `databend_client::Error`; use `.map_err(|e| Error::io(e.to_string()))` for
   local I/O failures. Presigned downloads report the failed file operation
   and path and preserve the original error as the source.

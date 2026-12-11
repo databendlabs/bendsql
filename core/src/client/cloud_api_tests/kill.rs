@@ -377,10 +377,7 @@ async fn detached_kill_is_not_replayed_after_its_response_began() {
         assert!(matches!(err.request_kind(), Some(RequestKind::QueryKill)));
         assert_eq!(err.query_id(), Some("other"));
         assert_eq!(err.attempts(), 1);
-        assert!(
-            !err.to_string().contains("request_kind=query/start"),
-            "{err}"
-        );
+        assert!(!err.to_string().contains("(submit)"), "{err}");
     }
 }
 
@@ -429,8 +426,8 @@ fn only_query_not_found_404s_are_recognized() {
                     headers: HeaderMap::new(),
                     body: Bytes::from(query_body),
                     attempts: 1,
-                })
-                .with_request_kind(RequestKind::QueryKill),
+                    kind: RequestKind::QueryKill,
+                }),
             true,
         ),
         // Any 404 on a page.
@@ -527,6 +524,7 @@ async fn corrupt_arrow_batch_still_records_the_server_query_id() {
         headers,
         body: Bytes::from(bytes),
         attempts: 1,
+        kind: RequestKind::QueryStart,
     };
     let err = client
         .handle_page(response, Some("client-id"))

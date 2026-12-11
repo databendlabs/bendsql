@@ -471,7 +471,7 @@ mod tests {
         // The column and the cause of the value conversion, nested once.
         assert!(
             err.to_string().starts_with(
-                "FromValueError: cannot convert column 1 (String) to i64: \
+                "[22000]: FromValueError: cannot convert column 1 (String) to i64: \
                  cannot convert String(\"x\") to number"
             ),
             "{err}"

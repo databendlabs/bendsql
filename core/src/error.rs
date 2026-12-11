@@ -49,13 +49,19 @@ fn is_plain_http_tls_error(message: &str) -> bool {
     rustls_plain_http || openssl_plain_http || secure_transport_plain_http
 }
 
+/// The request that failed, shown as the stage of a request error.
 #[derive(Debug, Clone)]
 pub enum RequestKind {
+    /// Submitting a statement, up to its first response.
     QueryStart,
+    /// Fetching a later result page.
     QueryPage,
     QueryKill,
+    /// Releasing a result on the server.
     QueryFinal,
     UploadToStage,
+    /// Downloading a stage file with a presigned URL.
+    DownloadFromStage,
     StreamingLoad,
     Login,
     Heartbeat,
@@ -65,12 +71,13 @@ pub enum RequestKind {
 impl RequestKind {
     fn as_str(&self) -> &str {
         match self {
-            Self::QueryStart => "query/start",
-            Self::QueryPage => "query/page",
-            Self::QueryKill => "query/kill",
-            Self::QueryFinal => "query/final",
-            Self::UploadToStage => "upload_to_stage",
-            Self::StreamingLoad => "streaming_load",
+            Self::QueryStart => "submit",
+            Self::QueryPage => "fetch",
+            Self::QueryKill => "kill",
+            Self::QueryFinal => "close",
+            Self::UploadToStage => "upload",
+            Self::DownloadFromStage => "download",
+            Self::StreamingLoad => "load",
             Self::Login => "login",
             Self::Heartbeat => "heartbeat",
             Self::Other(v) => v.as_str(),
@@ -86,13 +93,15 @@ impl std::fmt::Display for RequestKind {
 
 impl From<&str> for RequestKind {
     fn from(value: &str) -> Self {
+        // The names before 0.35 are still accepted.
         match value {
-            "query/start" => Self::QueryStart,
-            "query/page" => Self::QueryPage,
-            "query/kill" => Self::QueryKill,
-            "query/final" => Self::QueryFinal,
-            "upload_to_stage" => Self::UploadToStage,
-            "streaming_load" => Self::StreamingLoad,
+            "submit" | "query/start" => Self::QueryStart,
+            "fetch" | "query/page" => Self::QueryPage,
+            "kill" | "query/kill" => Self::QueryKill,
+            "close" | "query/final" => Self::QueryFinal,
+            "upload" | "upload_to_stage" => Self::UploadToStage,
+            "download" => Self::DownloadFromStage,
+            "load" | "streaming_load" => Self::StreamingLoad,
             "login" => Self::Login,
             "heartbeat" => Self::Heartbeat,
             other => Self::Other(other.to_string()),
@@ -601,52 +610,63 @@ fn is_query_not_found_message(message: &str) -> bool {
     message.starts_with("Query ID ") && message.contains(" not found")
 }
 
+/// `[<SQLSTATE> query_id=… attempts=…]: <label>: <text>`. The label says
+/// which layer failed; a failed request, or a response that cannot be read,
+/// names its stage, such as `HttpError(fetch)`. A query's own error has no
+/// stage: whether it arrives with the submission or a later page depends
+/// only on timing.
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut separator = "[";
-        if let Some(kind) = self.request_kind() {
-            write!(f, "{separator}request_kind={kind}")?;
-            separator = " ";
-        }
+        write!(f, "[{}", self.sql_state())?;
         if let Some(id) = self.query_id() {
-            write!(f, "{separator}query_id={id}")?;
-            separator = " ";
+            write!(f, " query_id={id}")?;
         }
         if self.attempts() > 1 {
-            write!(f, "{separator}attempts={}", self.attempts())?;
-            separator = " ";
+            write!(f, " attempts={}", self.attempts())?;
         }
-        if separator == " " {
-            write!(f, "]: ")?;
-        }
+        write!(f, "]: ")?;
         if self.0.maybe_sent {
             write!(f, "OutcomeUnknown: ")?;
             if let Some(reason) = self.0.unknown_outcome {
                 write!(f, "{reason}: ")?;
             }
         }
+        let stage = Stage(self.request_kind());
         match self.kind() {
-            ErrorKind::Protocol { message, .. } => write!(f, "ProtocolError: {message}"),
+            ErrorKind::Protocol { message, .. } => write!(f, "ProtocolError{stage}: {message}"),
             ErrorKind::FromValue(e) => write!(f, "FromValueError: {e}"),
             ErrorKind::BadArgument(msg) => write!(f, "BadArgument: {msg}"),
             ErrorKind::IO { message, .. } => write!(f, "IOError: {message}"),
-            ErrorKind::Request(e) if self.0.maybe_sent => write!(f, "{e}"),
-            ErrorKind::Request(e) if e.is_connect() => write!(f, "ConnectFailed: {e}"),
-            ErrorKind::Request(e) => write!(f, "RequestError: {e}"),
+            ErrorKind::Request(e) if e.is_connect() => write!(f, "ConnectFailed{stage}: {e}"),
+            ErrorKind::Request(e) => write!(f, "RequestError{stage}: {e}"),
             ErrorKind::HttpStatus {
                 status,
                 error: Some(ec),
                 ..
-            } if self.code_is_http_status(ec) => write!(f, "HttpError: ({status}) {}", ec.message),
+            } if self.code_is_http_status(ec) => {
+                write!(f, "HttpError{stage}: ({status}) {}", ec.message)
+            }
             ErrorKind::HttpStatus {
                 status,
                 error: Some(ec),
                 ..
-            } => write!(f, "HttpError: ({status}) {ec}"),
+            } => write!(f, "HttpError{stage}: ({status}) {ec}"),
             ErrorKind::HttpStatus { status, body, .. } => {
-                write!(f, "HttpError: ({status}) {body}")
+                write!(f, "HttpError{stage}: ({status}) {body}")
             }
             ErrorKind::QueryFailed(ec) => write!(f, "QueryFailed: {ec}"),
+        }
+    }
+}
+
+/// The stage of a failed request, after its label: `(fetch)`.
+struct Stage<'a>(Option<&'a RequestKind>);
+
+impl std::fmt::Display for Stage<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(kind) => write!(f, "({kind})"),
+            None => Ok(()),
         }
     }
 }
@@ -746,7 +766,7 @@ mod tests {
         assert_eq!(error.attempts(), 2);
         assert_eq!(
             error.to_string(),
-            "[request_kind=query/kill query_id=target-id attempts=2]: HttpError: (400 Bad Request) [1025]Unknown table"
+            "[42P01 query_id=target-id attempts=2]: HttpError(kill): (400 Bad Request) [1025]Unknown table"
         );
     }
 
@@ -800,7 +820,7 @@ mod tests {
         let error = Error::http_status(StatusCode::BAD_REQUEST, before_handler.as_bytes());
         assert_eq!(
             error.to_string(),
-            "HttpError: (400 Bad Request) parse error"
+            "[XX000]: HttpError: (400 Bad Request) parse error"
         );
         // An HTTP status in `code`, even with a malformed SQLSTATE.
         let status_code = r#"{"error":{"code":401,"message":"m","sql_state":"invalid"}}"#;
@@ -889,7 +909,7 @@ mod tests {
         assert_eq!(error.sql_state(), sql_state::OUTCOME_UNKNOWN);
         assert_eq!(
             error.to_string(),
-            "OutcomeUnknown: password change outcome is unknown: HttpError: (502 Bad Gateway) [1025]Unknown table"
+            "[08007]: OutcomeUnknown: password change outcome is unknown: HttpError: (502 Bad Gateway) [1025]Unknown table"
         );
     }
 

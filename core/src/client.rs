@@ -110,6 +110,8 @@ struct HttpResponseData {
     body: Bytes,
     /// How many times the request was sent to get this response.
     attempts: u32,
+    /// The request this answers, the stage of an error it carries.
+    kind: RequestKind,
 }
 
 impl HttpResponseData {
@@ -425,7 +427,9 @@ impl APIClient {
             self.auth
                 .sanitize_error(Error::http_status_from(status, body, from_gateway))
         };
-        error.with_attempts(response.attempts)
+        error
+            .with_attempts(response.attempts)
+            .with_request_kind(response.kind.clone())
     }
 
     /// The exit of every public operation: name the operation, if given,
@@ -1171,11 +1175,11 @@ impl APIClient {
         response: HttpResponseData,
         submitted_id: Option<&str>,
     ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
-        let attempts = response.attempts;
-        // The response is consumed: carry its count over.
+        let (attempts, kind) = (response.attempts, response.kind.clone());
+        // The response is consumed: carry its count and stage over.
         self.handle_page_inner(response, submitted_id)
             .await
-            .map_err(|error| error.with_attempts(attempts))
+            .map_err(|error| error.with_attempts(attempts).with_request_kind(kind))
     }
 
     async fn handle_page_inner(
@@ -1186,13 +1190,8 @@ impl APIClient {
         let is_first = submitted_id.is_some();
         let status = response.status;
         if status != StatusCode::OK {
-            let error = self.status_error(&response);
             // A 404 on a page means the query is gone; see `is_query_not_found`.
-            return Err(if is_first {
-                error
-            } else {
-                error.with_request_kind(RequestKind::QueryPage)
-            });
+            return Err(self.status_error(&response));
         }
         let is_arrow_data = Self::is_arrow_data(&response.headers);
         if is_first {
@@ -2073,9 +2072,7 @@ impl APIClient {
             return Ok(());
         }
         if response.status != StatusCode::OK {
-            return Err(self
-                .status_error(&response)
-                .with_request_kind(RequestKind::Login));
+            return Err(self.status_error(&response));
         }
         let server_version =
             decode_login_version(&response.body, is_gateway_response(&response.headers)).map_err(
@@ -2156,9 +2153,7 @@ impl APIClient {
             .query_request_helper(request, true, RequestKind::Heartbeat)
             .await?;
         if response.status != StatusCode::OK {
-            return Err(self
-                .status_error(&response)
-                .with_request_kind(RequestKind::Heartbeat));
+            return Err(self.status_error(&response));
         }
         let json: Value = response.with_attempts(self.decode_response(&response.body))?;
         if self.transport.is_cloud_webapi() {
@@ -2379,6 +2374,7 @@ impl APIClient {
                         headers,
                         body,
                         attempts,
+                        kind: request_kind,
                     });
                 }
                 warn!(
@@ -2418,6 +2414,7 @@ impl APIClient {
                 headers,
                 body,
                 attempts,
+                kind: request_kind,
             });
         }
     }
