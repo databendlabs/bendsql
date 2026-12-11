@@ -9,7 +9,7 @@
   "includeVersion": true,
   "githubPages": false,
   "navigationLinks": {
-    "Homepage": "https://databend.rs/doc/sql-clients/bendsql",
+    "Homepage": "https://docs.databend.com/guides/connect/sql-clients/bendsql",
     "GitHub": "https://github.com/databendlabs/bendsql"
   }
 }
