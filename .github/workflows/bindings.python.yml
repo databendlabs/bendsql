@@ -26,113 +26,49 @@ jobs:
         working-directory: bindings/python
         run: ruff format --check . ../tests/cloud_dsn.py
 
-  build:
-    name: build-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.wheel }}
+  # Only the Linux x86_64 wheels are consumed by tests. Other platforms still
+  # build here and must succeed before the release workflow can publish.
+  build_linux_abi3:
+    name: build-linux-x86_64-py39-abi
     needs: check
-    runs-on: ${{ matrix.runner }}
+    uses: ./.github/workflows/build.python.yml
+    with:
+      platform: linux-x86_64
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-latest
+      wheel: py39-abi
+
+  build_linux_cp38:
+    name: build-linux-x86_64-cp38
+    needs: check
+    uses: ./.github/workflows/build.python.yml
+    with:
+      platform: linux-x86_64
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-latest
+      wheel: cp38
+
+  build_other:
+    name: build-${{ matrix.platform }}-${{ matrix.wheel }}
+    needs: check
     strategy:
       matrix:
         include:
-          - os: linux
-            arch: x86_64
-            target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-            wheel: py39-abi
-          - os: linux
-            arch: x86_64
-            target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-            wheel: cp38
-          - os: linux
-            arch: aarch64
-            target: aarch64-unknown-linux-gnu
-            runner: ubuntu-latest
-            wheel: py39-abi
-          - os: linux
-            arch: aarch64
-            target: aarch64-unknown-linux-gnu
-            runner: ubuntu-latest
-            wheel: cp38
-          # FIXME: Windows build is broken
-          # - os: windows
-          #   arch: x86_64
-          #   target: x86_64-pc-windows-msvc
-          #   runner: windows-latest
-          - os: macos
-            arch: x86_64
-            target: x86_64-apple-darwin
-            runner: macos-latest
-            wheel: py39-abi
-          - os: macos
-            arch: x86_64
-            target: x86_64-apple-darwin
-            runner: macos-latest
-            wheel: cp38
-          - os: macos
-            arch: aarch64
-            target: aarch64-apple-darwin
-            runner: macos-latest
-            wheel: py39-abi
-          - os: macos
-            arch: aarch64
-            target: aarch64-apple-darwin
-            runner: macos-latest
-            wheel: cp38
-    steps:
-      - uses: actions/checkout@v4
-      - name: Get opts
-        id: opts
-        shell: bash
-        run: |
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            base_args="--strip --out dist"
-          else
-            base_args="--release --strip --out dist"
-          fi
-          if [[ "${{ matrix.wheel }}" == "py39-abi" ]]; then
-            wheel_args="--features py39-abi --interpreter python3.9"
-          else
-            wheel_args="--no-default-features --features cp38 --interpreter python3.8"
-          fi
-          echo "BUILD_ARGS=${base_args} ${wheel_args}" >> $GITHUB_OUTPUT
-          if [[ "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
-            echo "MANYLINUX=2_28" >> $GITHUB_OUTPUT
-          else
-            echo "MANYLINUX=auto" >> $GITHUB_OUTPUT
-          fi
-      - name: Setup Rust toolchain
-        uses: ./.github/actions/setup
-        with:
-          cache-key: bindings-python-${{ matrix.os }}-${{ matrix.arch }}
-          target: ${{ matrix.target }}
-      - name: Setup Python 3.8 (cp38 wheels)
-        if: matrix.wheel == 'cp38' && matrix.os != 'linux'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.8"
-      - name: Build wheels
-        id: build-wheels
-        uses: PyO3/maturin-action@v1
-        with:
-          working-directory: bindings/python
-          target: ${{ matrix.target }}
-          manylinux: ${{ steps.opts.outputs.MANYLINUX }}
-          sccache: "true"
-          args: ${{ steps.opts.outputs.BUILD_ARGS }}
-      # On Linux, maturin-action downloads maturin inside the manylinux container
-      # without a token or retry. Report when github.com rejects that download.
-      - name: Check anonymous maturin download
-        if: failure() && steps.build-wheels.outcome == 'failure' && runner.os == 'Linux'
-        run: bash .github/scripts/check_maturin_download.sh
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: bindings-python-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.wheel }}
-          path: bindings/python/dist/*.whl
+          - { platform: linux-aarch64, target: aarch64-unknown-linux-gnu, runner: ubuntu-latest, wheel: py39-abi }
+          - { platform: linux-aarch64, target: aarch64-unknown-linux-gnu, runner: ubuntu-latest, wheel: cp38 }
+          # Reuse one macOS runner and Cargo target directory for both wheels per architecture.
+          - { platform: macos-x86_64, target: x86_64-apple-darwin, runner: macos-latest, wheel: both }
+          - { platform: macos-aarch64, target: aarch64-apple-darwin, runner: macos-latest, wheel: both }
+    uses: ./.github/workflows/build.python.yml
+    with:
+      platform: ${{ matrix.platform }}
+      target: ${{ matrix.target }}
+      runner: ${{ matrix.runner }}
+      wheel: ${{ matrix.wheel }}
 
   cloud_dsn:
     name: Cloud DSN (local HTTPS, no credentials or Docker)
-    needs: build
+    needs: build_linux_abi3
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -148,76 +84,37 @@ jobs:
       - name: Test blocking, asyncio and cursor Cloud DSNs
         run: make -C tests test-cloud-bindings-python PYTHON=python
 
-  integration:
-    name: integration-${{ matrix.pyver }}-${{matrix.body}}
-    needs: build
-    # actions/setup-python has no Python 3.8/3.9 builds for Ubuntu 26.04 (ubuntu-latest).
-    runs-on: ubuntu-24.04
-    env:
-      COMPOSE_PARALLEL_LIMIT: "1"
+  integration_cp38:
+    name: integration-3.8-${{ matrix.body }}
+    needs: build_linux_cp38
     strategy:
       matrix:
-        pyver: ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
         body: ["arrow", "json"]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.pyver }}
-      - name: Resolve Databend version
-        id: databend-version
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version=$(gh api repos/databendlabs/databend/releases --jq '[.[] | select(.draft | not) | select(.tag_name | endswith("-nightly"))][0].tag_name')
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Running integration tests with Databend version: **$version**" >> "$GITHUB_STEP_SUMMARY"
-      - name: Prepare
-        working-directory: tests
-        run: make up DATABEND_META_VERSION=${{ steps.databend-version.outputs.version }} DATABEND_QUERY_VERSION=${{ steps.databend-version.outputs.version }}
-#        env:
-#          DATABEND_META_VERSION: v1.2.898-nightly
-#          DATABEND_QUERY_VERSION: v1.2.898-nightly
-      - name: Download artifact
-        uses: actions/download-artifact@v4
-        with:
-          pattern: bindings-python-linux-x86_64-*
-          path: bindings/python/artifacts
-          merge-multiple: true
-      - name: Install dependencies
-        working-directory: bindings/python
-        run: |
-          pip install behave
-          if [[ "${{ matrix.pyver }}" == "3.8" ]]; then
-            pip install artifacts/*cp38*.whl
-          else
-            pip install artifacts/*abi3*.whl
-          fi
-      - name: Test AsyncIO interpreter shutdown
-        working-directory: bindings/python
-        run: python tests/asyncio/test_shutdown.py
-      - name: Test AsyncIO
-        working-directory: bindings/python
-        run: behave tests/asyncio
-        env:
-          QUERY_RESULT_FORMAT: ${{ matrix.body }}
-      - name: Test Blocking
-        working-directory: bindings/python
-        run: behave tests/blocking
-        env:
-          QUERY_RESULT_FORMAT: ${{ matrix.body }}
-      - name: Test Cursor
-        working-directory: bindings/python
-        run: behave tests/cursor
-        env:
-          QUERY_RESULT_FORMAT: ${{ matrix.body }}
+    uses: ./.github/workflows/test.python.yml
+    with:
+      python-version: "3.8"
+      result-format: ${{ matrix.body }}
+      wheel: cp38
+
+  integration_abi3:
+    name: integration-${{ matrix.pyver }}-${{ matrix.body }}
+    needs: build_linux_abi3
+    strategy:
+      matrix:
+        pyver: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        body: ["arrow", "json"]
+    uses: ./.github/workflows/test.python.yml
+    with:
+      python-version: ${{ matrix.pyver }}
+      result-format: ${{ matrix.body }}
+      wheel: py39-abi
 
   compat_matrix:
     name: Discover Python compatibility cases
     runs-on: ubuntu-24.04
     outputs:
-      matrix: ${{ steps.sessions.outputs.matrix }}
+      old-servers: ${{ steps.sessions.outputs.old-servers }}
+      released-drivers: ${{ steps.sessions.outputs.released-drivers }}
       databend-version: ${{ steps.databend-version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
@@ -230,12 +127,11 @@ jobs:
         shell: bash
         run: |
           # Keep tests/nox/noxfile.py as the single source of compatibility cases.
-          matrix=$(nox -f tests/nox/noxfile.py --list --json | jq -ce '
-            select(length > 0) | {include: map({
-              session,
-              needs_wheel: (.name == "new_driver_with_old_servers")
-            })}')
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          sessions=$(nox -f tests/nox/noxfile.py --list --json)
+          old_servers=$(jq -ce '[.[] | select(.name == "new_driver_with_old_servers") | .session] | select(length > 0)' <<< "$sessions")
+          released_drivers=$(jq -ce '[.[] | select(.name != "new_driver_with_old_servers") | .session] | select(length > 0)' <<< "$sessions")
+          echo "old-servers=$old_servers" >> "$GITHUB_OUTPUT"
+          echo "released-drivers=$released_drivers" >> "$GITHUB_OUTPUT"
       - name: Resolve Databend nightly for old-driver tests
         id: databend-version
         env:
@@ -246,13 +142,14 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Testing released Python drivers with Databend **$version**" >> "$GITHUB_STEP_SUMMARY"
 
-  compat:
+  compat_old_servers:
     name: Compat Test / ${{ matrix.session }}
-    needs: [build, compat_matrix]
+    needs: [build_linux_abi3, compat_matrix]
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.compat_matrix.outputs.matrix) }}
+      matrix:
+        session: ${{ fromJSON(needs.compat_matrix.outputs.old-servers) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -260,11 +157,29 @@ jobs:
           python-version: "3.13"
       - run: python -m pip install "nox==$NOX_VERSION"
       - name: Download artifact
-        if: matrix.needs_wheel
         uses: actions/download-artifact@v4
         with:
           name: bindings-python-linux-x86_64-py39-abi
           path: bindings/python/dist
+      - name: Run Nox session
+        run: nox -f tests/nox/noxfile.py --session "$NOX_SESSION"
+        env:
+          NOX_SESSION: ${{ matrix.session }}
+
+  compat_released_drivers:
+    name: Compat Test / ${{ matrix.session }}
+    needs: compat_matrix
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        session: ${{ fromJSON(needs.compat_matrix.outputs.released-drivers) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install "nox==$NOX_VERSION"
       - name: Run Nox session
         run: nox -f tests/nox/noxfile.py --session "$NOX_SESSION"
         env:
