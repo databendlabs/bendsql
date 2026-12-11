@@ -17,7 +17,7 @@ use chrono_tz::Tz;
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use crate::error::{ConvertError, Error, Result};
+use crate::error::{conversion_cause, Error, FromValueError, Result};
 
 use super::{date_from_day_count, NumberValue, Value, DAYS_FROM_CE};
 
@@ -27,7 +27,7 @@ impl TryFrom<Value> for bool {
         match val {
             Value::Boolean(b) => Ok(b),
             Value::Number(n) => Ok(n != NumberValue::Int8(0)),
-            _ => Err(ConvertError::new("bool", format!("{val:?}")).into()),
+            _ => Err(FromValueError::new("bool", format!("{val:?}")).into()),
         }
     }
 }
@@ -51,7 +51,7 @@ macro_rules! impl_try_from_number_value {
                         Value::Number(NumberValue::Float32(i)) => Ok(i as $t),
                         Value::Number(NumberValue::Float64(i)) => Ok(i as $t),
                         Value::Date(i) => Ok(i as $t),
-                        _ => Err(ConvertError::new("number", format!("{:?}", val)).into()),
+                        _ => Err(FromValueError::new("number", format!("{:?}", val)).into()),
                     }
                 }
             }
@@ -76,7 +76,7 @@ impl TryFrom<Value> for NaiveDateTime {
         match val {
             Value::Timestamp(dt) => Ok(dt.naive_utc()),
             Value::TimestampNtz(dt) => Ok(dt),
-            _ => Err(ConvertError::new("NaiveDateTime", format!("{val}")).into()),
+            _ => Err(FromValueError::new("NaiveDateTime", format!("{val}")).into()),
         }
     }
 }
@@ -86,7 +86,7 @@ impl TryFrom<Value> for DateTime<Tz> {
     fn try_from(val: Value) -> Result<Self> {
         match val {
             Value::Timestamp(dt) => Ok(dt),
-            _ => Err(ConvertError::new("DateTime", format!("{val}")).into()),
+            _ => Err(FromValueError::new("DateTime", format!("{val}")).into()),
         }
     }
 }
@@ -96,7 +96,7 @@ impl TryFrom<Value> for DateTime<FixedOffset> {
     fn try_from(val: Value) -> Result<Self> {
         match val {
             Value::TimestampTz(dt) => Ok(dt),
-            _ => Err(ConvertError::new("DateTime<FixedOffset>", format!("{val}")).into()),
+            _ => Err(FromValueError::new("DateTime<FixedOffset>", format!("{val}")).into()),
         }
     }
 }
@@ -106,9 +106,9 @@ impl TryFrom<Value> for NaiveDate {
     fn try_from(val: Value) -> Result<Self> {
         match val {
             Value::Date(i) => date_from_day_count(i).ok_or_else(|| {
-                ConvertError::new("NaiveDate", format!("invalid date value: {i}")).into()
+                FromValueError::new("NaiveDate", format!("invalid date value: {i}")).into()
             }),
-            _ => Err(ConvertError::new("NaiveDate", format!("{val}")).into()),
+            _ => Err(FromValueError::new("NaiveDate", format!("{val}")).into()),
         }
     }
 }
@@ -126,7 +126,7 @@ where
                 .collect(),
             Value::Array(vals) => vals.into_iter().map(V::try_from).collect(),
             Value::EmptyArray => Ok(vec![]),
-            _ => Err(ConvertError::new("Vec", format!("{val}")).into()),
+            _ => Err(FromValueError::new("Vec", format!("{val}")).into()),
         }
     }
 }
@@ -149,7 +149,7 @@ where
                 Ok(map)
             }
             Value::EmptyMap => Ok(HashMap::new()),
-            _ => Err(ConvertError::new("HashMap", format!("{val}")).into()),
+            _ => Err(FromValueError::new("HashMap", format!("{val}")).into()),
         }
     }
 }
@@ -165,37 +165,43 @@ macro_rules! impl_tuple_from_value {
     ( $($Ti:tt),+ ) => {
         impl<$($Ti),+> TryFrom<Value> for ($($Ti,)+)
         where
-            $($Ti: TryFrom<Value>),+
+            $($Ti: TryFrom<Value>, $Ti::Error: std::fmt::Display + 'static),+
         {
-            type Error = String;
-            fn try_from(val: Value) -> Result<Self, String> {
+            type Error = Error;
+            fn try_from(val: Value) -> Result<Self> {
                 // It is not possible yet to get the number of metavariable repetitions
                 // ref: https://github.com/rust-lang/lang-team/issues/28#issue-644523674
                 // This is a workaround
                 let expected_len = <[()]>::len(&[$(replace_expr!(($Ti) ())),*]);
+                let target = std::any::type_name::<Self>();
 
                 match val {
                     Value::Tuple(vals) => {
                         if expected_len != vals.len() {
-                            return Err(format!("value tuple size mismatch: expected {} columns, got {}", expected_len, vals.len()));
+                            return Err(FromValueError::new(target, "tuple".to_string())
+                                .with_message(format!("expected {} elements, got {}", expected_len, vals.len()))
+                                .into());
                         }
                         let mut vals_iter = vals.into_iter().enumerate();
 
                         Ok((
                             $(
                                 {
-                                    let (col_ix, col_value) = vals_iter
-                                        .next()
-                                        .unwrap(); // vals_iter size is checked before this code is reached,
-                                                   // so it is safe to unwrap
-                                    let t = col_value.get_type();
-                                    $Ti::try_from(col_value)
-                                        .map_err(|_| format!("failed converting column {} from type({:?}) to type({})", col_ix, t, std::any::type_name::<$Ti>()))?
+                                    // The length is checked above.
+                                    let (ix, value) = vals_iter.next().unwrap();
+                                    let ty = value.get_type();
+                                    $Ti::try_from(value).map_err(|e| {
+                                        FromValueError::new(
+                                            std::any::type_name::<$Ti>(),
+                                            format!("tuple element {ix} ({ty:?})"),
+                                        )
+                                        .with_message(conversion_cause(&e))
+                                    })?
                                 }
                             ,)+
                         ))
                     }
-                    _ => Err(format!("expected tuple, got {:?}", val)),
+                    _ => Err(FromValueError::new(target, format!("{val}")).into()),
                 }
             }
         }

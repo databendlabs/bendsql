@@ -234,27 +234,9 @@ impl Session {
             let version = match conn.version().await {
                 Ok(version) => version,
                 Err(err) => {
-                    match err {
-                        databend_driver::Error::Api(databend_client::Error::AuthFailure(_)) => {
-                            return Err(err.into());
-                        }
-                        databend_driver::Error::Arrow(arrow::error::ArrowError::IpcError(
-                            ref ipc_err,
-                        )) if (ipc_err.contains("Unauthenticated")
-                            || ipc_err.contains("Connection refused")) =>
-                        {
-                            return Err(err.into());
-                        }
-                        databend_driver::Error::Api(ref api_err)
-                            if matches!(
-                                api_err.innermost(),
-                                databend_client::Error::ConnectFailed { .. }
-                                    | databend_client::Error::OutcomeUnknown { .. }
-                            ) =>
-                        {
-                            return Err(err.into());
-                        }
-                        _ => {}
+                    // Invalid authorization (28) or connection exception (08).
+                    if matches!(err.sql_state().get(..2), Some("28" | "08")) {
+                        return Err(err.into());
                     }
                     "".to_string()
                 }

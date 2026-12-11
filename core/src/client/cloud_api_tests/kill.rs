@@ -58,9 +58,8 @@ fn not_found_reply() -> MockReply {
 }
 
 fn query_failed_code(error: &Error) -> Option<u16> {
-    match error {
-        Error::WithContext { inner, .. } => query_failed_code(inner),
-        Error::QueryFailed(code) => Some(code.code),
+    match error.kind() {
+        ErrorKind::QueryFailed(code) => code.code,
         _ => None,
     }
 }
@@ -200,6 +199,25 @@ async fn detached_kill_returns_server_error_codes() {
 }
 
 #[tokio::test]
+async fn detached_kill_errors_redact_an_echoed_target_id() {
+    let server = MockServer::new(|_| {
+        MockReply::json(kill_statement_reply(Some(
+            json!({"code": 1053, "message": "denied"}),
+        )))
+    })
+    .await;
+    let client = query_id_client(&server, true).await;
+    let err = client.kill_query(TOKEN).await.unwrap_err();
+    assert_eq!(err.query_id(), Some("**REDACTED**"), "{err}");
+    for text in [err.to_string(), format!("{err:?}")] {
+        assert!(!text.contains(TOKEN), "{text}");
+    }
+    // The statement still names the real target.
+    let body: Value = serde_json::from_slice(&server.requests.lock()[0].body).unwrap();
+    assert_eq!(body["sql"], format!("KILL QUERY '{TOKEN}'"));
+}
+
+#[tokio::test]
 async fn finished_query_is_no_longer_killed_through_its_session() {
     let server = MockServer::new(|request| {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
@@ -284,7 +302,9 @@ async fn detached_kill_requires_a_supporting_server_version() {
         if supported {
             assert!(!server.requests.lock().is_empty());
         } else {
-            assert!(matches!(&result, Err(Error::BadArgument(msg)) if msg.contains("v1.2.965")));
+            assert!(
+                matches!(result.as_ref().map_err(Error::kind), Err(ErrorKind::BadArgument(msg)) if msg.contains("v1.2.965"))
+            );
             assert!(server.requests.lock().is_empty());
         }
     }
@@ -295,10 +315,8 @@ async fn invalid_kill_ids_are_rejected_before_sending() {
     let server = MockServer::new(|_| panic!("request must not be sent")).await;
     let client = query_id_client(&server, false).await;
     for id in ["", "a\nb", "a\0b"] {
-        assert!(matches!(
-            client.kill_query(id).await,
-            Err(Error::BadArgument(_))
-        ));
+        let error = client.kill_query(id).await.unwrap_err();
+        assert!(matches!(error.kind(), ErrorKind::BadArgument(_)), "{error}");
     }
     assert!(server.requests.lock().is_empty());
 }
@@ -356,11 +374,10 @@ async fn detached_kill_is_not_replayed_after_its_response_began() {
         let err = client.kill_query("other").await.unwrap_err();
         // A replay could report 1053 for a kill that already succeeded.
         assert_eq!(requests(&server).len(), 1, "cloud={cloud}: {err:?}");
-        let message = format!("{err}");
-        assert!(
-            message.contains("query/kill") && message.contains("other"),
-            "{message}"
-        );
+        assert!(matches!(err.request_kind(), Some(RequestKind::QueryKill)));
+        assert_eq!(err.query_id(), Some("other"));
+        assert_eq!(err.attempts(), 1);
+        assert!(!err.to_string().contains("(submit)"), "{err}");
     }
 }
 
@@ -380,7 +397,10 @@ async fn detached_kill_is_not_replayed_after_a_timeout() {
     .await
     .unwrap();
     client.build_client(None).await.unwrap();
-    assert!(client.retry_count > 1, "native retries timeouts by default");
+    assert!(
+        client.max_attempts > 1,
+        "native retries timeouts by default"
+    );
     assert!(client.kill_query("other").await.is_err());
     assert_eq!(
         requests(&server).len(),
@@ -394,30 +414,43 @@ fn only_query_not_found_404s_are_recognized() {
     let query_body = r#"{"error":{"code":404,"message":"Query ID q not found on node n1"}}"#;
     for (error, expected) in [
         // Native /kill keeps the raw body.
-        (Error::response_error(StatusCode::NOT_FOUND, query_body.as_bytes()), true),
+        (Error::http_status(StatusCode::NOT_FOUND, query_body.as_bytes()), true),
         (
-            Error::response_error(StatusCode::NOT_FOUND, br#"{"error":"QueryNotFound"}"#),
+            Error::http_status(StatusCode::NOT_FOUND, br#"{"error":"QueryNotFound"}"#),
             true,
         ),
         (
             APIClient::default()
-                .status_body_to_error(StatusCode::NOT_FOUND, query_body.as_bytes())
-                .with_context(RequestKind::QueryKill),
+                .status_error(&HttpResponseData {
+                    status: StatusCode::NOT_FOUND,
+                    headers: HeaderMap::new(),
+                    body: Bytes::from(query_body),
+                    attempts: 1,
+                    kind: RequestKind::QueryKill,
+                }),
             true,
         ),
-        (Error::QueryNotFound("q".into()), true),
+        // Any 404 on a page.
+        (
+            Error::http_status(
+                StatusCode::NOT_FOUND,
+                br#"{"error":{"code":404,"message":"expired"}}"#,
+            )
+            .with_request_kind(RequestKind::QueryPage),
+            true,
+        ),
         // Routing errors and anything not about the query must surface.
         (
-            Error::response_error(
+            Error::http_status(
                 StatusCode::NOT_FOUND,
                 br#"{"error":{"code":404,"message":"Routing error: query q should be on server n2"}}"#,
             ),
             false,
         ),
-        (Error::response_error(StatusCode::NOT_FOUND, b"Not Found"), false),
-        (Error::response_error(StatusCode::BAD_REQUEST, query_body.as_bytes()), false),
+        (Error::http_status(StatusCode::NOT_FOUND, b"Not Found"), false),
+        (Error::http_status(StatusCode::BAD_REQUEST, query_body.as_bytes()), false),
     ] {
-        assert_eq!(is_query_not_found(&error), expected, "{error:?}");
+        assert_eq!(error.is_query_not_found(), expected, "{error:?}");
     }
 }
 
@@ -490,12 +523,15 @@ async fn corrupt_arrow_batch_still_records_the_server_query_id() {
         status: StatusCode::OK,
         headers,
         body: Bytes::from(bytes),
+        attempts: 1,
+        kind: RequestKind::QueryStart,
     };
     let err = client
         .handle_page(response, Some("client-id"))
         .await
         .unwrap_err();
     assert!(format!("{err}").contains("arrow batch"), "{err}");
+    assert_eq!(err.query_id(), Some("server-id"));
     assert_eq!(client.last_query_id().as_deref(), Some("server-id"));
     drop(submission);
     let owned = client.owned_queries.lock();
@@ -661,7 +697,7 @@ async fn kill_reports_not_found_when_the_query_finishes_while_retrying() {
         .await
         .unwrap()
         .unwrap();
-    assert!(result.is_err_and(|e| is_query_not_found(&e)));
+    assert!(result.is_err_and(|e| e.is_query_not_found()));
 }
 
 #[tokio::test]
@@ -686,7 +722,15 @@ async fn kill_gives_up_after_the_registration_wait_for_a_dropped_submission() {
     let start = Instant::now();
     let result = client.kill_query(&sent_id).await;
     let elapsed = start.elapsed();
-    assert!(result.is_err_and(|e| is_query_not_found(&e)));
+    let err = result.unwrap_err();
+    assert!(err.is_query_not_found());
+    // Every resend of the kill counts.
+    let kills = requests(&server)
+        .iter()
+        .filter(|(_, path)| path.ends_with("/kill"))
+        .count();
+    assert!(kills > 1, "{kills}");
+    assert_eq!(err.attempts() as usize, kills, "{err}");
     assert!(elapsed >= KILL_REGISTRATION_SLACK - Duration::from_millis(100));
     assert!(
         elapsed < KILL_REGISTRATION_SLACK + Duration::from_secs(2),

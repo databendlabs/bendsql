@@ -105,8 +105,9 @@ impl Params {
 
     /// Merge `other` into `self`.
     ///
-    /// Returns [`Error::BadArgument`] when the two params use different binding
-    /// styles (`QuestionParams` vs `NamedParams`); previously this panicked.
+    /// Returns an invalid-argument error (SQLSTATE `22023`) when the two
+    /// params use different binding styles (`QuestionParams` vs
+    /// `NamedParams`); previously this panicked.
     pub fn try_merge(&mut self, other: Params) -> Result<()> {
         match (self, other) {
             (Params::QuestionParams(vec1), Params::QuestionParams(vec2)) => {
@@ -117,8 +118,8 @@ impl Params {
                 map1.extend(map2);
                 Ok(())
             }
-            _ => Err(Error::BadArgument(
-                "Cannot merge QuestionParams with NamedParams".to_string(),
+            _ => Err(Error::bad_argument(
+                "Cannot merge QuestionParams with NamedParams",
             )),
         }
     }

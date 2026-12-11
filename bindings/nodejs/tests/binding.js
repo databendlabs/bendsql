@@ -466,6 +466,25 @@ Then("last_query_id should return query ID after execution", async function () {
   assert.notEqual(queryId3, queryId4);
 });
 
+Then("SQL error should report code, SQLSTATE and query ID", async function () {
+  // The properties are added after 0.34.3. Older servers send no SQLSTATE;
+  // the driver maps it from the error code, so 42P01 holds for both.
+  if (compareVersions(DRIVER_VERSION, [0, 34, 3]) <= 0) {
+    console.log("SKIP");
+    return;
+  }
+  try {
+    await this.conn.exec("SELECT * FROM missing_table_for_error_attributes");
+    assert.fail("expected an unknown table error");
+  } catch (err) {
+    assert.equal(err.errorCode, 1025, err.message);
+    assert.equal(err.sqlState, "42P01", err.message);
+    assert.equal(err.code, "42P01", err.message);
+    assert.ok(err.queryId, err.message);
+    assert.equal(err.attempts, 1, err.message);
+  }
+});
+
 Then("killQuery should return error for non-existent query ID", async function () {
   // Test API signature
   assert.equal(typeof this.conn.killQuery, "function", "killQuery should be a function");

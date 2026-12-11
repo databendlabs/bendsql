@@ -367,7 +367,21 @@ class ProgrammingError(DatabaseError): ...
 class NotSupportedError(DatabaseError): ...
 ```
 
-These exceptions are automatically mapped from Databend error codes to appropriate PEP 249 exception types based on the nature of the error.
+The exception class follows the SQLSTATE class of the error, as in psycopg: for example `42` (syntax error or access rule violation) raises `ProgrammingError`, `22` (data exception) `DataError`, and `08` (connection exception) `OperationalError`.
+
+Every `databend_driver.Error` also has these attributes:
+
+- `code`: the Databend error code, or `None` if the error did not come from the server.
+- `sqlstate`: the SQLSTATE. Newer servers send it; for older ones the driver maps it from `code`. Errors raised by the driver use, for example, `08001` when the connection cannot be established and `22023` for an invalid argument.
+- `query_id`: the ID of the query the error belongs to, or `None` if unknown. It is for looking the query up on the server; whether it is set does not say whether the request reached the server (an error raised before sending, such as an invalid argument, can name the ID the driver would have sent), so decide on retries by `sqlstate`.
+- `attempts`: how many times the driver sent the failed request, including the first. Above 1 if it retried; it reaches the DSN's `max_attempts` once the driver gave up retrying (see [Retries](https://github.com/databendlabs/bendsql#retries)). `0` if no request was sent, such as for an invalid argument.
+
+```python
+try:
+    conn.exec("SELECT * FROM missing")
+except databend_driver.Error as e:
+    print(e.code, e.sqlstate, e.query_id)  # 1025 42P01 ...
+```
 
 Note: `stream_load` and `load_file` support an optional `method` parameter, it accepts two string values:
 - stage: Data is first uploaded to a temporary stage and then loaded. This is the default behavior.

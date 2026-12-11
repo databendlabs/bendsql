@@ -28,7 +28,7 @@ use crate::Params;
 
 use databend_client::{is_cloud_webapi_host, PresignedResponse};
 use databend_common_ast::ast::Statement;
-use databend_driver_core::error::{ConvertError, Error, Result};
+use databend_driver_core::error::{from_row_error, Error, Result};
 use databend_driver_core::rows::{Row, RowIterator, RowStatsIterator, ServerStats};
 use databend_driver_core::value::Value;
 use tokio_stream::StreamExt;
@@ -69,7 +69,7 @@ impl FromStr for LoadMethod {
         match s.to_lowercase().as_str() {
             "stage" => Ok(LoadMethod::Stage),
             "streaming" => Ok(LoadMethod::Streaming),
-            _ => Err(Error::BadArgument(format!("invalid load method: {s}"))),
+            _ => Err(Error::bad_argument(format!("invalid load method: {s}"))),
         }
     }
 }
@@ -99,14 +99,14 @@ impl Client {
 
     pub async fn get_conn(&self) -> Result<Connection> {
         let u =
-            Url::parse(&self.dsn).map_err(|e| Error::BadArgument(format!("invalid DSN: {e}")))?;
+            Url::parse(&self.dsn).map_err(|e| Error::bad_argument(format!("invalid DSN: {e}")))?;
         let has_org = u.query_pairs().any(|(key, _)| key == "org");
         if !has_org
             && (u.query_pairs().any(|(key, _)| key == "cloud_api_token")
                 || u.host_str().is_some_and(is_cloud_webapi_host))
         {
-            return Err(Error::BadArgument(
-                "Cloud WebAPI requires org (Organization ID); cloud_api_token alone does not select Cloud mode".into(),
+            return Err(Error::bad_argument(
+                "Cloud WebAPI requires org (Organization ID); cloud_api_token alone does not select Cloud mode",
             ));
         }
         match u.scheme() {
@@ -116,7 +116,7 @@ impl Client {
                     inner: Box::new(conn),
                 })
             }
-            _ => Err(Error::BadArgument(format!(
+            _ => Err(Error::bad_argument(format!(
                 "Unsupported scheme: {}",
                 u.scheme()
             ))),
@@ -266,7 +266,7 @@ impl Connection {
     pub fn query_as<T>(&self, sql: &str) -> ORMQueryBuilder<'_, T>
     where
         T: TryFrom<Row> + RowORM,
-        T::Error: std::fmt::Display,
+        T::Error: std::fmt::Display + 'static,
     {
         ORMQueryBuilder::new(self, sql)
     }
@@ -287,7 +287,7 @@ pub struct QueryCursor<T> {
 impl<T> QueryCursor<T>
 where
     T: TryFrom<Row>,
-    T::Error: std::fmt::Display,
+    T::Error: std::fmt::Display + 'static,
 {
     fn new(iter: RowIterator) -> Self {
         Self {
@@ -300,11 +300,9 @@ where
         use tokio_stream::StreamExt;
         match self.iter.next().await {
             Some(row) => {
-                let row = row?;
-                let typed_row = T::try_from(row).map_err(|e| {
-                    ConvertError::new(std::any::type_name::<T>(), "row".to_string())
-                        .with_message(e.to_string())
-                })?;
+                // Name the cursor's own query, not the connection's latest.
+                let typed_row = T::try_from(row?)
+                    .map_err(|e| from_row_error::<T, _>(e).with_query_id(self.iter.query_id()))?;
                 Ok(Some(typed_row))
             }
             None => Ok(None),
@@ -394,7 +392,7 @@ pub struct ORMQueryBuilder<'a, T> {
 impl<'a, T> ORMQueryBuilder<'a, T>
 where
     T: TryFrom<Row> + RowORM,
-    T::Error: std::fmt::Display,
+    T::Error: std::fmt::Display + 'static,
 {
     fn new(connection: &'a Connection, sql: &str) -> Self {
         Self {
@@ -425,7 +423,7 @@ where
 impl<'a, T> std::future::IntoFuture for ORMQueryBuilder<'a, T>
 where
     T: TryFrom<Row> + RowORM + Send + 'a,
-    T::Error: std::fmt::Display,
+    T::Error: std::fmt::Display + 'static,
 {
     type Output = Result<QueryCursor<T>>;
     type IntoFuture =
@@ -531,7 +529,7 @@ impl<'a> QueryBuilder<'a> {
     pub async fn cursor_as<T>(self) -> Result<QueryCursor<T>>
     where
         T: TryFrom<Row> + RowORM,
-        T::Error: std::fmt::Display,
+        T::Error: std::fmt::Display + 'static,
     {
         let sql_with_fields = replace_query_fields_placeholder(&self.sql, &T::query_field_names());
         let final_sql = if let Some(params) = self.params {
@@ -658,5 +656,22 @@ mod tests {
         assert!(statement_is_dml(insert.as_ref()));
         assert!(statement_is_dml(update.as_ref()));
         assert!(!statement_is_dml(query.as_ref()));
+    }
+
+    #[tokio::test]
+    async fn cursor_conversion_names_the_query() {
+        use databend_driver_core::value::Value;
+        let row = Row::from_vec(Default::default(), vec![Value::String("x".into())]);
+        let rows = RowIterator::new(
+            Default::default(),
+            Box::pin(tokio_stream::iter(vec![Ok(row)])),
+        )
+        .with_query_id(Some("q".into()));
+        let err = QueryCursor::<(i64,)>::new(rows)
+            .fetch()
+            .await
+            .err()
+            .unwrap();
+        assert_eq!((err.sql_state(), err.query_id()), ("22000", Some("q")));
     }
 }

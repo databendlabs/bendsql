@@ -20,7 +20,7 @@ pub mod value;
 #[doc(hidden)]
 pub mod _macro_internal {
     pub use crate::error::{Error, Result};
-    pub use crate::rows::{Row, RowIterator};
+    pub use crate::rows::{check_column_count, convert_column, missing_column, Row, RowIterator};
     pub use crate::value::GeoValue;
     pub use crate::value::Value;
 }

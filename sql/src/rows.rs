@@ -19,7 +19,7 @@ use std::task::Poll;
 use serde::Deserialize;
 use tokio_stream::{Stream, StreamExt};
 
-use crate::error::{ConvertError, Error, Result};
+use crate::error::{conversion_cause, from_row_error, Error, FromValueError, Result};
 use crate::value::Value;
 use arrow::record_batch::RecordBatch;
 use databend_client::schema::SchemaRef;
@@ -219,35 +219,68 @@ macro_rules! replace_expr {
     };
 }
 
+/// Convert the value at `index` of a row into `T`. Used by the tuple
+/// conversions and the derive macros.
+#[doc(hidden)]
+pub fn convert_column<T>(index: usize, value: Value) -> Result<T>
+where
+    T: TryFrom<Value>,
+    T::Error: std::fmt::Display + 'static,
+{
+    let ty = value.get_type();
+    T::try_from(value).map_err(|e| {
+        FromValueError::new(
+            std::any::type_name::<T>(),
+            format!("column {index} ({ty:?})"),
+        )
+        .with_message(conversion_cause(&e))
+        .into()
+    })
+}
+
+/// Fail unless a row for `T` has exactly `expected` columns.
+#[doc(hidden)]
+pub fn check_column_count<T>(expected: usize, actual: usize) -> Result<()> {
+    if expected == actual {
+        return Ok(());
+    }
+    Err(
+        FromValueError::new(std::any::type_name::<T>(), "row".to_string())
+            .with_message(format!("expected {expected} columns, got {actual}"))
+            .into(),
+    )
+}
+
+/// The error for a column a row for `T` does not have.
+#[doc(hidden)]
+pub fn missing_column<T>(index: usize) -> Error {
+    FromValueError::new(std::any::type_name::<T>(), "row".to_string())
+        .with_message(format!("missing column {index}"))
+        .into()
+}
+
 // This macro implements TryFrom for tuple of types
 macro_rules! impl_tuple_from_row {
     ( $($Ti:tt),+ ) => {
         impl<$($Ti),+> TryFrom<Row> for ($($Ti,)+)
         where
-            $($Ti: TryFrom<Value>),+
+            $($Ti: TryFrom<Value>, $Ti::Error: std::fmt::Display + 'static),+
         {
-            type Error = String;
-            fn try_from(row: Row) -> Result<Self, String> {
+            type Error = Error;
+            fn try_from(row: Row) -> Result<Self> {
                 // It is not possible yet to get the number of metavariable repetitions
                 // ref: https://github.com/rust-lang/lang-team/issues/28#issue-644523674
                 // This is a workaround
                 let expected_len = <[()]>::len(&[$(replace_expr!(($Ti) ())),*]);
-
-                if expected_len != row.len() {
-                    return Err(format!("row size mismatch: expected {} columns, got {}", expected_len, row.len()));
-                }
+                check_column_count::<Self>(expected_len, row.len())?;
                 let mut vals_iter = row.into_iter().enumerate();
 
                 Ok((
                     $(
                         {
-                            let (col_ix, col_value) = vals_iter
-                                .next()
-                                .unwrap(); // vals_iter size is checked before this code is reached,
-                                           // so it is safe to unwrap
-                            let t = col_value.get_type();
-                            $Ti::try_from(col_value)
-                                .map_err(|_| format!("failed converting column {} from type({:?}) to type({})", col_ix, t, std::any::type_name::<$Ti>()))?
+                            // The count is checked above.
+                            let (col_ix, col_value) = vals_iter.next().unwrap();
+                            convert_column::<$Ti>(col_ix, col_value)?
                         }
                     ,)+
                 ))
@@ -277,6 +310,7 @@ impl_tuple_from_row!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14
 pub struct RowIterator {
     schema: SchemaRef,
     it: Option<Pin<Box<dyn Stream<Item = Result<Row>> + Send>>>,
+    query_id: Option<String>,
 }
 
 impl RowIterator {
@@ -284,30 +318,49 @@ impl RowIterator {
         Self {
             schema,
             it: Some(it),
+            query_id: None,
         }
+    }
+
+    /// Name the query the rows belong to, for errors converting them. For
+    /// the driver; not part of the public API.
+    #[doc(hidden)]
+    pub fn with_query_id(mut self, query_id: Option<String>) -> Self {
+        self.query_id = query_id;
+        self
+    }
+
+    /// The ID of the query the rows belong to, if known.
+    pub fn query_id(&self) -> Option<&str> {
+        self.query_id.as_deref()
     }
 
     pub fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
 
+    /// Convert a row of this result, naming its query on failure.
+    fn convert<T>(&self, row: Row) -> Result<T>
+    where
+        T: TryFrom<Row>,
+        T::Error: std::fmt::Display + 'static,
+    {
+        T::try_from(row).map_err(|e| from_row_error::<T, _>(e).with_query_id(self.query_id()))
+    }
+
     pub async fn try_collect<T>(mut self) -> Result<Vec<T>>
     where
         T: TryFrom<Row>,
-        T::Error: std::fmt::Display,
+        T::Error: std::fmt::Display + 'static,
     {
-        if let Some(it) = &mut self.it {
+        if let Some(mut it) = self.it.take() {
             let mut ret = Vec::new();
             while let Some(row) = it.next().await {
-                let v = T::try_from(row?).map_err(|e| {
-                    ConvertError::new(std::any::type_name::<T>(), "row".to_string())
-                        .with_message(e.to_string())
-                })?;
-                ret.push(v)
+                ret.push(self.convert(row?)?)
             }
             Ok(ret)
         } else {
-            Err(Error::BadArgument("RowIterator already closed".to_owned()))
+            Err(Error::bad_argument("RowIterator already closed"))
         }
     }
 
@@ -323,9 +376,7 @@ impl Stream for RowIterator {
         if let Some(it) = self.it.as_mut() {
             Pin::new(it).poll_next(cx)
         } else {
-            Poll::Ready(Some(Err(Error::BadArgument(
-                "RowIterator already closed".to_owned(),
-            ))))
+            Poll::Ready(Some(Err(Error::bad_argument("RowIterator already closed"))))
         }
     }
 }
@@ -333,6 +384,7 @@ impl Stream for RowIterator {
 pub struct RowStatsIterator {
     schema: SchemaRef,
     it: Option<Pin<Box<dyn Stream<Item = Result<RowWithStats>> + Send>>>,
+    query_id: Option<String>,
 }
 
 impl RowStatsIterator {
@@ -343,7 +395,21 @@ impl RowStatsIterator {
         Self {
             schema,
             it: Some(it),
+            query_id: None,
         }
+    }
+
+    /// Name the query the rows belong to, for errors converting them. For
+    /// the driver; not part of the public API.
+    #[doc(hidden)]
+    pub fn with_query_id(mut self, query_id: Option<String>) -> Self {
+        self.query_id = query_id;
+        self
+    }
+
+    /// The ID of the query the rows belong to, if known.
+    pub fn query_id(&self) -> Option<&str> {
+        self.query_id.as_deref()
     }
 
     pub fn schema(&self) -> SchemaRef {
@@ -357,9 +423,9 @@ impl RowStatsIterator {
                 Ok(_) => None,
                 Err(err) => Some(Err(err)),
             });
-            Ok(RowIterator::new(self.schema, Box::pin(it)))
+            Ok(RowIterator::new(self.schema, Box::pin(it)).with_query_id(self.query_id))
         } else {
-            Err(Error::BadArgument("RowIterator already closed".to_owned()))
+            Err(Error::bad_argument("RowIterator already closed"))
         }
     }
 
@@ -375,9 +441,45 @@ impl Stream for RowStatsIterator {
         if let Some(it) = self.it.as_mut() {
             Pin::new(it).poll_next(cx)
         } else {
-            Poll::Ready(Some(Err(Error::BadArgument(
-                "RowStatsIterator already closed".to_owned(),
+            Poll::Ready(Some(Err(Error::bad_argument(
+                "RowStatsIterator already closed",
             ))))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_conversion_errors_are_driver_errors() {
+        let row = || {
+            Row::from_vec(
+                SchemaRef::default(),
+                vec![
+                    Value::Number(crate::value::NumberValue::Int64(1)),
+                    Value::String("x".into()),
+                ],
+            )
+        };
+        let (a, b): (i64, String) = row().try_into().unwrap();
+        assert_eq!((a, b), (1, "x".to_string()));
+
+        let err = <(i64, i64)>::try_from(row()).unwrap_err();
+        assert_eq!(err.sql_state(), "22000");
+        // The column and the cause of the value conversion, nested once.
+        assert!(
+            err.to_string().starts_with(
+                "[22000]: FromValueError: cannot convert column 1 (String) to i64: \
+                 cannot convert String(\"x\") to number"
+            ),
+            "{err}"
+        );
+        let err = <(i64,)>::try_from(row()).unwrap_err();
+        assert!(
+            err.to_string().contains("expected 1 columns, got 2"),
+            "{err}"
+        );
     }
 }

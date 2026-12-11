@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, RequestKind, Result};
 use crate::error_code::ErrorCode;
 use crate::session::SessionState;
 use semver::Version;
@@ -54,11 +54,11 @@ enum LoginResponse {
     Ok { version: String },
 }
 
-pub(crate) fn decode_login_version(body: &[u8]) -> Result<Version> {
+pub(crate) fn decode_login_version(body: &[u8], from_gateway: bool) -> Result<Version> {
     // An unexpected response can still contain credentials. Do not include the
     // body, deserializer input, or invalid version string in decode errors.
     let response = serde_json::from_slice(body).map_err(|error| {
-        Error::Protocol(format!(
+        Error::protocol(format!(
             "invalid login JSON response ({:?}, line {}, column {})",
             error.classify(),
             error.line(),
@@ -66,10 +66,17 @@ pub(crate) fn decode_login_version(body: &[u8]) -> Result<Version> {
         ))
     })?;
     match response {
-        LoginResponse::Err { error } => Err(Error::AuthFailure(error)),
+        LoginResponse::Err { error } => {
+            Err(
+                // A gateway error is recognized by the response header or
+                // its `kind`, as on queries.
+                Error::new(ErrorKind::QueryFailed(error.with_origin(from_gateway)))
+                    .with_request_kind(RequestKind::Login),
+            )
+        }
         LoginResponse::Ok { version } => version
             .parse()
-            .map_err(|_| Error::Protocol("invalid server version in login response".into())),
+            .map_err(|_| Error::protocol("invalid server version in login response".into())),
     }
 }
 
@@ -87,7 +94,7 @@ mod test {
                 "invalid server version",
             ),
         ] {
-            let error = decode_login_version(body).unwrap_err().to_string();
+            let error = decode_login_version(body, false).unwrap_err().to_string();
             assert!(error.contains(diagnostic), "{error}");
             assert!(!error.contains("sensitive-value"));
         }
@@ -95,10 +102,31 @@ mod test {
 
     #[test]
     fn login_decode_preserves_structured_auth_errors() {
-        let result = decode_login_version(br#"{"error":{"code":3900,"message":"unauthorized"}}"#);
-        assert!(
-            matches!(result, Err(Error::AuthFailure(error)) if error.code == 3900 && error.message == "unauthorized")
+        let result = decode_login_version(
+            br#"{"error":{"code":3900,"message":"unauthorized"}}"#,
+            false,
         );
+        assert!(
+            matches!(result.as_ref().map_err(Error::kind), Err(ErrorKind::QueryFailed(error)) if error.code == Some(3900) && error.message == "unauthorized")
+        );
+    }
+
+    #[test]
+    fn login_errors_from_the_gateway_map_by_kind() {
+        let err = decode_login_version(
+            br#"{"error":{"kind":"WarehouseNotFound","message":"no such warehouse"}}"#,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.sql_state(), "42704");
+        assert_eq!(err.code(), None);
+        // A Databend code outside the server's table is still a login failure.
+        let err = decode_login_version(
+            br#"{"error":{"code":3900,"message":"unauthorized"}}"#,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.sql_state(), "28000");
     }
 
     #[test]

@@ -15,11 +15,22 @@
 # flake8: noqa
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 # Exception classes - PEP 249 compliant
 class Warning(Exception): ...
-class Error(Exception): ...
+
+class Error(Exception):
+    # Databend error code, for errors the server reported.
+    code: Optional[int]
+    # SQLSTATE: sent by the server, or mapped from `code` for older servers.
+    sqlstate: str
+    # ID of the query the error belongs to, if known.
+    query_id: Optional[str]
+    # How many times the driver sent the failed request, including the first:
+    # above 1 if it retried; 0 if no request was sent.
+    attempts: int
+
 class InterfaceError(Error): ...
 class DatabaseError(Error): ...
 class DataError(DatabaseError): ...

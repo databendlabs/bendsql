@@ -17,7 +17,7 @@ use crate::_macro_internal::Error;
 use crate::cursor_ext::{
     collect_number, BufferReadStringExt, ReadBytesExt, ReadCheckPointExt, ReadNumberExt,
 };
-use crate::error::{ConvertError, Result};
+use crate::error::{DecodeError, Result};
 use crate::value::base::GeoValue;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -47,9 +47,7 @@ impl TryFrom<(&DataType, Option<String>, &ResultFormatSettings)> for Value {
             None => match t {
                 DataType::Null => Ok(Self::Null),
                 DataType::Nullable(_) => Ok(Self::Null),
-                _ => Err(Error::Protocol(
-                    "NULL value for non-nullable field".to_string(),
-                )),
+                _ => Err(Error::protocol("NULL value for non-nullable field")),
             },
         }
     }
@@ -232,7 +230,7 @@ impl ValueDecoder {
             Ok(Value::Null)
         } else {
             let buf = reader.fill_buf()?;
-            Err(ConvertError::new("null", String::from_utf8_lossy(buf).to_string()).into())
+            Err(DecodeError::new("null", String::from_utf8_lossy(buf).to_string()).into())
         }
     }
 
@@ -243,7 +241,7 @@ impl ValueDecoder {
             Ok(Value::Boolean(false))
         } else {
             let buf = reader.fill_buf()?;
-            Err(ConvertError::new("boolean", String::from_utf8_lossy(buf).to_string()).into())
+            Err(DecodeError::new("boolean", String::from_utf8_lossy(buf).to_string()).into())
         }
     }
 
@@ -333,7 +331,7 @@ impl ValueDecoder {
         let buf = reader.fill_buf()?;
         let n = collect_binary_token(buf);
         if n == 0 {
-            return Err(ConvertError::new("binary", String::from_utf8_lossy(buf).into()).into());
+            return Err(DecodeError::new("binary", String::from_utf8_lossy(buf).into()).into());
         }
         let text = std::str::from_utf8(&buf[..n]).map_err(Error::protocol)?;
         let result = parse_binary_value(text, &self.settings);
@@ -573,7 +571,7 @@ fn parse_binary_value(value: &str, settings: &ResultFormatSettings) -> Result<Ve
         BinaryFormat::Hex => Ok(hex::decode(value).map_err(Error::protocol)?),
         BinaryFormat::Base64 => BASE64_STANDARD
             .decode(value)
-            .map_err(|error| Error::Protocol(error.to_string())),
+            .map_err(|error| Error::protocol(error.to_string())),
         BinaryFormat::Utf8 | BinaryFormat::Utf8Lossy => Ok(value.as_bytes().to_vec()),
     }
 }
@@ -600,7 +598,7 @@ fn parse_timestamp(ts_string: &str, tz: &TimeZone) -> Result<Value> {
             .and_then(|(_, offset)| offset.fix().from_local_datetime(&local).single())
             .map(|dt| dt.with_timezone(tz)),
     }
-    .ok_or_else(|| Error::Protocol(format!("time {ts_string} not exists in timezone {tz}")))?;
+    .ok_or_else(|| Error::protocol(format!("time {ts_string} not exists in timezone {tz}")))?;
     Ok(Value::Timestamp(dt))
 }
 
@@ -611,7 +609,7 @@ fn parse_decimal(text: &str, size: DecimalSize) -> Result<NumberValue> {
 
     // Reject empty input instead of indexing past the end.
     let Some(&first) = bytes.first() else {
-        return Err(ConvertError::new("decimal", "empty string".to_string()).into());
+        return Err(DecodeError::new("decimal", "empty string".to_string()).into());
     };
     // Check if the number is negative
     if first == b'-' {
@@ -620,7 +618,7 @@ fn parse_decimal(text: &str, size: DecimalSize) -> Result<NumberValue> {
     }
     // A lone sign has no digits to parse.
     if start >= text.len() {
-        return Err(ConvertError::new("decimal", format!("{text:?}")).into());
+        return Err(DecodeError::new("decimal", format!("{text:?}")).into());
     }
 
     while start < text.len() && bytes[start] == b'0' {
@@ -640,7 +638,7 @@ fn parse_decimal(text: &str, size: DecimalSize) -> Result<NumberValue> {
         None => 0,
     };
     if i_part.len() as i32 + exp > 76 {
-        Err(ConvertError::new("decimal", format!("{text:?}")).into())
+        Err(DecodeError::new("decimal", format!("{text:?}")).into())
     } else {
         let mut digits = Vec::with_capacity(76);
         digits.extend_from_slice(i_part.as_bytes());
