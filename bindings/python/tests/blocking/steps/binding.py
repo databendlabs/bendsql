@@ -537,7 +537,10 @@ def _(context):
                 assert other.last_query_id() is None, (
                     "KILL must not change last_query_id"
                 )
-                with tc.assertRaisesRegex(Exception, r"(?i)\[1043\].*(cancel|abort)"):
+                # databend#21326 replaced AbortedQuery (1043) with QueryKilled (1150).
+                with tc.assertRaisesRegex(
+                    Exception, r"\[(?:1043|1150)\]Query canceled by KILL"
+                ):
                     next(rows)
             finally:
                 other.close()
