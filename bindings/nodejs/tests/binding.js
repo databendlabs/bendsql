@@ -513,7 +513,8 @@ Then("killQuery from another connection should cancel the query", { timeout: 600
         // RowIterator.next() resolves to an Error on a query failure.
         const result = await rows.next();
         assert.ok(result instanceof Error, "expected cancellation instead of a row or EOF");
-        assert.match(result.message, /\[1043\].*(cancel|abort)/i);
+        // databend#21326 replaced AbortedQuery (1043) with QueryKilled (1150).
+        assert.match(result.message, /\[(?:1043|1150)\]Query canceled by KILL/);
       } finally {
         await other.close();
       }
