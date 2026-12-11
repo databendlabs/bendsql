@@ -121,8 +121,9 @@ A failed call rejects with an `Error` (typed as `DatabendError`) that has:
   on retries by `code`.
 - `attempts`: how many times the driver sent the failed request, including
   the first. Above 1 if it retried; it reaches the DSN's `max_attempts` once
-  the driver gave up retrying. `0` if no request was sent, such as for an
-  invalid argument.
+  the driver gave up retrying (see
+  [Retries](https://github.com/databendlabs/bendsql#retries)). `0` if no
+  request was sent, such as for an invalid argument.
 
 `RowIterator.next()` and `RowIteratorExt.next()` resolve to such an `Error`
 instead of rejecting.

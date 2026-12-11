@@ -383,6 +383,23 @@ Examples:
 | `max_rows_per_page`         | Max result rows for a single page.                                                                                                                               | `10000`   |
 | `page_request_timeout_secs` | Timeout for a single page request.                                                                                                                               | `30`      |
 | `presign`                   | Whether to enable presign for data loading, available arguments are `auto`/`detect`/`on`/`off`. Default to `auto` which only enable presign for `Databend Cloud` | `auto`    |
+| `max_attempts`              | Most times a request is sent, including the first. `1` disables retries. See [Retries](#retries).                                                                | `3`       |
+| `retry_delay_secs`          | Upper bound of the random delay before each retry, in seconds.                                                                                                   | `10`      |
+
+#### Retries
+
+The driver retries a request on its own only when doing so cannot run a statement twice:
+
+- the connection could not be established, so nothing was sent;
+- the Databend Cloud gateway answered that it forwarded the request to no warehouse (`503` with a not-forwarded `kind`, such as `NoAvailableInstance`);
+- a token from `access_token_file` or `private_key_file` was rejected (`401`), after reloading or regenerating it;
+- a request that is safe to resend, such as fetching a result page, timed out or lost its connection, or got a `503` (result pages only on Databend Cloud).
+
+A statement whose submission may have reached the server is never resubmitted; its error has SQLSTATE `08007`.
+
+`max_attempts` limits all of these attempts, including the first: the default `3` sends a request at most three times, `1` sends it once, and `0` is treated as `1`. A failed request's error reports how many times it was sent: `attempts()` in Rust, `attempts` in Python and Node.js. It reaches `max_attempts` once the driver gave up retrying.
+
+`retry_count` is the old name of `max_attempts`, kept as a deprecated alias with the same meaning. Despite its name it always counted every attempt, not only the retries: `retry_count=3` also sends a request at most three times, and `retry_count=1` disables retries. Setting both is an error.
 
 #### Query Settings
 
