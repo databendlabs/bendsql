@@ -1,0 +1,62 @@
+name: Build Python wheel
+description: Build and upload one Databend Python wheel
+inputs:
+  target:
+    description: Rust target triple
+    required: true
+  artifact:
+    description: Artifact name for the wheel
+    required: true
+  wheel:
+    description: Wheel variant (py39-abi or cp38)
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Get build options
+      id: opts
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        WHEEL: ${{ inputs.wheel }}
+      run: |
+        base_args="--strip --out dist/$WHEEL"
+        if [[ "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
+          base_args="--release $base_args"
+        fi
+        if [[ "$WHEEL" == "py39-abi" ]]; then
+          wheel_args="--features py39-abi --interpreter python3.9"
+        else
+          wheel_args="--no-default-features --features cp38 --interpreter python3.8"
+        fi
+        echo "build-args=$base_args $wheel_args" >> "$GITHUB_OUTPUT"
+        if [[ "$TARGET" == "aarch64-unknown-linux-gnu" ]]; then
+          echo "manylinux=2_28" >> "$GITHUB_OUTPUT"
+        else
+          echo "manylinux=auto" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Setup Python 3.8 (macOS cp38 wheels)
+      if: inputs.wheel == 'cp38' && runner.os == 'macOS'
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.8"
+    - name: Build wheel
+      id: build-wheel
+      uses: PyO3/maturin-action@v1
+      with:
+        working-directory: bindings/python
+        target: ${{ inputs.target }}
+        manylinux: ${{ steps.opts.outputs.manylinux }}
+        sccache: "true"
+        args: ${{ steps.opts.outputs.build-args }}
+    # maturin-action downloads maturin anonymously without retries inside manylinux.
+    - name: Check anonymous maturin download
+      if: failure() && steps.build-wheel.outcome == 'failure' && runner.os == 'Linux'
+      shell: bash
+      run: bash .github/scripts/check_maturin_download.sh
+    - name: Upload wheel
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact }}
+        path: bindings/python/dist/${{ inputs.wheel }}/*.whl
+        if-no-files-found: error
