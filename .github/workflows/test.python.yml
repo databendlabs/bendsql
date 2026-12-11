@@ -1,0 +1,70 @@
+name: Test Python binding
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        type: string
+        required: true
+      result-format:
+        type: string
+        required: true
+      wheel:
+        description: Wheel variant (py39-abi or cp38)
+        type: string
+        required: true
+
+jobs:
+  test:
+    # actions/setup-python has no Python 3.8/3.9 builds on Ubuntu 26.04 (ubuntu-latest).
+    runs-on: ubuntu-24.04
+    env:
+      COMPOSE_PARALLEL_LIMIT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+      - name: Resolve Databend version
+        id: databend-version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(gh api repos/databendlabs/databend/releases --jq '[.[] | select(.draft | not) | select(.tag_name | endswith("-nightly"))][0].tag_name')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Running integration tests with Databend version: **$version**" >> "$GITHUB_STEP_SUMMARY"
+      - name: Prepare
+        working-directory: tests
+        env:
+          DATABEND_META_VERSION: ${{ steps.databend-version.outputs.version }}
+          DATABEND_QUERY_VERSION: ${{ steps.databend-version.outputs.version }}
+        run: make up
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: bindings-python-linux-x86_64-${{ inputs.wheel }}
+          path: bindings/python/artifacts
+      - name: Install dependencies
+        working-directory: bindings/python
+        run: python -m pip install behave artifacts/*.whl
+      - name: Test interpreter shutdown
+        working-directory: bindings/python
+        run: |
+          python tests/asyncio/test_shutdown.py
+          python tests/blocking/test_shutdown.py
+      - name: Test AsyncIO
+        working-directory: bindings/python
+        run: behave tests/asyncio
+        env:
+          QUERY_RESULT_FORMAT: ${{ inputs.result-format }}
+      - name: Test Blocking
+        working-directory: bindings/python
+        run: behave tests/blocking
+        env:
+          QUERY_RESULT_FORMAT: ${{ inputs.result-format }}
+      - name: Test Cursor
+        working-directory: bindings/python
+        run: behave tests/cursor
+        env:
+          QUERY_RESULT_FORMAT: ${{ inputs.result-format }}

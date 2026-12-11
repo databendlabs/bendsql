@@ -1,0 +1,73 @@
+name: Build Node.js binding
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        required: true
+      runner:
+        type: string
+        required: true
+      toolchain:
+        type: string
+        default: stable
+
+jobs:
+  binary:
+    runs-on: ${{ inputs.runner }}
+    env:
+      # Override rust-toolchain.toml for the pinned cross-compilation jobs.
+      RUSTUP_TOOLCHAIN: ${{ inputs.toolchain }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Rust toolchain
+        uses: ./.github/actions/setup
+        with:
+          cache-key: bindings-nodejs-${{ inputs.target }}
+          target: ${{ inputs.target }}
+          toolchain: ${{ inputs.toolchain }}
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+      - name: Setup node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install ziglang
+        if: contains(inputs.target, '-unknown-linux-')
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.11.0
+      - name: Install dependencies
+        working-directory: bindings/nodejs
+        run: pnpm install
+      - name: build
+        working-directory: bindings/nodejs
+        shell: bash
+        env:
+          RUST_TARGET: ${{ inputs.target }}
+          MACOSX_DEPLOYMENT_TARGET: 10.12
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            pnpm run build:debug
+          else
+            pnpm run build
+          fi
+      - name: Check generated types
+        if: inputs.target == 'x86_64-unknown-linux-gnu'
+        working-directory: bindings/nodejs
+        run: |
+          pnpm run test:types
+          git diff --exit-code -- native.d.ts
+      - name: strip for macos
+        if: endsWith(inputs.target, '-apple-darwin')
+        working-directory: bindings/nodejs
+        run: |
+          strip -x *.node
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bindings-nodejs-${{ inputs.target }}
+          path: bindings/nodejs/*.node
+          if-no-files-found: error

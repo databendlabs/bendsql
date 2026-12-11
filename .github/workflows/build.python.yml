@@ -1,0 +1,46 @@
+name: Build Python binding
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        required: true
+      runner:
+        type: string
+        required: true
+      platform:
+        description: Platform suffix used in wheel artifact names (for example, linux-x86_64)
+        type: string
+        required: true
+      wheel:
+        description: Wheel variant (py39-abi, cp38, or both)
+        type: string
+        required: true
+
+jobs:
+  wheel:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Rust toolchain
+        uses: ./.github/actions/setup
+        with:
+          cache-key: bindings-python-${{ inputs.platform }}
+          target: ${{ inputs.target }}
+      # Keep both outer step names in sync with retry_runner_loss.js: the
+      # Actions jobs API reports the composite invocation, not its inner step.
+      - name: Build wheels
+        if: inputs.wheel == 'py39-abi' || inputs.wheel == 'both'
+        uses: ./.github/actions/build_python_wheel
+        with:
+          target: ${{ inputs.target }}
+          artifact: bindings-python-${{ inputs.platform }}-py39-abi
+          wheel: py39-abi
+      - name: Build wheels
+        if: inputs.wheel == 'cp38' || inputs.wheel == 'both'
+        uses: ./.github/actions/build_python_wheel
+        with:
+          target: ${{ inputs.target }}
+          artifact: bindings-python-${{ inputs.platform }}-cp38
+          wheel: cp38

@@ -26,17 +26,20 @@ jobs:
         working-directory: bindings/nodejs
         run: pnpm run test:types
 
-  build:
+  build_linux_x86_64:
+    name: build-x86_64-unknown-linux-gnu
+    needs: check
+    uses: ./.github/workflows/build.nodejs.yml
+    with:
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-22.04
+
+  build_other:
     needs: check
     name: build-${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
-    env:
-      # Override rust-toolchain.toml for the pinned cross-compilation jobs.
-      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain || 'stable' }}
     strategy:
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
           # Pin both ARM64 Linux builds: Rust 1.98 adds --fix-cortex-a53-843419,
           # which zig cc rejects through NAPI CLI 2.x's linker wrapper.
           # This preserves the previous build behavior, without the new erratum mitigation.
@@ -49,61 +52,15 @@ jobs:
           - { target: aarch64-pc-windows-msvc, runner: windows-latest }
           - { target: x86_64-apple-darwin, runner: macos-latest }
           - { target: aarch64-apple-darwin, runner: macos-latest }
-    steps:
-      - uses: actions/checkout@v4
-      - name: Setup Rust toolchain
-        uses: ./.github/actions/setup
-        with:
-          cache-key: bindings-nodejs-${{ matrix.target }}
-          target: ${{ matrix.target }}
-          toolchain: ${{ matrix.toolchain || 'stable' }}
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 9.15.0
-      - name: Setup node
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Install ziglang
-        if: contains(matrix.target, '-unknown-linux-')
-        uses: goto-bus-stop/setup-zig@v2
-        with:
-          version: 0.11.0
-      - name: Install dependencies
-        working-directory: bindings/nodejs
-        run: pnpm install
-      - name: build
-        working-directory: bindings/nodejs
-        shell: bash
-        env:
-          RUST_TARGET: ${{ matrix.target }}
-          MACOSX_DEPLOYMENT_TARGET: 10.12
-        run: |
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            pnpm run build:debug
-          else
-            pnpm run build
-          fi
-      - name: Check generated types
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        working-directory: bindings/nodejs
-        run: |
-          pnpm run test:types
-          git diff --exit-code -- native.d.ts
-      - name: strip for macos
-        if: endsWith(matrix.target, '-apple-darwin')
-        working-directory: bindings/nodejs
-        run: |
-          strip -x *.node
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bindings-nodejs-${{ matrix.target }}
-          path: bindings/nodejs/*.node
+    uses: ./.github/workflows/build.nodejs.yml
+    with:
+      target: ${{ matrix.target }}
+      runner: ${{ matrix.runner }}
+      toolchain: ${{ matrix.toolchain || 'stable' }}
 
   integration:
     name: integration-${{ matrix.ver }}
-    needs: build
+    needs: build_linux_x86_64
     runs-on: ubuntu-latest
     env:
       COMPOSE_PARALLEL_LIMIT: "1"
@@ -123,7 +80,7 @@ jobs:
       - name: Install dependencies
         working-directory: bindings/nodejs
         run: pnpm install
-      - name: Download all artifacts
+      - name: Download Linux x86_64 artifact
         uses: actions/download-artifact@v4
         with:
           name: bindings-nodejs-x86_64-unknown-linux-gnu

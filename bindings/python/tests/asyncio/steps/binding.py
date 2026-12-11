@@ -515,8 +515,9 @@ async def _(context):
                 assert other.last_query_id() is None, (
                     "KILL must not change last_query_id"
                 )
+                # databend#21326 replaced AbortedQuery (1043) with QueryKilled (1150).
                 with tc.assertRaisesRegex(
-                    Exception, r"(?i)\[(1043|1150)\].*(cancel|abort)"
+                    Exception, r"\[(?:1043|1150)\]Query canceled by KILL"
                 ):
                     await asyncio.wait_for(rows.__anext__(), timeout=10)
             finally:
