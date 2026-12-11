@@ -3,6 +3,9 @@ name: Bindings Python
 on:
   workflow_call:
 
+env:
+  NOX_VERSION: "2025.5.1"
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -210,35 +213,61 @@ jobs:
         env:
           QUERY_RESULT_FORMAT: ${{ matrix.body }}
 
-  compat:
-    name: Compat Test
-    needs: build
-    # wntrblm/nox installs Python 3.9, which actions/setup-python lacks on Ubuntu 26.04 (ubuntu-latest).
+  compat_matrix:
+    name: Discover Python compatibility cases
     runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.sessions.outputs.matrix }}
+      databend-version: ${{ steps.databend-version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-
-      - name: Resolve Databend version
+      - run: python -m pip install "nox==$NOX_VERSION"
+      - name: List Nox sessions
+        id: sessions
+        shell: bash
+        run: |
+          # Keep tests/nox/noxfile.py as the single source of compatibility cases.
+          matrix=$(nox -f tests/nox/noxfile.py --list --json | jq -ce '
+            select(length > 0) | {include: map({
+              session,
+              needs_wheel: (.name == "new_driver_with_old_servers")
+            })}')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+      - name: Resolve Databend nightly for old-driver tests
         id: databend-version
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
-          version=$(gh api repos/databendlabs/databend/releases --jq '[.[] | select(.draft | not) | select(.tag_name | endswith("-nightly"))][0].tag_name')
+          version=$(gh api repos/databendlabs/databend/releases | jq -er '[.[] | select(.draft | not) | select(.tag_name | endswith("-nightly"))][0].tag_name')
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Running compatibility tests with Databend version: **$version**" >> "$GITHUB_STEP_SUMMARY"
+          echo "Testing released Python drivers with Databend **$version**" >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: wntrblm/nox@2025.05.01
+  compat:
+    name: Compat Test / ${{ matrix.session }}
+    needs: [build, compat_matrix]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.compat_matrix.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install "nox==$NOX_VERSION"
       - name: Download artifact
+        if: matrix.needs_wheel
         uses: actions/download-artifact@v4
         with:
           name: bindings-python-linux-x86_64-py39-abi
           path: bindings/python/dist
-      - name: Run Nox
-        run: nox -f tests/nox/noxfile.py
+      - name: Run Nox session
+        run: nox -f tests/nox/noxfile.py --session "$NOX_SESSION"
         env:
-          DATABEND_META_VERSION: ${{ steps.databend-version.outputs.version }}
-          DATABEND_QUERY_VERSION: ${{ steps.databend-version.outputs.version }}
+          NOX_SESSION: ${{ matrix.session }}
+          DATABEND_META_VERSION: ${{ needs.compat_matrix.outputs.databend-version }}
+          DATABEND_QUERY_VERSION: ${{ needs.compat_matrix.outputs.databend-version }}
