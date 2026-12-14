@@ -821,6 +821,43 @@ async fn kill_gives_up_after_the_registration_wait_for_a_dropped_submission() {
     );
 }
 
+#[tokio::test]
+async fn kill_rejection_counts_earlier_registration_attempts() {
+    for missing_first in [false, true] {
+        let attempts = AtomicUsize::new(0);
+        let server = MockServer::with_query_gate(
+            move |request| match request.path.as_str() {
+                "/v1/query" => MockReply::json(running_reply("q1")),
+                path if path.ends_with("/kill") => {
+                    if attempts.fetch_add(1, Ordering::Relaxed) == 0 && missing_first {
+                        return not_found_reply();
+                    }
+                    let mut reply =
+                        MockReply::json(json!({"error":{"sql_state":"42501","message":"denied"}}));
+                    reply.status = 403;
+                    reply
+                }
+                path => panic!("unexpected {path}"),
+            },
+            Some(Arc::new(Notify::new())),
+        )
+        .await;
+        let client = query_id_client(&server, false).await;
+        let (query, sent_id) = pending_submission(&server, &client).await;
+        query.abort();
+        assert!(query.await.is_err_and(|e| e.is_cancelled()));
+        let error = client.kill_query(&sent_id).await.unwrap_err();
+        assert_eq!(error.sql_state(), "42501", "{error}");
+        assert_eq!(error.query_id(), Some(sent_id.as_str()));
+        let kills = requests(&server)
+            .iter()
+            .filter(|(_, path)| path.ends_with("/kill"))
+            .count();
+        assert_eq!(kills, if missing_first { 2 } else { 1 });
+        assert_eq!(error.attempts() as usize, kills);
+    }
+}
+
 /// Echo the client-generated ID, so every submission is a distinct query.
 fn echo_running_reply(request: &MockRequest) -> MockReply {
     match (request.method.as_str(), request.path.as_str()) {
