@@ -39,7 +39,7 @@ use async_recursion::async_recursion;
 use chrono::NaiveDateTime;
 use clap::ValueEnum;
 use databend_common_ast::parser::all_reserved_keywords;
-use databend_driver::{Client, Connection, ConnectionInfo, LoadMethod, ServerStats, TryFromRow};
+use databend_driver::{Client, Connection, ConnectionInfo, FromRow, LoadMethod, ServerStats};
 use once_cell::sync::Lazy;
 use rustyline::config::Builder;
 use rustyline::error::ReadlineError;
@@ -390,7 +390,7 @@ impl Session {
             println!("Server version: {version}");
         }
 
-        #[derive(TryFromRow)]
+        #[derive(FromRow)]
         struct LicenseInfo {
             license_issuer: String,
             license_type: String,

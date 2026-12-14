@@ -16,7 +16,8 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 
 use databend_common_ast::ast::Statement;
-use databend_common_ast::parser::Dialect;
+use databend_common_ast::parser::token::TokenKind;
+use databend_common_ast::parser::{parse_sql, tokenize_sql, Dialect};
 use databend_driver_core::error::{Error, Result};
 
 pub trait Param: Debug {
@@ -162,10 +163,36 @@ impl Params {
 }
 
 pub(crate) fn parse_statement(sql: &str) -> Option<Statement> {
-    let tokens = databend_common_ast::parser::tokenize_sql(sql).ok()?;
-    let (statement, _) =
-        databend_common_ast::parser::parse_sql(&tokens, Dialect::PostgreSQL).ok()?;
-    Some(statement)
+    let tokens = tokenize_sql(sql).ok()?;
+    // databend-common-ast 0.2.5 splits `a``b` into adjacent backtick tokens.
+    // Only the statement kind and placeholder spans are used from this AST.
+    // Mask the doubled backticks for parsing without changing any byte offsets;
+    // the binder applies those spans to the original SQL, not the masked copy.
+    let mut masked = None;
+    for pair in tokens.windows(2) {
+        let (left, right) = (&pair[0], &pair[1]);
+        if left.span.end == right.span.start
+            && left.kind == TokenKind::LiteralString
+            && right.kind == TokenKind::LiteralString
+            && left.text().starts_with('`')
+            && right.text().starts_with('`')
+        {
+            let boundary = right.span.start as usize;
+            masked
+                .get_or_insert_with(|| sql.to_owned())
+                .replace_range(boundary - 1..boundary + 1, "__");
+        }
+    }
+    let masked_tokens;
+    let tokens = if let Some(masked) = &masked {
+        masked_tokens = tokenize_sql(masked).ok()?;
+        &masked_tokens
+    } else {
+        &tokens
+    };
+    parse_sql(tokens, Dialect::PostgreSQL)
+        .ok()
+        .map(|(stmt, _)| stmt)
 }
 
 // Implement Param for numeric types that fit in serde_json::Number
@@ -335,7 +362,7 @@ impl From<serde_json::Value> for Params {
 mod tests {
     use super::*;
     use databend_common_ast::ast::{Expr, Literal};
-    use databend_common_ast::parser::{parse_expr, tokenize_sql};
+    use databend_common_ast::parser::parse_expr;
     use serde_json::json;
 
     fn bound_expr(params: Params, query: &str) -> Expr {

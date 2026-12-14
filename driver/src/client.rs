@@ -27,10 +27,13 @@ use crate::ConnectionInfo;
 use crate::Params;
 
 use databend_client::{is_cloud_webapi_host, PresignedResponse};
+use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_ast::ast::Statement;
-use databend_driver_core::error::{from_row_error, Error, Result};
+use databend_common_ast::parser::token::TokenKind;
+use databend_common_ast::parser::tokenize_sql;
+use databend_driver_core::error::{Error, Result};
 use databend_driver_core::rows::{Row, RowIterator, RowStatsIterator, ServerStats};
-use databend_driver_core::value::Value;
+use databend_driver_core::value::{NumberValue, Value};
 use tokio_stream::StreamExt;
 
 use crate::rest_api::RestAPIConnection;
@@ -262,20 +265,34 @@ impl Connection {
         self.inner.get_files(stage, local_file).await
     }
 
-    // ORM Methods
+    /// Starts a typed query. Use `?fields` to select the columns in read order.
     pub fn query_as<T>(&self, sql: &str) -> ORMQueryBuilder<'_, T>
     where
-        T: TryFrom<Row> + RowORM,
-        T::Error: std::fmt::Display + 'static,
+        T: FromRow,
     {
         ORMQueryBuilder::new(self, sql)
     }
 
+    /// Starts a typed insert into `table_name`.
+    ///
+    /// `table_name` is written into the generated `INSERT` as is, so it may be
+    /// qualified (`db.table` or `catalog.db.table`) and quoted with backticks
+    /// (`` `My Table` ``) or, in the default SQL dialect, double quotes. Anything
+    /// that is not such a name, such as extra SQL or comments, is rejected with
+    /// SQLSTATE `22023`. Values are always bound as parameters.
     pub async fn insert<T>(&self, table_name: &str) -> Result<InsertCursor<'_, T>>
     where
-        T: Clone + RowORM,
+        T: ToRow,
     {
-        Ok(InsertCursor::new(self, table_name.to_string()))
+        validate_table_name(table_name)?;
+        let field_names = T::insert_field_names();
+        if field_names.is_empty() {
+            return Err(Error::bad_argument(format!(
+                "cannot insert `{}`: every field is marked `skip_write` or `skip`",
+                std::any::type_name::<T>()
+            )));
+        }
+        Ok(InsertCursor::new(self, table_name.to_string(), field_names))
     }
 }
 
@@ -286,8 +303,7 @@ pub struct QueryCursor<T> {
 
 impl<T> QueryCursor<T>
 where
-    T: TryFrom<Row>,
-    T::Error: std::fmt::Display + 'static,
+    T: FromRow,
 {
     fn new(iter: RowIterator) -> Self {
         Self {
@@ -299,47 +315,66 @@ where
     pub async fn fetch(&mut self) -> Result<Option<T>> {
         use tokio_stream::StreamExt;
         match self.iter.next().await {
-            Some(row) => {
-                // Name the cursor's own query, not the connection's latest.
-                let typed_row = T::try_from(row?)
-                    .map_err(|e| from_row_error::<T, _>(e).with_query_id(self.iter.query_id()))?;
-                Ok(Some(typed_row))
-            }
+            Some(row) => T::from_row(row?)
+                .map(Some)
+                .map_err(|e| e.with_query_id(self.iter.query_id())),
             None => Ok(None),
         }
     }
 
-    pub async fn next(&mut self) -> Result<Option<T>> {
-        self.fetch().await
-    }
-
-    pub async fn fetch_all(self) -> Result<Vec<T>> {
-        self.iter.try_collect().await
+    pub async fn fetch_all(mut self) -> Result<Vec<T>> {
+        let mut rows = Vec::new();
+        while let Some(row) = self.fetch().await? {
+            rows.push(row);
+        }
+        Ok(rows)
     }
 }
 
+/// Buffers rows for `Connection::insert`. Nothing is written until `end()` is
+/// awaited; dropping the cursor discards the buffered rows.
+#[must_use = "rows are only written when `end()` is awaited"]
 pub struct InsertCursor<'a, T> {
     connection: &'a Connection,
     table_name: String,
-    rows: Vec<T>,
-    _phantom: std::marker::PhantomData<T>,
+    field_names: Vec<&'static str>,
+    rows: Vec<Vec<Value>>,
+    _phantom: std::marker::PhantomData<fn(&T)>,
 }
 
 impl<'a, T> InsertCursor<'a, T>
 where
-    T: Clone + RowORM,
+    T: ToRow,
 {
-    fn new(connection: &'a Connection, table_name: String) -> Self {
+    fn new(connection: &'a Connection, table_name: String, field_names: Vec<&'static str>) -> Self {
         Self {
             connection,
             table_name,
+            field_names,
             rows: Vec::new(),
             _phantom: std::marker::PhantomData,
         }
     }
 
+    /// Buffer a row for insertion. A row containing a non-finite float is rejected.
     pub async fn write(&mut self, row: &T) -> Result<()> {
-        self.rows.push(row.clone());
+        let values = row.to_values();
+        if values.len() != self.field_names.len() {
+            return Err(Error::bad_argument(format!(
+                "expected {} values for ORM insert, got {}",
+                self.field_names.len(),
+                values.len()
+            )));
+        }
+        for (index, value) in values.iter().enumerate() {
+            if contains_non_finite_float(value) {
+                return Err(Error::bad_argument(format!(
+                    "cannot insert a non-finite float in ORM column {}",
+                    index + 1
+                )));
+            }
+        }
+        self.rows.push(values);
         Ok(())
     }
 
@@ -348,10 +383,9 @@ where
             return Ok(0);
         }
         let connection = self.connection;
-        // Generate field names and values for INSERT (exclude skip_serializing)
-        let field_names = T::insert_field_names();
-        let field_list = field_names.join(", ");
-        let placeholder_list = (0..field_names.len())
+        // Insert the fields that are not `skip_write`, in declaration order.
+        let field_list = quote_orm_columns(&self.field_names);
+        let placeholder_list = (0..self.field_names.len())
             .map(|_| "?")
             .collect::<Vec<_>>()
             .join(", ");
@@ -362,8 +396,7 @@ where
         );
 
         let mut total_inserted = 0;
-        for row in &self.rows {
-            let values = row.to_values();
+        for values in self.rows {
             let json_values: Vec<serde_json::Value> =
                 values.into_iter().map(|v| v.to_json_value()).collect();
             let params = Params::QuestionParams(json_values);
@@ -375,10 +408,111 @@ where
     }
 }
 
-// Helper function to replace ?fields placeholder for queries
-fn replace_query_fields_placeholder(sql: &str, field_names: &[&str]) -> String {
-    let fields = field_names.join(", ");
-    sql.replace("?fields", &fields)
+// serde_json replaces non-finite floats with null, which would silently change the row.
+fn contains_non_finite_float(value: &Value) -> bool {
+    match value {
+        Value::Number(NumberValue::Float32(value)) => !value.is_finite(),
+        Value::Number(NumberValue::Float64(value)) => !value.is_finite(),
+        Value::Array(values) | Value::Tuple(values) => values.iter().any(contains_non_finite_float),
+        Value::Map(entries) => entries
+            .iter()
+            .any(|(key, value)| contains_non_finite_float(key) || contains_non_finite_float(value)),
+        Value::Vector(values) => values.iter().any(|value| !value.is_finite()),
+        _ => false,
+    }
+}
+
+// Field names are logical result labels. Quote them only when generating SQL.
+fn quote_orm_columns(field_names: &[&str]) -> String {
+    field_names
+        .iter()
+        .map(|name| QuotedIdent(name, '`').to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Expands each `?fields` placeholder into the quoted column list.
+///
+/// Only a `?` token immediately followed by the word `fields` is expanded, so
+/// text inside string literals, quoted identifiers and comments is left alone.
+/// Value placeholders (`?`) are kept for parameter binding, which runs after
+/// this expansion on either the client or the server.
+fn replace_query_fields_placeholder(sql: &str, field_names: &[&str]) -> Result<String> {
+    if !sql.contains("?fields") {
+        return Ok(sql.to_owned());
+    }
+    let tokens = tokenize_sql(sql)
+        .map_err(|e| Error::bad_argument(format!("cannot expand ?fields in SQL: {e:?}")))?;
+    let columns = quote_orm_columns(field_names);
+    let mut expanded = sql.to_owned();
+    // Replace from the end so earlier byte offsets stay valid.
+    for pair in tokens.windows(2).rev() {
+        let (mark, word) = (&pair[0], &pair[1]);
+        if mark.kind == TokenKind::Placeholder
+            && word.text() == "fields"
+            && mark.span.end == word.span.start
+        {
+            if field_names.is_empty() {
+                return Err(Error::bad_argument(
+                    "`?fields` has no columns to expand: every field is marked `skip_read` or `skip`",
+                ));
+            }
+            expanded.replace_range(mark.span.start as usize..word.span.end as usize, &columns);
+        }
+    }
+    Ok(expanded)
+}
+
+/// Checks that `table` is a table name and nothing else, because it is written
+/// into the generated `INSERT` as is.
+///
+/// Accepts one to three names separated by `.` (`table`, `db.table` or
+/// `catalog.db.table`). Each name is a plain identifier or keyword, or is
+/// quoted with backticks or double quotes. Anything else, including comments,
+/// is rejected.
+fn validate_table_name(table: &str) -> Result<()> {
+    let invalid = || {
+        Error::bad_argument(format!(
+            "invalid table name {table:?}: expected `table`, `db.table` or `catalog.db.table`"
+        ))
+    };
+    let tokens = tokenize_sql(table).map_err(|_| invalid())?;
+    let mut names = 0;
+    let mut expect_name = true;
+    // End of the previous token when it was a backtick-quoted name.
+    let mut backtick_end = None;
+    let mut end = 0;
+    for token in tokens.iter().filter(|token| token.kind != TokenKind::EOI) {
+        let start = token.span.start as usize;
+        // The tokenizer drops comments, so require that only whitespace lies
+        // between tokens.
+        if !table[end..start].trim().is_empty() {
+            return Err(invalid());
+        }
+        let text = token.text();
+        let is_string = token.kind == TokenKind::LiteralString;
+        let backtick = is_string && text.starts_with('`');
+        let quoted = backtick || (is_string && text.starts_with('"'));
+        if backtick && backtick_end == Some(start) {
+            // An escaped backtick (`a``b`) is tokenized as two adjacent
+            // backtick tokens; together they are one name.
+        } else if expect_name
+            && (quoted || token.kind == TokenKind::Ident || token.kind.is_keyword())
+        {
+            names += 1;
+            expect_name = false;
+        } else if !expect_name && token.kind == TokenKind::Dot {
+            expect_name = true;
+        } else {
+            return Err(invalid());
+        }
+        backtick_end = backtick.then_some(token.span.end as usize);
+        end = token.span.end as usize;
+    }
+    if expect_name || names > 3 || !table[end..].trim().is_empty() {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 // ORM Query Builder
@@ -391,8 +525,7 @@ pub struct ORMQueryBuilder<'a, T> {
 
 impl<'a, T> ORMQueryBuilder<'a, T>
 where
-    T: TryFrom<Row> + RowORM,
-    T::Error: std::fmt::Display + 'static,
+    T: FromRow,
 {
     fn new(connection: &'a Connection, sql: &str) -> Self {
         Self {
@@ -408,22 +541,19 @@ where
         self
     }
 
+    /// Expands `?fields`, then runs the query like `Connection::query(..).iter()`,
+    /// so bound values follow the connection's `server_side_params` setting.
     pub async fn execute(self) -> Result<QueryCursor<T>> {
-        let sql_with_fields = replace_query_fields_placeholder(&self.sql, &T::query_field_names());
-        let final_sql = if let Some(params) = self.params {
-            params.replace(&sql_with_fields)
-        } else {
-            sql_with_fields
-        };
-        let row_iter = self.connection.inner.query_iter(&final_sql).await?;
-        Ok(QueryCursor::new(row_iter))
+        let sql = replace_query_fields_placeholder(&self.sql, &T::query_field_names())?;
+        let mut query = QueryBuilder::new(self.connection, &sql);
+        query.params = self.params;
+        Ok(QueryCursor::new(query.iter().await?))
     }
 }
 
 impl<'a, T> std::future::IntoFuture for ORMQueryBuilder<'a, T>
 where
-    T: TryFrom<Row> + RowORM + Send + 'a,
-    T::Error: std::fmt::Display + 'static,
+    T: FromRow + Send + 'a,
 {
     type Output = Result<QueryCursor<T>>;
     type IntoFuture =
@@ -526,21 +656,6 @@ impl<'a> QueryBuilder<'a> {
         self.connection.inner.query_all(&sql).await
     }
 
-    pub async fn cursor_as<T>(self) -> Result<QueryCursor<T>>
-    where
-        T: TryFrom<Row> + RowORM,
-        T::Error: std::fmt::Display + 'static,
-    {
-        let sql_with_fields = replace_query_fields_placeholder(&self.sql, &T::query_field_names());
-        let final_sql = if let Some(params) = self.params {
-            params.replace(&sql_with_fields)
-        } else {
-            sql_with_fields
-        };
-        let row_iter = self.connection.inner.query_iter(&final_sql).await?;
-        Ok(QueryCursor::new(row_iter))
-    }
-
     fn should_use_server_side_params(&self) -> bool {
         self.connection.inner.supports_server_side_params()
             && !statement_has_dollar_placeholders(self.statement())
@@ -635,17 +750,204 @@ fn statement_has_dollar_placeholders(statement: Option<&Statement>) -> bool {
     false
 }
 
-// Add trait bounds for ORM functionality
-pub trait RowORM: TryFrom<Row> + Clone {
-    fn field_names() -> Vec<&'static str>; // For backward compatibility
-    fn query_field_names() -> Vec<&'static str>; // For SELECT queries (exclude skip_deserializing)
-    fn insert_field_names() -> Vec<&'static str>; // For INSERT statements (exclude skip_serializing)
+/// A type that can be read from a query result row, used by `Connection::query_as`.
+///
+/// Derive it with `#[derive(FromRow)]`. The derive reads result columns by
+/// position: column k is read into the k-th field that is not marked
+/// `#[row(skip_read)]` or `#[row(skip)]`. Extra result columns are ignored
+/// and skipped fields are initialized with `Default`. `rename` affects the
+/// generated projection, not decoding. The derive also implements `TryFrom<Row>`.
+///
+/// ```
+/// use databend_driver::{FromRow, ToRow};
+///
+/// #[derive(FromRow, ToRow)]
+/// struct Book {
+///     title: String,
+///     #[row(rename = "publication_year")]
+///     year: i32,
+/// }
+///
+/// assert_eq!(<Book as FromRow>::query_field_names(), ["title", "publication_year"]);
+/// ```
+pub trait FromRow: Sized {
+    /// Columns that `?fields` expands to, in the order `from_row` reads them.
+    fn query_field_names() -> Vec<&'static str>;
+
+    /// Reads one result row.
+    fn from_row(row: Row) -> Result<Self>;
+}
+
+/// A type that can be written with `Connection::insert`.
+///
+/// Derive it with `#[derive(ToRow)]`. Fields marked `#[row(skip_write)]` or
+/// `#[row(skip)]` are not written. A type that only derives `FromRow` cannot be
+/// inserted:
+///
+/// ```compile_fail
+/// use databend_driver::{FromRow, ToRow};
+///
+/// #[derive(FromRow)]
+/// struct BookView { title: String }
+///
+/// fn require_insertable<T: ToRow>() {}
+/// require_insertable::<BookView>();
+/// ```
+pub trait ToRow {
+    /// Columns to write, in the order in which `to_values` returns their values.
+    fn insert_field_names() -> Vec<&'static str>;
+
+    /// The values to write for this row.
     fn to_values(&self) -> Vec<Value>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orm_quoted_columns_work_with_client_side_binding() {
+        let fields = ["User ID", "有`?`号"];
+        let sql = format!(
+            "INSERT INTO t ({}) VALUES (?, ?)",
+            quote_orm_columns(&fields)
+        );
+        assert_eq!(
+            Params::from((1, 7)).replace(&sql),
+            "INSERT INTO t (`User ID`, `有``?``号`) VALUES (1, 7)"
+        );
+        let sql = replace_query_fields_placeholder("SELECT ?fields FROM t WHERE id = ?", &fields)
+            .unwrap();
+        assert_eq!(
+            Params::from((7,)).replace(&sql),
+            "SELECT `User ID`, `有``?``号` FROM t WHERE id = 7"
+        );
+    }
+
+    #[test]
+    fn orm_expands_only_fields_placeholder_tokens() {
+        let expand = |sql| replace_query_fields_placeholder(sql, &["a", "b"]).unwrap();
+        assert_eq!(
+            expand("SELECT ?fields FROM t WHERE x = ? UNION SELECT ?fields FROM u"),
+            "SELECT `a`, `b` FROM t WHERE x = ? UNION SELECT `a`, `b` FROM u"
+        );
+        // Text that only looks like the placeholder is left alone.
+        for sql in [
+            "SELECT ?fields, 'note: ?fields' FROM t -- ?fields",
+            "SELECT ?fields /* ?fields */, `?fields` FROM t",
+        ] {
+            assert_eq!(expand(sql).matches("`a`, `b`").count(), 1, "{sql}");
+            assert!(expand(sql).contains("?fields"), "{sql}");
+        }
+        // A value placeholder followed by an alias named `fields`.
+        assert_eq!(expand("SELECT ? fields"), "SELECT ? fields");
+        assert_eq!(expand("SELECT 1"), "SELECT 1");
+
+        // A struct that reads no fields cannot expand `?fields`, but it can
+        // still be used with queries that do not use the placeholder.
+        let error = replace_query_fields_placeholder("SELECT ?fields FROM t", &[]).unwrap_err();
+        assert!(
+            error.sql_state() == "22023" && error.to_string().contains("no columns"),
+            "{error}"
+        );
+        assert_eq!(
+            replace_query_fields_placeholder("SELECT 1, '?fields'", &[]).unwrap(),
+            "SELECT 1, '?fields'"
+        );
+    }
+
+    #[test]
+    fn insert_accepts_only_table_names() {
+        for name in [
+            "books",
+            "db1.books",
+            "default.books",
+            "iceberg.db1.books",
+            " db1 . books ",
+            "`User Table`",
+            "\"User Table\"",
+            "db1.`has``tick`",
+            "`a``b``c`",
+            "库.表",
+        ] {
+            assert!(validate_table_name(name).is_ok(), "{name}");
+        }
+        for name in [
+            "",
+            " ",
+            "db1.",
+            ".books",
+            "db1..books",
+            "a.b.c.d",
+            "'books'",
+            "`a` `b`",
+            "books;",
+            "books -- comment",
+            "/* x */ books",
+            "books (id)",
+            "t; DROP TABLE t",
+        ] {
+            let error = validate_table_name(name).unwrap_err();
+            assert!(
+                error.sql_state() == "22023" && error.to_string().contains("invalid table name"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn orm_detects_nested_non_finite_floats() {
+        let value = Value::Array(vec![Value::Tuple(vec![Value::Map(vec![(
+            "key".into(),
+            Value::Vector(vec![f32::INFINITY]),
+        )])])]);
+        assert!(contains_non_finite_float(&value));
+        assert!(!contains_non_finite_float(&Value::Array(vec![
+            1.0_f32.into(),
+            1.0_f64.into(),
+            Value::Null,
+        ])));
+    }
+
+    #[tokio::test]
+    async fn insert_rejects_bad_tables_and_rows_without_columns() {
+        struct Written;
+        impl ToRow for Written {
+            fn insert_field_names() -> Vec<&'static str> {
+                vec!["id"]
+            }
+            fn to_values(&self) -> Vec<Value> {
+                vec![1_i32.into()]
+            }
+        }
+        struct AllSkipped;
+        impl ToRow for AllSkipped {
+            fn insert_field_names() -> Vec<&'static str> {
+                vec![]
+            }
+            fn to_values(&self) -> Vec<Value> {
+                vec![]
+            }
+        }
+
+        let client = Client::new("databend://localhost/?login=disable&presign=off".to_owned());
+        let conn = client.get_conn().await.unwrap();
+        assert!(conn.insert::<Written>("db1.t").await.is_ok());
+        fn expect_bad_argument<T>(result: Result<InsertCursor<'_, T>>, expected: &str) {
+            assert!(
+                matches!(result, Err(ref error) if error.sql_state() == "22023" && error.to_string().contains(expected)),
+                "expected {expected:?}"
+            );
+        }
+        expect_bad_argument(
+            conn.insert::<Written>("t; DROP TABLE t").await,
+            "invalid table name",
+        );
+        expect_bad_argument(
+            conn.insert::<AllSkipped>("t").await,
+            "every field is marked",
+        );
+    }
 
     #[test]
     fn test_statement_is_dml() {
@@ -660,14 +962,23 @@ mod tests {
 
     #[tokio::test]
     async fn cursor_conversion_names_the_query() {
-        use databend_driver_core::value::Value;
+        struct NeedsNumber;
+        impl FromRow for NeedsNumber {
+            fn query_field_names() -> Vec<&'static str> {
+                vec!["number"]
+            }
+            fn from_row(row: Row) -> Result<Self> {
+                let _: (i64,) = row.try_into()?;
+                Ok(Self)
+            }
+        }
         let row = Row::from_vec(Default::default(), vec![Value::String("x".into())]);
         let rows = RowIterator::new(
             Default::default(),
             Box::pin(tokio_stream::iter(vec![Ok(row)])),
         )
         .with_query_id(Some("q".into()));
-        let err = QueryCursor::<(i64,)>::new(rows)
+        let err = QueryCursor::<NeedsNumber>::new(rows)
             .fetch()
             .await
             .err()

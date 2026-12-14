@@ -23,7 +23,7 @@ pub use client::Connection;
 pub use client::InsertCursor;
 pub use client::LoadMethod;
 pub use client::QueryCursor;
-pub use client::RowORM;
+pub use client::{FromRow, ToRow};
 pub use conn::ConnectionInfo;
 pub use params::Param;
 pub use params::Params;
@@ -39,8 +39,8 @@ pub use databend_driver_core::rows::{
 pub use databend_driver_core::value::Interval;
 pub use databend_driver_core::value::{NumberValue, Value};
 
-pub use databend_driver_macros::serde_bend;
-pub use databend_driver_macros::TryFromRow;
+// Traits and derive macros share names but live in different namespaces.
+pub use databend_driver_macros::{FromRow, ToRow};
 
 #[doc(hidden)]
 pub mod _macro_internal {
