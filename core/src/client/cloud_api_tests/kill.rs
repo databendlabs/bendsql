@@ -382,6 +382,89 @@ async fn detached_kill_is_not_replayed_after_its_response_began() {
 }
 
 #[tokio::test]
+async fn detached_kill_waits_for_the_status_outcome() {
+    const STATS: &str = "/v1/query/k1/stats";
+    for cloud in [false, true] {
+        for expected in [Ok(()), Err("42501"), Err("08007"), Err("timeout")] {
+            let polls = AtomicUsize::new(0);
+            let server = MockServer::new(move |request| match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/v1/query") => {
+                    let mut body = kill_statement_reply(None);
+                    body["state"] = json!("Running");
+                    body["stats_uri"] = json!(STATS);
+                    body["next_uri"] = json!(STATS);
+                    MockReply::json(body)
+                }
+                ("GET", STATS) => {
+                    assert_eq!(request.headers["x-databend-query-id"], "k1");
+                    let i = polls.fetch_add(1, Ordering::SeqCst);
+                    match expected {
+                        Ok(()) if i > 0 => MockReply::json(json!({"state":"Succeeded"})),
+                        Err("42501") => MockReply::json(json!({"state":"Failed", "error":{"message":"denied", "sql_state":"42501"}})),
+                        Err("08007") => MockReply {
+                            status: 503,
+                            ..MockReply::json(json!({"error":{"kind":"NoAvailableInstance","message":"busy"}}))
+                        },
+                        _ => MockReply::json(json!({"state":"Running"})),
+                    }
+                }
+                (method, "/v1/query/k1/final") => {
+                    assert!(expected.is_ok(), "finalizing before KILL is done");
+                    assert_eq!(method, if cloud { "GET" } else { "POST" });
+                    ok_reply()
+                }
+                (method, path) => panic!("unexpected {method} {path}"),
+            }).await;
+            let mut client = Arc::try_unwrap(query_id_client(&server, cloud).await)
+                .ok()
+                .unwrap();
+            client.max_attempts = 1;
+            client.page_request_timeout = Duration::from_millis(500);
+            let result = client.kill_query("target-q").await;
+            let requests = requests(&server);
+            assert_eq!(requests.iter().filter(|(_, p)| p == "/v1/query").count(), 1);
+            match expected {
+                Ok(()) => {
+                    result.unwrap();
+                    assert_eq!(
+                        requests.as_slice(),
+                        [
+                            ("POST".into(), "/v1/query".into()),
+                            ("GET".into(), STATS.into()),
+                            ("GET".into(), STATS.into()),
+                            (
+                                if cloud { "GET" } else { "POST" }.into(),
+                                "/v1/query/k1/final".into()
+                            ),
+                        ]
+                    );
+                }
+                Err(state) => {
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.sql_state(),
+                        if state == "timeout" { "08007" } else { state },
+                        "{error}"
+                    );
+                    assert_eq!(error.query_id(), Some("target-q"));
+                    assert!(matches!(error.request_kind(), Some(RequestKind::QueryKill)));
+                    if state == "timeout" {
+                        assert!(
+                            error
+                                .to_string()
+                                .contains("timed out waiting for KILL QUERY status"),
+                            "{error}"
+                        );
+                    }
+                    assert!(requests.len() >= 2);
+                    assert!(requests[1..].iter().all(|(_, path)| path == STATS));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn detached_kill_is_not_replayed_after_a_timeout() {
     let server = MockServer::new(|_| {
         let mut reply = MockReply::json(kill_statement_reply(None));

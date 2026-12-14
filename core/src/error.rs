@@ -494,9 +494,10 @@ impl Error {
     }
 
     fn code_is_http_status(&self, ec: &ErrorCode) -> bool {
-        matches!(self.kind(), ErrorKind::HttpStatus { status, .. }
-            if !ec.sql_state.as_deref().is_some_and(sql_state::is_valid)
-                && ec.code == Some(status.as_u16()))
+        ec.origin == ErrorOrigin::Databend
+            && matches!(self.kind(), ErrorKind::HttpStatus { status, .. }
+                if !ec.sql_state.as_deref().is_some_and(sql_state::is_valid)
+                    && ec.code == Some(status.as_u16()))
     }
 
     pub fn status_code(&self) -> Option<StatusCode> {

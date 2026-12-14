@@ -1285,6 +1285,19 @@ async fn kill_and_login_errors_honor_the_gateway_header() {
 }
 
 #[tokio::test]
+async fn gateway_login_kind_wins_when_its_code_matches_the_http_status() {
+    let body = r#"{"error":{"code":503,"kind":"NoAvailableInstance","message":"busy"}}"#;
+    let handler: Arc<ResponseHandler> =
+        Arc::new(move |_, _| (503, "application/json", body.into()));
+    let (port, _requests, server) = spawn_test_server(handler);
+    let dsn = format!("databend://u@127.0.0.1:{port}/default?sslmode=disable&retry_count=1");
+    let err = APIClient::new(&dsn, None).await.err().unwrap();
+    assert_eq!((err.code(), err.sql_state()), (None, "08001"), "{err}");
+    assert!(matches!(err.request_kind(), Some(RequestKind::Login)));
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_cut_kill_response_keeps_its_target() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1334,6 +1347,24 @@ async fn direct_page_errors_name_the_requested_query() {
         ("55000", Some("direct-q"))
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn direct_page_connect_failure_cannot_make_the_submission_safe_to_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let client = APIClient::new(&build_dsn(port, 1, ""), None).await.unwrap();
+    drop(listener);
+    let err = client
+        .query_page("direct-q", "/v1/query/direct-q/page/1", &None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.sql_state(), err.query_id()),
+        ("08007", Some("direct-q")),
+        "{err}"
+    );
+    assert!(matches!(err.request_kind(), Some(RequestKind::QueryPage)));
 }
 
 #[tokio::test]
