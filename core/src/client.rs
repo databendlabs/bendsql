@@ -19,6 +19,7 @@ use crate::auth::{
 use crate::capability::Capability;
 use crate::client_mgr::{GLOBAL_CLIENT_MANAGER, GLOBAL_RUNTIME};
 use crate::cloud_api::{is_cloud_webapi_host, CloudApiAuth, DEFAULT_CLOUD_WEBAPI_HOST};
+use crate::error_code::ErrorCode;
 use crate::login::{decode_login_version, LoginRequest};
 use crate::presign::{presign_upload_to_stage, PresignMode, PresignedResponse, Reader};
 use crate::response::LoadResponse;
@@ -120,6 +121,12 @@ impl HttpResponseData {
     fn with_attempts<T>(&self, result: Result<T>) -> Result<T> {
         result.map_err(|error| error.with_attempts(self.attempts))
     }
+}
+
+#[derive(Deserialize)]
+struct DetachedQueryState {
+    state: String,
+    error: Option<ErrorCode>,
 }
 
 #[derive(Default)]
@@ -1360,7 +1367,8 @@ impl APIClient {
             .and_then(|(resp, batches)| {
                 self.check_response_fields(&resp)?;
                 Ok((resp, batches))
-            });
+            })
+            .map_err(Error::after_acceptance);
         self.finish(result, None, Some(query_id).filter(|id| is_query_id(id)))
     }
 
@@ -1561,49 +1569,96 @@ impl APIClient {
         let response = self
             .query_request_helper_with_replay(request, true, RequestKind::QueryStart, None, false)
             .await?;
-        let mut resp = self.decode_detached_page(response)?;
-        while let Some(next_uri) = resp.next_uri.clone() {
-            if !next_uri.contains("/page/") {
-                // Only the final URI is left: release the result.
-                if let Err(e) = self
-                    .end_query(&resp.id, false, resp.node_id.as_deref())
-                    .await
-                {
-                    debug!("failed to final detached query {}: {e}", resp.id);
-                }
-                break;
-            }
-            let response = self
-                .send_page_request(&resp.id, &next_uri, &resp.node_id, false, None)
+        let (mut resp, mut attempts) = self.decode_detached_query_page(response)?;
+        loop {
+            let Some(next_uri) = resp.next_uri else {
+                return detached_outcome(&resp.state).map_err(|e| e.with_attempts(attempts));
+            };
+            if resp.stats_uri.as_deref() == Some(&next_uri) {
+                // The stats URI returns state, not a full query page.
+                tokio::time::timeout(
+                    self.page_request_timeout,
+                    self.wait_for_detached_query(&resp.id, &next_uri, &resp.node_id),
+                )
                 .await
-                .and_then(|response| self.decode_detached_page(response))
+                .map_err(|elapsed| {
+                    Error::io(elapsed.to_string())
+                        .with_unknown_outcome("timed out waiting for KILL QUERY status")
+                })?
                 .map_err(Error::after_acceptance)?;
-            resp = response;
+            } else if resp.final_uri.as_deref() == Some(&next_uri) || next_uri.ends_with("/final") {
+                detached_outcome(&resp.state).map_err(|e| e.with_attempts(attempts))?;
+            } else {
+                (resp, attempts) = self
+                    .send_page_request(&resp.id, &next_uri, &resp.node_id, false, None)
+                    .await
+                    .and_then(|response| self.decode_detached_query_page(response))
+                    .map_err(Error::after_acceptance)?;
+                continue;
+            }
+            // Finalization only releases results; it cannot change the outcome.
+            if let Err(e) = self.final_query(&resp.id, resp.node_id.as_deref()).await {
+                debug!("failed to final detached query {}: {e}", resp.id);
+            }
+            return Ok(());
         }
-        Ok(())
     }
 
-    fn decode_detached_page(&self, response: HttpResponseData) -> Result<QueryResponse> {
-        response.with_attempts(self.decode_detached_page_inner(&response))
+    async fn wait_for_detached_query(
+        &self,
+        query_id: &str,
+        state_uri: &str,
+        node_id: &Option<String>,
+    ) -> Result<()> {
+        let mut delay = Duration::from_millis(50);
+        loop {
+            let response = self
+                .send_page_request(query_id, state_uri, node_id, false, None)
+                .await?;
+            let status: DetachedQueryState = self.decode_detached_page(&response)?;
+            if let Some(error) = status.error {
+                return Err(self.detached_query_error(error, &response));
+            }
+            match status.state.as_str() {
+                "Running" | "Starting" => sleep(delay).await,
+                _ => return response.with_attempts(detached_outcome(&status.state)),
+            }
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
     }
 
-    fn decode_detached_page_inner(&self, response: &HttpResponseData) -> Result<QueryResponse> {
+    fn decode_detached_query_page(
+        &self,
+        response: HttpResponseData,
+    ) -> Result<(QueryResponse, u32)> {
+        let page: QueryResponse = self.decode_detached_page(&response)?;
+        if let Some(error) = page.error {
+            return Err(self.detached_query_error(error, &response));
+        }
+        // Check only what later requests send back. The detached session is never applied.
+        if page.next_uri.is_some() {
+            response.with_attempts(self.check_fields(&page, false))?;
+        }
+        Ok((page, response.attempts))
+    }
+
+    fn detached_query_error(&self, error: ErrorCode, response: &HttpResponseData) -> Error {
+        let error = Error::new(ErrorKind::QueryFailed(
+            error.with_origin(is_gateway_response(&response.headers)),
+        ));
+        self.auth
+            .sanitize_error(error)
+            .with_attempts(response.attempts)
+    }
+
+    fn decode_detached_page<T: for<'a> Deserialize<'a>>(
+        &self,
+        response: &HttpResponseData,
+    ) -> Result<T> {
         if response.status != StatusCode::OK {
             return Err(self.status_error(response));
         }
-        let from_gateway = is_gateway_response(&response.headers);
-        let resp: QueryResponse = self.decode_response(&response.body)?;
-        if let Some(err) = resp.error {
-            return Err(self.auth.sanitize_error(Error::new(ErrorKind::QueryFailed(
-                err.with_origin(from_gateway),
-            ))));
-        }
-        // The detached session is never applied, and a terminal response
-        // needs no paging or cleanup. Check only what later requests send back.
-        if resp.next_uri.is_some() {
-            self.check_fields(&resp, false)?;
-        }
-        Ok(resp)
+        response.with_attempts(self.decode_response(&response.body))
     }
 
     pub async fn final_query(&self, query_id: &str, node_id: Option<&str>) -> Result<()> {
@@ -2517,6 +2572,16 @@ impl APIClient {
 
 #[cfg(test)]
 mod tracking_tests;
+
+fn detached_outcome(state: &str) -> Result<()> {
+    if state == "Succeeded" {
+        Ok(())
+    } else {
+        Err(Error::protocol(
+            "KILL QUERY did not complete successfully".into(),
+        ))
+    }
+}
 
 /// The Cloud gateway answered management SQL itself: its error codes are not
 /// Databend codes.

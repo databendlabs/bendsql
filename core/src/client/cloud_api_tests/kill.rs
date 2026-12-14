@@ -382,6 +382,89 @@ async fn detached_kill_is_not_replayed_after_its_response_began() {
 }
 
 #[tokio::test]
+async fn detached_kill_waits_for_the_status_outcome() {
+    const STATS: &str = "/v1/query/k1/stats";
+    for cloud in [false, true] {
+        for expected in [Ok(()), Err("42501"), Err("08007"), Err("timeout")] {
+            let polls = AtomicUsize::new(0);
+            let server = MockServer::new(move |request| match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/v1/query") => {
+                    let mut body = kill_statement_reply(None);
+                    body["state"] = json!("Running");
+                    body["stats_uri"] = json!(STATS);
+                    body["next_uri"] = json!(STATS);
+                    MockReply::json(body)
+                }
+                ("GET", STATS) => {
+                    assert_eq!(request.headers["x-databend-query-id"], "k1");
+                    let i = polls.fetch_add(1, Ordering::SeqCst);
+                    match expected {
+                        Ok(()) if i > 0 => MockReply::json(json!({"state":"Succeeded"})),
+                        Err("42501") => MockReply::json(json!({"state":"Failed", "error":{"message":"denied", "sql_state":"42501"}})),
+                        Err("08007") => MockReply {
+                            status: 503,
+                            ..MockReply::json(json!({"error":{"kind":"NoAvailableInstance","message":"busy"}}))
+                        },
+                        _ => MockReply::json(json!({"state":"Running"})),
+                    }
+                }
+                (method, "/v1/query/k1/final") => {
+                    assert!(expected.is_ok(), "finalizing before KILL is done");
+                    assert_eq!(method, if cloud { "GET" } else { "POST" });
+                    ok_reply()
+                }
+                (method, path) => panic!("unexpected {method} {path}"),
+            }).await;
+            let mut client = Arc::try_unwrap(query_id_client(&server, cloud).await)
+                .ok()
+                .unwrap();
+            client.max_attempts = 1;
+            client.page_request_timeout = Duration::from_millis(500);
+            let result = client.kill_query("target-q").await;
+            let requests = requests(&server);
+            assert_eq!(requests.iter().filter(|(_, p)| p == "/v1/query").count(), 1);
+            match expected {
+                Ok(()) => {
+                    result.unwrap();
+                    assert_eq!(
+                        requests.as_slice(),
+                        [
+                            ("POST".into(), "/v1/query".into()),
+                            ("GET".into(), STATS.into()),
+                            ("GET".into(), STATS.into()),
+                            (
+                                if cloud { "GET" } else { "POST" }.into(),
+                                "/v1/query/k1/final".into()
+                            ),
+                        ]
+                    );
+                }
+                Err(state) => {
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.sql_state(),
+                        if state == "timeout" { "08007" } else { state },
+                        "{error}"
+                    );
+                    assert_eq!(error.query_id(), Some("target-q"));
+                    assert!(matches!(error.request_kind(), Some(RequestKind::QueryKill)));
+                    if state == "timeout" {
+                        assert!(
+                            error
+                                .to_string()
+                                .contains("timed out waiting for KILL QUERY status"),
+                            "{error}"
+                        );
+                    }
+                    assert!(requests.len() >= 2);
+                    assert!(requests[1..].iter().all(|(_, path)| path == STATS));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn detached_kill_is_not_replayed_after_a_timeout() {
     let server = MockServer::new(|_| {
         let mut reply = MockReply::json(kill_statement_reply(None));
@@ -736,6 +819,43 @@ async fn kill_gives_up_after_the_registration_wait_for_a_dropped_submission() {
         elapsed < KILL_REGISTRATION_SLACK + Duration::from_secs(2),
         "{elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn kill_rejection_counts_earlier_registration_attempts() {
+    for missing_first in [false, true] {
+        let attempts = AtomicUsize::new(0);
+        let server = MockServer::with_query_gate(
+            move |request| match request.path.as_str() {
+                "/v1/query" => MockReply::json(running_reply("q1")),
+                path if path.ends_with("/kill") => {
+                    if attempts.fetch_add(1, Ordering::Relaxed) == 0 && missing_first {
+                        return not_found_reply();
+                    }
+                    let mut reply =
+                        MockReply::json(json!({"error":{"sql_state":"42501","message":"denied"}}));
+                    reply.status = 403;
+                    reply
+                }
+                path => panic!("unexpected {path}"),
+            },
+            Some(Arc::new(Notify::new())),
+        )
+        .await;
+        let client = query_id_client(&server, false).await;
+        let (query, sent_id) = pending_submission(&server, &client).await;
+        query.abort();
+        assert!(query.await.is_err_and(|e| e.is_cancelled()));
+        let error = client.kill_query(&sent_id).await.unwrap_err();
+        assert_eq!(error.sql_state(), "42501", "{error}");
+        assert_eq!(error.query_id(), Some(sent_id.as_str()));
+        let kills = requests(&server)
+            .iter()
+            .filter(|(_, path)| path.ends_with("/kill"))
+            .count();
+        assert_eq!(kills, if missing_first { 2 } else { 1 });
+        assert_eq!(error.attempts() as usize, kills);
+    }
 }
 
 /// Echo the client-generated ID, so every submission is a distinct query.

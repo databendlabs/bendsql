@@ -1527,6 +1527,53 @@ async fn cloud_page_retries_timeout_and_truncated_body_but_submission_does_not()
 }
 
 #[tokio::test]
+async fn submission_timeout_does_not_replay_an_ambiguous_write() {
+    for cloud in [false, true] {
+        let attempts = AtomicUsize::new(0);
+        let server = MockServer::new(move |request| {
+            assert_eq!(
+                (request.method.as_str(), request.path.as_str()),
+                ("POST", "/v1/query")
+            );
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["sql"], "INSERT INTO t VALUES (1)");
+            if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                // The first request reached the server, but no response headers
+                // arrive before the client times out.
+                let mut reply = MockReply::json(query_reply());
+                reply.headers.push(("X-Mock-Delay", "2000".into()));
+                reply
+            } else {
+                let mut reply = MockReply::json(
+                    json!({"error": {"kind": "NoAvailableInstance", "message": "busy"}}),
+                );
+                reply.status = 503;
+                reply
+            }
+        })
+        .await;
+        let mut client = Arc::try_unwrap(query_id_client(&server, cloud).await)
+            .ok()
+            .unwrap();
+        client.max_attempts = 2;
+        client.page_request_timeout = Duration::from_millis(500);
+        let client = Arc::new(client);
+        let error = client
+            .query_all("INSERT INTO t VALUES (1)", None)
+            .await
+            .err()
+            .expect("submission must time out");
+        assert_eq!(error.sql_state(), "08007", "cloud={cloud}: {error}");
+        assert_eq!(error.attempts(), 1);
+        let requests = server.requests.lock();
+        assert_eq!(requests.len(), 1);
+        let id = requests[0].headers["x-databend-query-id"].as_str();
+        assert_eq!(error.query_id(), Some(id));
+        assert_eq!(client.last_query_id().as_deref(), Some(id));
+    }
+}
+
+#[tokio::test]
 async fn cloud_submission_retries_connect_errors_before_sending_bytes() {
     let server = MockServer::new(|_| MockReply::json(query_reply())).await;
     let mut client = client(&server).await;
