@@ -972,7 +972,7 @@ mod tests {
                 Ok(Self)
             }
         }
-        let row = Row::from_vec(Default::default(), vec![Value::String("x".into())]);
+        let row = Row::new(Default::default(), vec![Value::String("x".into())]);
         let rows = RowIterator::new(
             Default::default(),
             Box::pin(tokio_stream::iter(vec![Ok(row)])),

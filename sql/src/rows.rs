@@ -128,10 +128,6 @@ impl Row {
     pub fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
-
-    pub fn from_vec(schema: SchemaRef, values: Vec<Value>) -> Self {
-        Self { schema, values }
-    }
 }
 
 impl TryFrom<(SchemaRef, Vec<Option<String>>, &ResultFormatSettings)> for Row {
@@ -479,7 +475,7 @@ mod tests {
     #[test]
     fn row_conversion_errors_are_driver_errors() {
         let row = || {
-            Row::from_vec(
+            Row::new(
                 SchemaRef::default(),
                 vec![
                     Value::Number(crate::value::NumberValue::Int64(1)),

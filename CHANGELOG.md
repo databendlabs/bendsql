@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `Row::from_vec(schema, values)` has been removed. Use `Row::new(schema, values)`
+  with the same arguments; construction behavior is unchanged.
+
 ### Rust typed rows
 
 - Replace `#[derive(TryFromRow)]` with `#[derive(FromRow)]`. `TryFrom<Row>` and

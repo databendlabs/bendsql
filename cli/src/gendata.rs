@@ -122,7 +122,7 @@ impl Session {
 
             let size = std::fs::metadata(&path)?.len();
 
-            results.push(Ok(RowWithStats::Row(Row::from_vec(
+            results.push(Ok(RowWithStats::Row(Row::new(
                 schema.clone(),
                 vec![
                     Value::String(table_name),
