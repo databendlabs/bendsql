@@ -75,6 +75,14 @@ impl Drop for Delivery {
     }
 }
 
+/// Runs `f` attached to Python under the same guard as a result delivery,
+/// so a Tokio worker never attaches after the exit hook has started.
+/// Returns `None` from then on.
+pub(crate) fn attach_guarded<R>(f: impl for<'py> FnOnce(Python<'py>) -> R) -> Option<R> {
+    let _delivery = Delivery::start()?;
+    Some(Python::attach(f))
+}
+
 #[pyfunction]
 fn drain_async_deliveries(py: Python<'_>) {
     // Release the GIL so pending deliveries can finish their Python calls.

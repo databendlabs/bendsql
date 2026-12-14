@@ -32,13 +32,9 @@ pub fn try_from_row_derive(tokens_input: TokenStream) -> TokenStream {
 
         quote_spanned! {field.span() =>
             #field_name: {
-                let (col_ix, col_value) = vals_iter
-                    .next()
-                    .unwrap(); // vals_iter size is checked before this code is reached, so
-                               // it is safe to unwrap
-                let t = col_value.get_type();
-                <#field_type>::try_from(col_value)
-                    .map_err(|_| format!("failed converting column {} from type({:?}) to type({})", col_ix, t, std::any::type_name::<#field_type>()))?
+                // The column count is checked before this code is reached.
+                let (col_ix, col_value) = vals_iter.next().unwrap();
+                #path::convert_column::<#field_type>(col_ix, col_value)?
             },
         }
     });
@@ -46,11 +42,9 @@ pub fn try_from_row_derive(tokens_input: TokenStream) -> TokenStream {
     let fields_count = struct_fields.named.len();
     let generated = quote! {
         impl #impl_generics TryFrom<#path::Row> for #struct_name #ty_generics #where_clause {
-            type Error = String;
-            fn try_from(row: #path::Row) -> #path::Result<Self, String> {
-                if #fields_count != row.len() {
-                    return Err(format!("row size mismatch: expected {} columns, got {}", #fields_count, row.len()));
-                }
+            type Error = #path::Error;
+            fn try_from(row: #path::Row) -> #path::Result<Self> {
+                #path::check_column_count::<Self>(#fields_count, row.len())?;
                 let mut vals_iter = row.into_iter().enumerate();
                 Ok(#struct_name {
                     #(#set_fields_code)*

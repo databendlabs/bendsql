@@ -27,7 +27,6 @@ actix-web = { version = "4.11", default-features = false, features = [
     "compat",
 ] }
 anyhow = "1.0"
-arrow = { workspace = true }
 async-recursion = "1.1.1"
 async-trait = "0.1"
 agent-client-protocol = { version = "3.3", default-features = false }

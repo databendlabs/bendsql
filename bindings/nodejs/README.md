@@ -103,6 +103,39 @@ await otherConn.killQuery(id);
   This requires a Databend server newer than v1.2.965. Error `1053` means the
   query was not found or already finished; `1063` means permission denied.
 
+### Errors
+
+A failed call rejects with an `Error` (typed as `DatabendError`) that has:
+
+- `code`: the SQLSTATE, the same value as `sqlState`, as in node-postgres.
+  In 0.34.x and earlier it was always `"GenericFailure"`.
+- `errorCode`: the Databend error code, if the server reported the error.
+- `sqlState`: the SQLSTATE. Newer servers send it; for older ones the driver
+  maps it from `errorCode`. Errors raised by the driver use, for example,
+  `08001` when the connection cannot be established and `22023` for an
+  invalid argument.
+- `queryId`: the ID of the query the error belongs to, if known. It is for
+  looking the query up on the server; whether it is set does not say whether
+  the request reached the server (an error raised before sending, such as an
+  invalid argument, can name the ID the driver would have sent), so decide
+  on retries by `code`.
+- `attempts`: how many times the driver sent the failed request, including
+  the first. Above 1 if it retried; it reaches the DSN's `max_attempts` once
+  the driver gave up retrying (see
+  [Retries](https://github.com/databendlabs/bendsql#retries)). `0` if no
+  request was sent, such as for an invalid argument.
+
+`RowIterator.next()` and `RowIteratorExt.next()` resolve to such an `Error`
+instead of rejecting.
+
+```javascript
+try {
+  await conn.exec("SELECT * FROM missing");
+} catch (err) {
+  console.log(err.code, err.errorCode, err.queryId); // 42P01 1025 ...
+}
+```
+
 ## Type Mapping
 
 [Databend Types](https://docs.databend.com/sql/sql-reference/data-types/)

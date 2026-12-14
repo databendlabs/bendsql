@@ -58,6 +58,10 @@ Feature: Databend Driver
         Given A new Databend Driver Client
         Then last_query_id should return query ID after execution
 
+    Scenario: SQL error attributes
+        Given A new Databend Driver Client
+        Then SQL error should report code, SQLSTATE and query ID
+
     Scenario: Kill Query API Error Handling
         Given A new Databend Driver Client
         Then killQuery should return error for non-existent query ID

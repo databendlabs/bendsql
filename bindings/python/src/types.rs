@@ -297,15 +297,13 @@ impl RowIterator {
     }
     fn __next__(&self, py: Python) -> PyResult<Row> {
         let streamer = self.0.clone();
-        wait_for_future(py, async move {
-            match streamer.lock().await.next().await {
-                Some(val) => match val {
-                    Err(e) => Err(PyException::new_err(format!("{e}"))),
-                    Ok(ret) => Ok(Row::new(ret)),
-                },
-                None => Err(PyStopIteration::new_err("Rows exhausted")),
-            }
-        })
+        // Convert the error on this thread, once the runtime returned; see
+        // `map_error_to_exception`.
+        match wait_for_future(py, async move { streamer.lock().await.next().await }) {
+            Some(Ok(ret)) => Ok(Row::new(ret)),
+            Some(Err(e)) => Err(map_error_to_exception(e)),
+            None => Err(PyStopIteration::new_err("Rows exhausted")),
+        }
     }
 
     fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -316,7 +314,7 @@ impl RowIterator {
         future_into_py(py, async move {
             match streamer.lock().await.next().await {
                 Some(val) => match val {
-                    Err(e) => Err(PyException::new_err(format!("{e}"))),
+                    Err(e) => Err(map_error_to_exception(e)),
                     Ok(ret) => Ok(Row::new(ret)),
                 },
                 None => Err(PyStopAsyncIteration::new_err("The iterator is exhausted")),

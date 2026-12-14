@@ -40,10 +40,9 @@ pub fn serde_bend_derive(tokens_input: TokenStream) -> TokenStream {
             let field_index = get_field_index(&field.attrs, i);
             quote_spanned! {field.span() =>
                 #field_name: {
-                    let col_value = row.values().get(#field_index)
-                        .ok_or_else(|| format!("missing column at index {}", #field_index))?;
-                    <#field_type>::try_from(col_value.clone())
-                        .map_err(|_| format!("failed converting column {} to type {}", #field_index, std::any::type_name::<#field_type>()))?
+                    let col_value = row.values().get(#field_index).cloned()
+                        .ok_or_else(|| #path::missing_column::<Self>(#field_index))?;
+                    #path::convert_column::<#field_type>(#field_index, col_value)?
                 },
             }
         }
@@ -112,9 +111,9 @@ pub fn serde_bend_derive(tokens_input: TokenStream) -> TokenStream {
 
     let generated = quote! {
         impl #impl_generics TryFrom<#path::Row> for #struct_name #ty_generics #where_clause {
-            type Error = String;
+            type Error = #path::Error;
 
-            fn try_from(row: #path::Row) -> Result<Self, String> {
+            fn try_from(row: #path::Row) -> #path::Result<Self> {
                 Ok(#struct_name {
                     #(#from_row_fields)*
                 })

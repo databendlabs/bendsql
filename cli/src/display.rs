@@ -992,9 +992,7 @@ mod agent_tests {
             ..ServerStats::default()
         })));
         if fail {
-            events.push(Err(databend_driver::Error::BadArgument(
-                "test failure".into(),
-            )));
+            events.push(Err(databend_driver::Error::bad_argument("test failure")));
         }
         RowStatsIterator::new(schema, Box::pin(tokio_stream::iter(events)))
     }

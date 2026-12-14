@@ -337,7 +337,7 @@ async fn unsent_submission_restores_previous_query_id() {
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("retry_times=2"), "{error}");
+            assert!(error.contains("attempts=3"), "{error}");
             assert_eq!(client.last_query_id(), previous_id);
         }
     }
@@ -372,7 +372,7 @@ async fn failed_response_retains_submitted_query_id() {
                 .unwrap_err();
             let sent_id = received_query_id(&server).await;
             if fault == "sql" {
-                assert!(matches!(error, Error::QueryFailed(_)));
+                assert!(matches!(error.kind(), ErrorKind::QueryFailed(_)));
                 assert_ne!(sent_id, "server-failed-query-id");
                 assert_eq!(
                     client.last_query_id().as_deref(),
@@ -510,8 +510,8 @@ async fn cloud_missing_header_does_not_mask_http_decode_or_sql_errors() {
         assert!(!format!("{error:?}").contains(TOKEN));
         match failure {
             "http" => assert_eq!(error.status_code(), Some(StatusCode::FORBIDDEN)),
-            "decode" | "field" => assert!(matches!(error, Error::Protocol(_))),
-            "sql" => assert!(matches!(error, Error::QueryFailed(_))),
+            "decode" | "field" => assert!(matches!(error.kind(), ErrorKind::Protocol { .. })),
+            "sql" => assert!(matches!(error.kind(), ErrorKind::QueryFailed(_))),
             _ => unreachable!(),
         }
         client
@@ -659,9 +659,52 @@ async fn missing_stats_defaults_do_not_hide_malformed_rows_or_query_errors() {
         .await
         .err()
         .unwrap();
-    assert!(matches!(err, Error::QueryFailed(_)));
+    assert!(matches!(err.kind(), ErrorKind::QueryFailed(_)));
     assert!(!format!("{err:?}").contains(TOKEN));
     assert_eq!(server.requests.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn schema_decode_errors_carry_the_query_id() {
+    let server = MockServer::new(|_| {
+        MockReply::json(json!({
+            "id":"schema-query", "schema":[{"name":"n","type":"NoSuchType"}],
+            "data":[["1"]], "state":"Succeeded"
+        }))
+    })
+    .await;
+    let client = Arc::new(client(&server).await);
+    let pages = client.start_query("SELECT 1", true, None).await.unwrap();
+    let err = pages.wait_for_schema(true).await.err().unwrap();
+    assert_eq!(err.sql_state(), "08P01", "{err}");
+    assert_eq!(err.query_id(), Some("schema-query"), "{err}");
+}
+
+#[tokio::test]
+async fn later_page_errors_redact_an_echoed_query_id() {
+    let server = MockServer::new(|request| {
+        if request.method == "GET" {
+            return MockReply {
+                status: 404,
+                body: r#"{"error":{"code":404,"message":"gone"}}"#.to_string(),
+                headers: vec![],
+            };
+        }
+        MockReply::json(json!({
+            "id":TOKEN, "schema":[{"name":"n","type":"Int64"}], "data":[["1"]],
+            "state":"Running", "next_uri":format!("/v1/query/{TOKEN}/page/1")
+        }))
+    })
+    .await;
+    let client = Arc::new(client(&server).await);
+    let err = client.query_all("SELECT 1", None).await.err().unwrap();
+    // The page request failed, not the submission.
+    assert!(server.requests.lock().iter().any(|r| r.method == "GET"));
+    assert_eq!(err.sql_state(), "55000", "{err}");
+    assert_eq!(err.query_id(), Some("**REDACTED**"), "{err}");
+    for text in [err.to_string(), format!("{err:?}")] {
+        assert!(!text.contains(TOKEN), "{text}");
+    }
 }
 
 #[tokio::test]
@@ -1226,7 +1269,7 @@ async fn cloud_rejects_invalid_response_session_headers_without_overwriting_stat
         let error = client.transport.observe_response(&headers).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "ProtocolError: invalid Cloud session response header"
+            "[08P01]: ProtocolError: invalid Cloud session response header"
         );
         let mut request = client.cli.get(server.url.clone()).build().unwrap();
         client
@@ -1350,7 +1393,22 @@ async fn cloud_query_auth_errors_are_not_retried_and_are_redacted() {
         ),
         (503, format!("service unavailable {TOKEN}")),
         (200, format!("{{invalid {TOKEN}")),
+        // Parsed gateway fields.
+        (
+            404,
+            format!(
+                "{{\"error\":{{\"kind\":\"{TOKEN}\",\"message\":\"m\",\"sql_state\":\"{TOKEN}\"}}}}"
+            ),
+        ),
+        // A SQL error whose response ID echoes the token.
+        (
+            200,
+            json!({"id":TOKEN, "schema":[], "data":[], "state":"Failed",
+                "error":{"code":1025, "message":"m"}})
+            .to_string(),
+        ),
     ] {
+        let failed_query = body.contains("\"Failed\"");
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
         let server = MockServer::new(move |_| {
@@ -1368,7 +1426,20 @@ async fn cloud_query_auth_errors_are_not_retried_and_are_redacted() {
             .await
             .err()
             .unwrap();
-        assert!(!format!("{err:?}").contains(TOKEN));
+        if failed_query {
+            assert_eq!(err.query_id(), Some("**REDACTED**"), "{err}");
+        }
+        let ec = err.server_error();
+        for text in [
+            format!("{err:?}"),
+            err.to_string(),
+            err.sql_state().to_string(),
+            err.query_id().unwrap_or_default().to_string(),
+            format!("{:?}", ec.and_then(|ec| ec.kind.as_deref())),
+            format!("{:?}", ec.and_then(|ec| ec.sql_state.as_deref())),
+        ] {
+            assert!(!text.contains(TOKEN), "{status}: {text}");
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
@@ -1473,14 +1544,5 @@ async fn cloud_submission_retries_connect_errors_before_sending_bytes() {
         .await
         .err()
         .unwrap();
-    assert!(
-        matches!(
-            err,
-            Error::WithContext {
-                retry_times: Some(2),
-                ..
-            }
-        ),
-        "{err:?}"
-    );
+    assert_eq!(err.attempts(), 3, "{err:?}");
 }

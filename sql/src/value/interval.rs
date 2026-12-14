@@ -141,16 +141,14 @@ impl Interval {
         let mut found_any = false;
 
         if len == 0 {
-            return Err(Error::BadArgument("Empty string".to_string()));
+            return Err(Error::bad_argument("Empty string"));
         }
         match str[pos] {
             b'@' => {
                 pos += 1;
             }
             b'P' | b'p' => {
-                return Err(Error::BadArgument(
-                    "Posix intervals not supported yet".to_string(),
-                ));
+                return Err(Error::bad_argument("Posix intervals not supported yet"));
             }
             _ => {}
         }
@@ -189,7 +187,7 @@ impl Interval {
                         || str[pos + 1] != b'g' && str[pos + 1] != b'G'
                         || str[pos + 2] != b'o' && str[pos + 2] != b'O'
                     {
-                        return Err(Error::BadArgument("Invalid 'ago' specifier".to_string()));
+                        return Err(Error::bad_argument("Invalid 'ago' specifier"));
                     }
                     pos += 3;
                     while pos < len {
@@ -198,9 +196,7 @@ impl Interval {
                                 pos += 1;
                             }
                             _ => {
-                                return Err(Error::BadArgument(
-                                    "Trailing characters after 'ago'".to_string(),
-                                ));
+                                return Err(Error::bad_argument("Trailing characters after 'ago'"));
                             }
                         }
                     }
@@ -210,7 +206,7 @@ impl Interval {
                     return Ok(result);
                 }
                 _ => {
-                    return Err(Error::BadArgument(format!(
+                    return Err(Error::bad_argument(format!(
                         "Unexpected character at position {pos}"
                     )));
                 }
@@ -218,9 +214,7 @@ impl Interval {
         }
 
         if !found_any {
-            return Err(Error::BadArgument(
-                "No interval specifiers found".to_string(),
-            ));
+            return Err(Error::bad_argument("No interval specifiers found"));
         }
         Ok(result)
     }
@@ -235,7 +229,7 @@ fn parse_number(bytes: &[u8]) -> Result<(i64, i64, usize)> {
         number = number
             .checked_mul(10)
             .and_then(|n| n.checked_add((bytes[pos] - b'0') as i64))
-            .ok_or(Error::BadArgument("Number too large".to_string()))?;
+            .ok_or(Error::bad_argument("Number too large"))?;
         pos += 1;
     }
 
@@ -258,7 +252,7 @@ fn parse_number(bytes: &[u8]) -> Result<(i64, i64, usize)> {
             .checked_mul(60)
             .and_then(|n| n.checked_mul(60))
             .and_then(|n| n.checked_mul(MICROS_PER_SEC))
-            .ok_or(Error::BadArgument("Number too large".to_string()))?;
+            .ok_or(Error::bad_argument("Number too large"))?;
         let mut colon_count = 0;
 
         while colon_count < 2 && time_bytes.len() > time_pos {
@@ -266,10 +260,10 @@ fn parse_number(bytes: &[u8]) -> Result<(i64, i64, usize)> {
             let minute_micros = minute
                 .checked_mul(60)
                 .and_then(|n| n.checked_mul(MICROS_PER_SEC))
-                .ok_or(Error::BadArgument("Number too large".to_string()))?;
+                .ok_or(Error::bad_argument("Number too large"))?;
             total_micros = total_micros
                 .checked_add(minute_micros)
-                .ok_or(Error::BadArgument("Number too large".to_string()))?;
+                .ok_or(Error::bad_argument("Number too large"))?;
             time_pos += next_pos;
 
             if time_bytes.len() > time_pos && time_bytes[time_pos] == b':' {
@@ -284,17 +278,17 @@ fn parse_number(bytes: &[u8]) -> Result<(i64, i64, usize)> {
             let seconds_micros = seconds
                 .checked_mul(MICROS_PER_SEC)
                 .and_then(|n| n.checked_add(micros))
-                .ok_or(Error::BadArgument("Number too large".to_string()))?;
+                .ok_or(Error::bad_argument("Number too large"))?;
             total_micros = total_micros
                 .checked_add(seconds_micros)
-                .ok_or(Error::BadArgument("Number too large".to_string()))?;
+                .ok_or(Error::bad_argument("Number too large"))?;
             time_pos += next_pos;
         }
         return Ok((total_micros, 0, pos + time_pos));
     }
 
     if pos == 0 {
-        return Err(Error::BadArgument("Expected number".to_string()));
+        return Err(Error::bad_argument("Expected number"));
     }
 
     Ok((number, fraction, pos))
@@ -307,7 +301,7 @@ fn parse_time_part(bytes: &[u8]) -> Result<(i64, i64, usize)> {
         number = number
             .checked_mul(10)
             .and_then(|n| n.checked_add((bytes[pos] - b'0') as i64))
-            .ok_or(Error::BadArgument("Number too large".to_string()))?;
+            .ok_or(Error::bad_argument("Number too large"))?;
         pos += 1;
     }
     Ok((number, 0, pos))
@@ -322,7 +316,7 @@ fn parse_time_part_with_macros(bytes: &[u8]) -> Result<(i64, i64, usize)> {
         number = number
             .checked_mul(10)
             .and_then(|n| n.checked_add((bytes[pos] - b'0') as i64))
-            .ok_or(Error::BadArgument("Number too large".to_string()))?;
+            .ok_or(Error::bad_argument("Number too large"))?;
         pos += 1;
     }
 
@@ -391,7 +385,7 @@ fn try_get_date_part_specifier(specifier_str: &str) -> Result<DatePartSpecifier>
         "second" | "seconds" | "s" => Ok(DatePartSpecifier::Second),
         "minute" | "minutes" | "m" => Ok(DatePartSpecifier::Minute),
         "hour" | "hours" | "h" => Ok(DatePartSpecifier::Hour),
-        _ => Err(Error::BadArgument(format!(
+        _ => Err(Error::bad_argument(format!(
             "Invalid date part specifier: {specifier_str}"
         ))),
     }
@@ -418,11 +412,11 @@ fn apply_specifier(
         result.micros = result
             .micros
             .checked_add(number)
-            .ok_or(Error::BadArgument("Overflow".to_string()))?;
+            .ok_or(Error::bad_argument("Overflow"))?;
         result.micros = result
             .micros
             .checked_add(fraction)
-            .ok_or(Error::BadArgument("Overflow".to_string()))?;
+            .ok_or(Error::bad_argument("Overflow"))?;
         return Ok(());
     }
 
@@ -434,11 +428,11 @@ fn apply_specifier(
                 .checked_add(
                     number
                         .checked_mul(MONTHS_PER_MILLENNIUM as i64)
-                        .ok_or(Error::BadArgument("Overflow".to_string()))?
+                        .ok_or(Error::bad_argument("Overflow"))?
                         .try_into()
-                        .map_err(|_| Error::BadArgument("Overflow".to_string()))?,
+                        .map_err(|_| Error::bad_argument("Overflow"))?,
                 )
-                .ok_or(Error::BadArgument("Overflow".to_string()))?;
+                .ok_or(Error::bad_argument("Overflow"))?;
         }
         DatePartSpecifier::Century => {
             result.months = result
@@ -446,11 +440,11 @@ fn apply_specifier(
                 .checked_add(
                     number
                         .checked_mul(MONTHS_PER_CENTURY as i64)
-                        .ok_or(Error::BadArgument("Overflow".to_string()))?
+                        .ok_or(Error::bad_argument("Overflow"))?
                         .try_into()
-                        .map_err(|_| Error::BadArgument("Overflow".to_string()))?,
+                        .map_err(|_| Error::bad_argument("Overflow"))?,
                 )
-                .ok_or(Error::BadArgument("Overflow".to_string()))?;
+                .ok_or(Error::bad_argument("Overflow"))?;
         }
         DatePartSpecifier::Decade => {
             result.months = result
@@ -458,11 +452,11 @@ fn apply_specifier(
                 .checked_add(
                     number
                         .checked_mul(MONTHS_PER_DECADE as i64)
-                        .ok_or(Error::BadArgument("Overflow".to_string()))?
+                        .ok_or(Error::bad_argument("Overflow"))?
                         .try_into()
-                        .map_err(|_| Error::BadArgument("Overflow".to_string()))?,
+                        .map_err(|_| Error::bad_argument("Overflow"))?,
                 )
-                .ok_or(Error::BadArgument("Overflow".to_string()))?;
+                .ok_or(Error::bad_argument("Overflow"))?;
         }
         DatePartSpecifier::Year => {
             result.months = result
@@ -470,11 +464,11 @@ fn apply_specifier(
                 .checked_add(
                     number
                         .checked_mul(MONTHS_PER_YEAR as i64)
-                        .ok_or(Error::BadArgument("Overflow".to_string()))?
+                        .ok_or(Error::bad_argument("Overflow"))?
                         .try_into()
-                        .map_err(|_| Error::BadArgument("Overflow".to_string()))?,
+                        .map_err(|_| Error::bad_argument("Overflow"))?,
                 )
-                .ok_or(Error::BadArgument("Overflow".to_string()))?;
+                .ok_or(Error::bad_argument("Overflow"))?;
         }
         DatePartSpecifier::Quarter => {
             result.months = result
@@ -482,11 +476,11 @@ fn apply_specifier(
                 .checked_add(
                     number
                         .checked_mul(MONTHS_PER_QUARTER as i64)
-                        .ok_or(Error::BadArgument("Overflow".to_string()))?
+                        .ok_or(Error::bad_argument("Overflow"))?
                         .try_into()
-                        .map_err(|_| Error::BadArgument("Overflow".to_string()))?,
+                        .map_err(|_| Error::bad_argument("Overflow"))?,
                 )
-                .ok_or(Error::BadArgument("Overflow".to_string()))?;
+                .ok_or(Error::bad_argument("Overflow"))?;
         }
         DatePartSpecifier::Month => {
             result.months = result
@@ -494,9 +488,9 @@ fn apply_specifier(
                 .checked_add(
                     number
                         .try_into()
-                        .map_err(|_| Error::BadArgument("Overflow".to_string()))?,
+                        .map_err(|_| Error::bad_argument("Overflow"))?,
                 )
-                .ok_or(Error::BadArgument("Overflow".to_string()))?;
+                .ok_or(Error::bad_argument("Overflow"))?;
         }
         DatePartSpecifier::Day => {
             result.days = result
@@ -504,9 +498,9 @@ fn apply_specifier(
                 .checked_add(
                     number
                         .try_into()
-                        .map_err(|_| Error::BadArgument("Overflow".to_string()))?,
+                        .map_err(|_| Error::bad_argument("Overflow"))?,
                 )
-                .ok_or(Error::BadArgument("Overflow".to_string()))?;
+                .ok_or(Error::bad_argument("Overflow"))?;
         }
         DatePartSpecifier::Week => {
             result.days = result
@@ -514,17 +508,17 @@ fn apply_specifier(
                 .checked_add(
                     number
                         .checked_mul(DAYS_PER_WEEK as i64)
-                        .ok_or(Error::BadArgument("Overflow".to_string()))?
+                        .ok_or(Error::bad_argument("Overflow"))?
                         .try_into()
-                        .map_err(|_| Error::BadArgument("Overflow".to_string()))?,
+                        .map_err(|_| Error::bad_argument("Overflow"))?,
                 )
-                .ok_or(Error::BadArgument("Overflow".to_string()))?;
+                .ok_or(Error::bad_argument("Overflow"))?;
         }
         DatePartSpecifier::Microseconds => {
             result.micros = result
                 .micros
                 .checked_add(number)
-                .ok_or(Error::BadArgument("Overflow".to_string()))?;
+                .ok_or(Error::bad_argument("Overflow"))?;
         }
         DatePartSpecifier::Milliseconds => {
             result.micros = result
@@ -532,9 +526,9 @@ fn apply_specifier(
                 .checked_add(
                     number
                         .checked_mul(MICROS_PER_MSEC)
-                        .ok_or(Error::BadArgument("Overflow".to_string()))?,
+                        .ok_or(Error::bad_argument("Overflow"))?,
                 )
-                .ok_or(Error::BadArgument("Overflow".to_string()))?;
+                .ok_or(Error::bad_argument("Overflow"))?;
         }
         DatePartSpecifier::Second => {
             result.micros = result
@@ -542,9 +536,9 @@ fn apply_specifier(
                 .checked_add(
                     number
                         .checked_mul(MICROS_PER_SEC)
-                        .ok_or(Error::BadArgument("Overflow".to_string()))?,
+                        .ok_or(Error::bad_argument("Overflow"))?,
                 )
-                .ok_or(Error::BadArgument("Overflow".to_string()))?;
+                .ok_or(Error::bad_argument("Overflow"))?;
         }
         DatePartSpecifier::Minute => {
             result.micros = result
@@ -552,9 +546,9 @@ fn apply_specifier(
                 .checked_add(
                     number
                         .checked_mul(MICROS_PER_MINUTE)
-                        .ok_or(Error::BadArgument("Overflow".to_string()))?,
+                        .ok_or(Error::bad_argument("Overflow"))?,
                 )
-                .ok_or(Error::BadArgument("Overflow".to_string()))?;
+                .ok_or(Error::bad_argument("Overflow"))?;
         }
         DatePartSpecifier::Hour => {
             result.micros = result
@@ -562,9 +556,9 @@ fn apply_specifier(
                 .checked_add(
                     number
                         .checked_mul(MINROS_PER_HOUR)
-                        .ok_or(Error::BadArgument("Overflow".to_string()))?,
+                        .ok_or(Error::bad_argument("Overflow"))?,
                 )
-                .ok_or(Error::BadArgument("Overflow".to_string()))?;
+                .ok_or(Error::bad_argument("Overflow"))?;
         }
     }
     Ok(())

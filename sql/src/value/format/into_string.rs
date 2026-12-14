@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::_macro_internal::{Error, Value};
-use crate::error::ConvertError;
+use crate::error::FromValueError;
 use crate::value::base::{date_from_day_count, TIMESTAMP_FORMAT, TIMESTAMP_TIMEZONE_FORMAT};
 use crate::value::format::display::{display_decimal_128, display_decimal_256};
 use crate::value::NumberValue;
@@ -34,14 +34,15 @@ impl TryFrom<Value> for String {
             Value::Interval(s) => Ok(s),
             Value::Variant(s) => Ok(s),
             Value::Date(d) => {
-                let date = date_from_day_count(d)
-                    .ok_or_else(|| ConvertError::new("date", format!("invalid date value: {d}")))?;
+                let date = date_from_day_count(d).ok_or_else(|| {
+                    FromValueError::new("date", format!("invalid date value: {d}"))
+                })?;
                 Ok(date.format("%Y-%m-%d").to_string())
             }
             Value::Timestamp(dt) => Ok(dt.format(TIMESTAMP_FORMAT).to_string()),
             Value::TimestampTz(dt) => Ok(dt.format(TIMESTAMP_TIMEZONE_FORMAT).to_string()),
             Value::TimestampNtz(dt) => Ok(dt.format(TIMESTAMP_FORMAT).to_string()),
-            _ => Err(ConvertError::new("string", format!("{val:?}")).into()),
+            _ => Err(FromValueError::new("string", format!("{val:?}")).into()),
         }
     }
 }

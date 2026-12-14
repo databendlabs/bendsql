@@ -15,8 +15,8 @@
 use std::sync::Arc;
 
 use super::{Interval, NumberValue, Value};
-use crate::error::{ConvertError, Error};
-use crate::value::base::GeoValue;
+use crate::error::{DecodeError, Error};
+use crate::value::base::{date_from_day_count, GeoValue};
 use arrow_array::{
     Array as ArrowArray, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Decimal256Array,
     Decimal64Array, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array,
@@ -102,13 +102,13 @@ impl Value {
                     match array.data_type() {
                         ArrowDataType::Utf8 => match array.as_any().downcast_ref::<StringArray>() {
                             Some(array) => Ok(Value::Variant(array.value(seq).to_string())),
-                            None => Err(ConvertError::new("variant", format!("{array:?}")).into()),
+                            None => Err(DecodeError::new("variant", format!("{array:?}")).into()),
                         },
                         ArrowDataType::LargeUtf8 => {
                             match array.as_any().downcast_ref::<LargeStringArray>() {
                                 Some(array) => Ok(Value::Variant(array.value(seq).to_string())),
                                 None => {
-                                    Err(ConvertError::new("variant", format!("{array:?}")).into())
+                                    Err(DecodeError::new("variant", format!("{array:?}")).into())
                                 }
                             }
                         }
@@ -126,11 +126,11 @@ impl Value {
                                     }
                                 }
                                 None => {
-                                    Err(ConvertError::new("variant", format!("{array:?}")).into())
+                                    Err(DecodeError::new("variant", format!("{array:?}")).into())
                                 }
                             }
                         }
-                        _ => Err(ConvertError::new("variant", format!("{array:?}")).into()),
+                        _ => Err(DecodeError::new("variant", format!("{array:?}")).into()),
                     }
                 }
                 ARROW_EXT_TYPE_TIMESTAMP_TIMEZONE => {
@@ -143,15 +143,15 @@ impl Value {
                             let unix_ts = v as u64 as i64;
                             let offset = (v >> 64) as i32;
                             let offset = FixedOffset::east_opt(offset).ok_or_else(|| {
-                                Error::Protocol(format!("invalid offset: {offset}"))
+                                Error::protocol(format!("invalid offset: {offset}"))
                             })?;
                             let timestamp =
                                 DateTime::from_timestamp_micros(unix_ts).ok_or_else(|| {
-                                    Error::Protocol(format!("Invalid timestamp_micros {unix_ts}"))
+                                    Error::protocol(format!("Invalid timestamp_micros {unix_ts}"))
                                 })?;
                             Ok(Value::TimestampTz(timestamp.with_timezone(&offset)))
                         }
-                        None => Err(ConvertError::new("Interval", format!("{array:?}")).into()),
+                        None => Err(DecodeError::new("Interval", format!("{array:?}")).into()),
                     }
                 }
                 ARROW_EXT_TYPE_TIMESTAMP_NTZ => {
@@ -163,13 +163,11 @@ impl Value {
                         Some(array) => {
                             let ts = array.value(seq);
                             let dt = DateTime::from_timestamp_micros(ts).ok_or_else(|| {
-                                Error::Protocol(format!("Invalid timestamp_micros {ts}"))
+                                Error::protocol(format!("Invalid timestamp_micros {ts}"))
                             })?;
                             Ok(Value::TimestampNtz(dt.naive_utc()))
                         }
-                        None => {
-                            Err(ConvertError::new("timestamp_ntz", format!("{array:?}")).into())
-                        }
+                        None => Err(DecodeError::new("timestamp_ntz", format!("{array:?}")).into()),
                     }
                 }
                 ARROW_EXT_TYPE_INTERVAL => {
@@ -188,7 +186,7 @@ impl Value {
                                 .to_string(),
                             ))
                         }
-                        None => Err(ConvertError::new("Interval", format!("{array:?}")).into()),
+                        None => Err(DecodeError::new("Interval", format!("{array:?}")).into()),
                     }
                 }
                 ARROW_EXT_TYPE_BITMAP => {
@@ -198,12 +196,12 @@ impl Value {
                     match array.as_any().downcast_ref::<LargeBinaryArray>() {
                         Some(array) => {
                             let rb = roaring::RoaringTreemap::deserialize_from(array.value(seq))
-                                .map_err(|e| ConvertError::new("bitmap", e.to_string()))?;
+                                .map_err(|e| DecodeError::new("bitmap", e.to_string()))?;
                             let raw = rb.into_iter().collect::<Vec<_>>();
                             let s = itertools::join(raw.iter(), ",");
                             Ok(Value::Bitmap(s))
                         }
-                        None => Err(ConvertError::new("bitmap", format!("{array:?}")).into()),
+                        None => Err(DecodeError::new("bitmap", format!("{array:?}")).into()),
                     }
                 }
                 ARROW_EXT_TYPE_GEOMETRY => {
@@ -215,7 +213,7 @@ impl Value {
                             array.value(seq).to_vec(),
                             settings.geometry_output_format,
                         )?)),
-                        None => Err(ConvertError::new("geometry", format!("{array:?}")).into()),
+                        None => Err(DecodeError::new("geometry", format!("{array:?}")).into()),
                     }
                 }
                 ARROW_EXT_TYPE_GEOGRAPHY => {
@@ -227,7 +225,7 @@ impl Value {
                             array.value(seq).to_vec(),
                             settings.geometry_output_format,
                         )?)),
-                        None => Err(ConvertError::new("geography", format!("{array:?}")).into()),
+                        None => Err(DecodeError::new("geography", format!("{array:?}")).into()),
                     }
                 }
                 ARROW_EXT_TYPE_VECTOR => {
@@ -255,7 +253,7 @@ impl Value {
                                             }
                                             Ok(Value::Vector(values))
                                         }
-                                        None => Err(ConvertError::new(
+                                        None => Err(DecodeError::new(
                                             "vector float32",
                                             format!("{inner_array:?}"),
                                         )
@@ -263,18 +261,18 @@ impl Value {
                                     }
                                 }
                                 None => {
-                                    Err(ConvertError::new("vector", format!("{array:?}")).into())
+                                    Err(DecodeError::new("vector", format!("{array:?}")).into())
                                 }
                             }
                         }
-                        arrow_type => Err(ConvertError::new(
+                        arrow_type => Err(DecodeError::new(
                             "vector",
                             format!("Unsupported Arrow type: {arrow_type:?}"),
                         )
                         .into()),
                     }
                 }
-                _ => Err(ConvertError::new(
+                _ => Err(DecodeError::new(
                     "extension",
                     format!("Unsupported extension datatype for arrow field: {field:?}"),
                 )
@@ -289,47 +287,47 @@ impl Value {
             ArrowDataType::Null => Ok(Value::Null),
             ArrowDataType::Boolean => match array.as_any().downcast_ref::<BooleanArray>() {
                 Some(array) => Ok(Value::Boolean(array.value(seq))),
-                None => Err(ConvertError::new("bool", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("bool", format!("{array:?}")).into()),
             },
             ArrowDataType::Int8 => match array.as_any().downcast_ref::<Int8Array>() {
                 Some(array) => Ok(Value::Number(NumberValue::Int8(array.value(seq)))),
-                None => Err(ConvertError::new("int8", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("int8", format!("{array:?}")).into()),
             },
             ArrowDataType::Int16 => match array.as_any().downcast_ref::<Int16Array>() {
                 Some(array) => Ok(Value::Number(NumberValue::Int16(array.value(seq)))),
-                None => Err(ConvertError::new("int16", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("int16", format!("{array:?}")).into()),
             },
             ArrowDataType::Int32 => match array.as_any().downcast_ref::<Int32Array>() {
                 Some(array) => Ok(Value::Number(NumberValue::Int32(array.value(seq)))),
-                None => Err(ConvertError::new("int64", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("int64", format!("{array:?}")).into()),
             },
             ArrowDataType::Int64 => match array.as_any().downcast_ref::<Int64Array>() {
                 Some(array) => Ok(Value::Number(NumberValue::Int64(array.value(seq)))),
-                None => Err(ConvertError::new("int64", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("int64", format!("{array:?}")).into()),
             },
             ArrowDataType::UInt8 => match array.as_any().downcast_ref::<UInt8Array>() {
                 Some(array) => Ok(Value::Number(NumberValue::UInt8(array.value(seq)))),
-                None => Err(ConvertError::new("uint8", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("uint8", format!("{array:?}")).into()),
             },
             ArrowDataType::UInt16 => match array.as_any().downcast_ref::<UInt16Array>() {
                 Some(array) => Ok(Value::Number(NumberValue::UInt16(array.value(seq)))),
-                None => Err(ConvertError::new("uint16", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("uint16", format!("{array:?}")).into()),
             },
             ArrowDataType::UInt32 => match array.as_any().downcast_ref::<UInt32Array>() {
                 Some(array) => Ok(Value::Number(NumberValue::UInt32(array.value(seq)))),
-                None => Err(ConvertError::new("uint32", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("uint32", format!("{array:?}")).into()),
             },
             ArrowDataType::UInt64 => match array.as_any().downcast_ref::<UInt64Array>() {
                 Some(array) => Ok(Value::Number(NumberValue::UInt64(array.value(seq)))),
-                None => Err(ConvertError::new("uint64", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("uint64", format!("{array:?}")).into()),
             },
             ArrowDataType::Float32 => match array.as_any().downcast_ref::<Float32Array>() {
                 Some(array) => Ok(Value::Number(NumberValue::Float32(array.value(seq)))),
-                None => Err(ConvertError::new("float32", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("float32", format!("{array:?}")).into()),
             },
             ArrowDataType::Float64 => match array.as_any().downcast_ref::<Float64Array>() {
                 Some(array) => Ok(Value::Number(NumberValue::Float64(array.value(seq)))),
-                None => Err(ConvertError::new("float64", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("float64", format!("{array:?}")).into()),
             },
             ArrowDataType::Decimal64(p, s) => {
                 match array.as_any().downcast_ref::<Decimal64Array>() {
@@ -340,7 +338,7 @@ impl Value {
                             scale: *s as u8,
                         },
                     ))),
-                    None => Err(ConvertError::new("Decimal64", format!("{array:?}")).into()),
+                    None => Err(DecodeError::new("Decimal64", format!("{array:?}")).into()),
                 }
             }
             ArrowDataType::Decimal128(p, s) => {
@@ -352,7 +350,7 @@ impl Value {
                             scale: *s as u8,
                         },
                     ))),
-                    None => Err(ConvertError::new("Decimal128", format!("{array:?}")).into()),
+                    None => Err(DecodeError::new("Decimal128", format!("{array:?}")).into()),
                 }
             }
             ArrowDataType::Decimal256(p, s) => {
@@ -368,38 +366,38 @@ impl Value {
                             },
                         )))
                     }
-                    None => Err(ConvertError::new("Decimal256", format!("{array:?}")).into()),
+                    None => Err(DecodeError::new("Decimal256", format!("{array:?}")).into()),
                 }
             }
 
             ArrowDataType::Binary => match array.as_any().downcast_ref::<BinaryArray>() {
                 Some(array) => Ok(Value::Binary(array.value(seq).to_vec())),
-                None => Err(ConvertError::new("binary", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("binary", format!("{array:?}")).into()),
             },
             ArrowDataType::LargeBinary | ArrowDataType::FixedSizeBinary(_) => {
                 match array.as_any().downcast_ref::<LargeBinaryArray>() {
                     Some(array) => Ok(Value::Binary(array.value(seq).to_vec())),
-                    None => Err(ConvertError::new("large binary", format!("{array:?}")).into()),
+                    None => Err(DecodeError::new("large binary", format!("{array:?}")).into()),
                 }
             }
             ArrowDataType::Utf8 => match array.as_any().downcast_ref::<StringArray>() {
                 Some(array) => Ok(Value::String(array.value(seq).to_string())),
-                None => Err(ConvertError::new("string", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("string", format!("{array:?}")).into()),
             },
             ArrowDataType::LargeUtf8 => match array.as_any().downcast_ref::<LargeStringArray>() {
                 Some(array) => Ok(Value::String(array.value(seq).to_string())),
-                None => Err(ConvertError::new("large string", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("large string", format!("{array:?}")).into()),
             },
             ArrowDataType::Utf8View => match array.as_any().downcast_ref::<StringViewArray>() {
                 Some(array) => Ok(Value::String(array.value(seq).to_string())),
-                None => Err(ConvertError::new("string view", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("string view", format!("{array:?}")).into()),
             },
             // we only support timestamp in microsecond in databend
             ArrowDataType::Timestamp(unit, tz) => {
                 match array.as_any().downcast_ref::<TimestampMicrosecondArray>() {
                     Some(array) => {
                         if unit != &TimeUnit::Microsecond {
-                            return Err(ConvertError::new("timestamp", format!("{array:?}"))
+                            return Err(DecodeError::new("timestamp", format!("{array:?}"))
                                 .with_message(format!(
                                     "unsupported timestamp unit: {unit:?}, only support microsecond"
                                 ))
@@ -410,22 +408,31 @@ impl Value {
                             None => {
                                 let timestamp =
                                     DateTime::from_timestamp_micros(ts).ok_or_else(|| {
-                                        Error::Protocol(format!("Invalid timestamp_micros {ts}"))
+                                        Error::protocol(format!("Invalid timestamp_micros {ts}"))
                                     })?;
                                 let dt = timestamp.with_timezone(&settings.timezone);
                                 Ok(Value::Timestamp(dt))
                             }
-                            Some(tz) => Err(ConvertError::new("timestamp", format!("{array:?}"))
+                            Some(tz) => Err(DecodeError::new("timestamp", format!("{array:?}"))
                                 .with_message(format!("non-UTC timezone not supported: {tz:?}"))
                                 .into()),
                         }
                     }
-                    None => Err(ConvertError::new("timestamp", format!("{array:?}")).into()),
+                    None => Err(DecodeError::new("timestamp", format!("{array:?}")).into()),
                 }
             }
             ArrowDataType::Date32 => match array.as_any().downcast_ref::<Date32Array>() {
-                Some(array) => Ok(Value::Date(array.value(seq))),
-                None => Err(ConvertError::new("date", format!("{array:?}")).into()),
+                Some(array) => {
+                    let days = array.value(seq);
+                    // Accept only dates the value conversions can represent.
+                    match date_from_day_count(days) {
+                        Some(_) => Ok(Value::Date(days)),
+                        None => Err(DecodeError::new("date", days.to_string())
+                            .with_message("out of range".to_string())
+                            .into()),
+                    }
+                }
+                None => Err(DecodeError::new("date", format!("{array:?}")).into()),
             },
             ArrowDataType::List(f) => match array.as_any().downcast_ref::<ListArray>() {
                 Some(array) => {
@@ -437,7 +444,7 @@ impl Value {
                     }
                     Ok(Value::Array(values))
                 }
-                None => Err(ConvertError::new("list", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("list", format!("{array:?}")).into()),
             },
             ArrowDataType::LargeList(f) => match array.as_any().downcast_ref::<LargeListArray>() {
                 Some(array) => {
@@ -449,13 +456,13 @@ impl Value {
                     }
                     Ok(Value::Array(values))
                 }
-                None => Err(ConvertError::new("large list", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("large list", format!("{array:?}")).into()),
             },
             ArrowDataType::Map(f, _) => match array.as_any().downcast_ref::<MapArray>() {
                 Some(array) => {
                     if let ArrowDataType::Struct(fs) = f.data_type() {
                         if fs.len() < 2 {
-                            return Err(ConvertError::new(
+                            return Err(DecodeError::new(
                                 "map",
                                 format!("map struct must have at least two fields: {array:?}"),
                             )
@@ -480,13 +487,10 @@ impl Value {
                         }
                         Ok(Value::Map(values))
                     } else {
-                        Err(
-                            ConvertError::new("invalid map inner type", format!("{array:?}"))
-                                .into(),
-                        )
+                        Err(DecodeError::new("invalid map inner type", format!("{array:?}")).into())
                     }
                 }
-                None => Err(ConvertError::new("map", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("map", format!("{array:?}")).into()),
             },
             ArrowDataType::Struct(fs) => match array.as_any().downcast_ref::<StructArray>() {
                 Some(array) => {
@@ -497,9 +501,9 @@ impl Value {
                     }
                     Ok(Value::Tuple(values))
                 }
-                None => Err(ConvertError::new("struct", format!("{array:?}")).into()),
+                None => Err(DecodeError::new("struct", format!("{array:?}")).into()),
             },
-            _ => Err(ConvertError::new("unsupported data type", format!("{array:?}")).into()),
+            _ => Err(DecodeError::new("unsupported data type", format!("{array:?}")).into()),
         }
     }
 }
@@ -545,6 +549,19 @@ mod tests {
             Value::try_from((&field, &array, 1, &settings)).unwrap(),
             Value::Null
         );
+    }
+
+    #[test]
+    fn decode_date_rejects_days_out_of_range() {
+        let field = ArrowField::new("d", ArrowDataType::Date32, false);
+        let array: ArrayRef = Arc::new(Date32Array::from(vec![19_000, i32::MAX]));
+        let settings = ResultFormatSettings::default();
+
+        let value = Value::try_from((&field, &array, 0, &settings)).unwrap();
+        assert_eq!(value.to_string(), "2022-01-08");
+        // A decoded Date always converts; a bad day count is the server's.
+        let err = Value::try_from((&field, &array, 1, &settings)).unwrap_err();
+        assert_eq!(err.sql_state(), "08P01", "{err}");
     }
 
     #[test]

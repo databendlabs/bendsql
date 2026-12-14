@@ -45,7 +45,7 @@ impl RestAPIConnection {
     fn gen_temp_stage_location(&self) -> Result<String> {
         let now = chrono::Utc::now()
             .timestamp_nanos_opt()
-            .ok_or_else(|| Error::IO("Failed to get current timestamp".to_string()))?;
+            .ok_or_else(|| Error::io("Failed to get current timestamp"))?;
         Ok(format!("@~/client/load/{now}"))
     }
 
@@ -201,7 +201,8 @@ impl IConnection for RestAPIConnection {
         info!("query iter ext: {}", mask_secrets(sql));
         let pages = self.client.start_query(sql, true, None).await?;
         let (schema, rows) = RestAPIRows::from_pages(pages).await?;
-        Ok(RowStatsIterator::new(Arc::new(schema), Box::pin(rows)))
+        let query_id = rows.query_id.clone();
+        Ok(RowStatsIterator::new(Arc::new(schema), Box::pin(rows)).with_query_id(query_id))
     }
 
     async fn query_iter_with_params(
@@ -223,7 +224,8 @@ impl IConnection for RestAPIConnection {
         info!("query iter ext with params: {}", mask_secrets(sql));
         let pages = self.client.start_query(sql, true, params).await?;
         let (schema, rows) = RestAPIRows::from_pages(pages).await?;
-        Ok(RowStatsIterator::new(Arc::new(schema), Box::pin(rows)))
+        let query_id = rows.query_id.clone();
+        Ok(RowStatsIterator::new(Arc::new(schema), Box::pin(rows)).with_query_id(query_id))
     }
 
     async fn upload_to_stage(&self, stage: &str, data: Reader, size: u64) -> Result<()> {
@@ -254,7 +256,7 @@ impl IConnection for RestAPIConnection {
                     .load_data_with_options(sql, data, size, None, None)
                     .await;
             }
-            (false, true) => return Err(Error::BadArgument(
+            (false, true) => return Err(Error::bad_argument(
                 "Please upgrade your server to >= 1.2.781 to support insert from @_databend_load"
                     .to_string(),
             )),
@@ -304,9 +306,9 @@ impl IConnection for RestAPIConnection {
         let mut wtr = csv::WriterBuilder::new().from_writer(vec![]);
         for row in data {
             wtr.write_record(row)
-                .map_err(|e| Error::BadArgument(e.to_string()))?;
+                .map_err(|e| Error::bad_argument(e.to_string()))?;
         }
-        let bytes = wtr.into_inner().map_err(|e| Error::IO(e.to_string()))?;
+        let bytes = wtr.into_inner().map_err(|e| Error::io(e.to_string()))?;
         let size = bytes.len() as u64;
         let reader = Box::new(std::io::Cursor::new(bytes));
         let stats = if self.client.capability().streaming_load {
@@ -344,6 +346,7 @@ impl<'o> RestAPIConnection {
 
 pub struct RestAPIRows {
     pages: Pages,
+    query_id: Option<String>,
 
     schema: SchemaRef,
     settings: ResultFormatSettings,
@@ -356,6 +359,7 @@ impl RestAPIRows {
     async fn from_pages(pages: Pages) -> Result<(Schema, Self)> {
         let (pages, schema, settings) = pages.wait_for_schema(true).await?;
         let rows = Self {
+            query_id: pages.error_query_id(),
             pages,
             schema: Arc::new(schema.clone()),
             settings,
@@ -370,6 +374,21 @@ impl Stream for RestAPIRows {
     type Item = Result<RowWithStats>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.as_mut().poll_rows(cx) {
+            // Errors decoding the results belong to this query, too.
+            Poll::Ready(Some(Err(e))) => {
+                Poll::Ready(Some(Err(e.with_query_id(self.query_id.as_deref()))))
+            }
+            other => other,
+        }
+    }
+}
+
+impl RestAPIRows {
+    fn poll_rows(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<RowWithStats>>> {
         // With one row left, poll `pages` first so it can finalize before the last row.
         if self.data.len() > 1 {
             if let Some(data) = self.data.pop_front() {
@@ -415,5 +434,119 @@ impl Stream for RestAPIRows {
             }
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Answer every request with `body`, a finished query response.
+    async fn serve(body: String) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read the headers and the body they declare.
+                loop {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (port, server)
+    }
+
+    /// A connection to a server that answers every query with `data` in
+    /// two Int32 columns, as the query `server-id`.
+    async fn connect(data: serde_json::Value) -> (RestAPIConnection, tokio::task::JoinHandle<()>) {
+        let body = serde_json::json!({
+            "id": "server-id",
+            "schema": [{"name": "a", "type": "Int32"}, {"name": "b", "type": "Int32"}],
+            "data": data,
+            "state": "Succeeded",
+            "stats": {
+                "scan_progress": {"rows": 0, "bytes": 0},
+                "write_progress": {"rows": 0, "bytes": 0},
+                "result_progress": {"rows": 0, "bytes": 0},
+                "running_time_ms": 0.0
+            },
+            "next_uri": null
+        })
+        .to_string();
+        let (port, server) = serve(body).await;
+        let dsn = format!("databend://127.0.0.1:{port}/default?sslmode=disable&login=disable");
+        let conn = RestAPIConnection::try_create(&dsn, "test".to_string())
+            .await
+            .unwrap();
+        (conn, server)
+    }
+
+    #[tokio::test]
+    async fn result_shape_errors_name_their_query() {
+        let (conn, server) = connect(serde_json::json!([["1", "2"]])).await;
+        let rows = conn.query_iter("SELECT 1, 2").await.unwrap();
+        let err = rows.try_collect::<(i64,)>().await.unwrap_err();
+        assert_eq!(
+            (err.sql_state(), err.query_id()),
+            ("22000", Some("server-id"))
+        );
+        // A LIST row of another shape, before any download.
+        // A fresh parent of our own, and a child that does not exist yet.
+        let parent = (0..)
+            .map(|i| {
+                std::env::temp_dir().join(format!("bendsql-list-shape-{}-{i}", std::process::id()))
+            })
+            .find(|path| std::fs::create_dir(path).is_ok())
+            .unwrap();
+        let dir = parent.join("out");
+        let url = url::Url::from_directory_path(&dir).unwrap();
+        let result = conn.get_files("@~/x", url.as_str()).await;
+        let created = dir.exists();
+        std::fs::remove_dir_all(&parent).unwrap();
+        let err = result.err().unwrap();
+        assert_eq!(
+            (err.sql_state(), err.query_id()),
+            ("08P01", Some("server-id"))
+        );
+        assert!(!created);
+        let err = conn.version().await.unwrap_err();
+        assert_eq!(err.sql_state(), "08P01", "{err}");
+        assert_eq!(err.query_id(), Some("server-id"), "{err}");
+        for data in [serde_json::json!([]), serde_json::json!([["1", "2"]])] {
+            let (conn, server) = connect(data).await;
+            let err = conn
+                .get_presigned_url("UPLOAD", "@~/f")
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.sql_state(), "08P01", "{err}");
+            assert_eq!(err.query_id(), Some("server-id"), "{err}");
+            server.abort();
+        }
+        server.abort();
     }
 }
