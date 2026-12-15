@@ -22,7 +22,7 @@ use tokio_stream::{Stream, StreamExt};
 use crate::error::{conversion_cause, from_row_error, Error, FromValueError, Result};
 use crate::value::Value;
 use arrow::record_batch::RecordBatch;
-use databend_client::schema::SchemaRef;
+use databend_client::schema::{Schema, SchemaRef};
 use databend_client::ResultFormatSettings;
 
 #[derive(Clone, Debug)]
@@ -128,10 +128,6 @@ impl Row {
     pub fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
-
-    pub fn from_vec(schema: SchemaRef, values: Vec<Value>) -> Self {
-        Self { schema, values }
-    }
 }
 
 impl TryFrom<(SchemaRef, Vec<Option<String>>, &ResultFormatSettings)> for Row {
@@ -219,10 +215,8 @@ macro_rules! replace_expr {
     };
 }
 
-/// Convert the value at `index` of a row into `T`. Used by the tuple
-/// conversions and the derive macros.
-#[doc(hidden)]
-pub fn convert_column<T>(index: usize, value: Value) -> Result<T>
+/// Convert the value at `index` of a row into `T` for the tuple conversions.
+fn convert_column<T>(index: usize, value: Value) -> Result<T>
 where
     T: TryFrom<Value>,
     T::Error: std::fmt::Display + 'static,
@@ -239,8 +233,7 @@ where
 }
 
 /// Fail unless a row for `T` has exactly `expected` columns.
-#[doc(hidden)]
-pub fn check_column_count<T>(expected: usize, actual: usize) -> Result<()> {
+fn check_column_count<T>(expected: usize, actual: usize) -> Result<()> {
     if expected == actual {
         return Ok(());
     }
@@ -251,12 +244,39 @@ pub fn check_column_count<T>(expected: usize, actual: usize) -> Result<()> {
     )
 }
 
-/// The error for a column a row for `T` does not have.
+/// Decodes the next positional field for the `FromRow` derive. Names are
+/// included for diagnostics, not used to match the projection.
 #[doc(hidden)]
-pub fn missing_column<T>(index: usize) -> Error {
-    FromValueError::new(std::any::type_name::<T>(), "row".to_string())
-        .with_message(format!("missing column {index}"))
-        .into()
+pub fn decode_field<T>(
+    schema: &Schema,
+    values: &mut impl Iterator<Item = Value>,
+    index: usize,
+    expected: &str,
+) -> Result<T>
+where
+    T: TryFrom<Value>,
+    T::Error: std::fmt::Display + 'static,
+{
+    let position = index + 1;
+    let target = std::any::type_name::<T>();
+    let Some(value) = values.next() else {
+        return Err(FromValueError::new(target, format!("column {position}"))
+            .with_message(format!("missing column for `{expected}`"))
+            .into());
+    };
+    T::try_from(value).map_err(|error| {
+        let actual = schema.fields().get(index).map(|field| field.name.as_str());
+        let column = match actual {
+            Some(name) => format!("column {position} `{name}`"),
+            None => format!("column {position}"),
+        };
+        FromValueError::new(target, column)
+            .with_message(format!(
+                "expected column `{expected}`; {}",
+                conversion_cause(&error)
+            ))
+            .into()
+    })
 }
 
 // This macro implements TryFrom for tuple of types
@@ -455,7 +475,7 @@ mod tests {
     #[test]
     fn row_conversion_errors_are_driver_errors() {
         let row = || {
-            Row::from_vec(
+            Row::new(
                 SchemaRef::default(),
                 vec![
                     Value::Number(crate::value::NumberValue::Int64(1)),

@@ -16,7 +16,8 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 
 use databend_common_ast::ast::Statement;
-use databend_common_ast::parser::Dialect;
+use databend_common_ast::parser::token::TokenKind;
+use databend_common_ast::parser::{parse_sql, tokenize_sql, Dialect};
 use databend_driver_core::error::{Error, Result};
 
 pub trait Param: Debug {
@@ -162,10 +163,36 @@ impl Params {
 }
 
 pub(crate) fn parse_statement(sql: &str) -> Option<Statement> {
-    let tokens = databend_common_ast::parser::tokenize_sql(sql).ok()?;
-    let (statement, _) =
-        databend_common_ast::parser::parse_sql(&tokens, Dialect::PostgreSQL).ok()?;
-    Some(statement)
+    let tokens = tokenize_sql(sql).ok()?;
+    // databend-common-ast 0.2.5 splits `a``b` into adjacent backtick tokens.
+    // Only the statement kind and placeholder spans are used from this AST.
+    // Mask the doubled backticks for parsing without changing any byte offsets;
+    // the binder applies those spans to the original SQL, not the masked copy.
+    let mut masked = None;
+    for pair in tokens.windows(2) {
+        let (left, right) = (&pair[0], &pair[1]);
+        if left.span.end == right.span.start
+            && left.kind == TokenKind::LiteralString
+            && right.kind == TokenKind::LiteralString
+            && left.text().starts_with('`')
+            && right.text().starts_with('`')
+        {
+            let boundary = right.span.start as usize;
+            masked
+                .get_or_insert_with(|| sql.to_owned())
+                .replace_range(boundary - 1..boundary + 1, "__");
+        }
+    }
+    let masked_tokens;
+    let tokens = if let Some(masked) = &masked {
+        masked_tokens = tokenize_sql(masked).ok()?;
+        &masked_tokens
+    } else {
+        &tokens
+    };
+    parse_sql(tokens, Dialect::PostgreSQL)
+        .ok()
+        .map(|(stmt, _)| stmt)
 }
 
 // Implement Param for numeric types that fit in serde_json::Number
@@ -203,6 +230,25 @@ impl Param for u128 {
         }
     }
 }
+
+// Keep ordinary binds and ToRow inserts on the same temporal encoder.
+macro_rules! impl_temporal_param {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl Param for $ty {
+            fn as_json_value(&self) -> serde_json::Value {
+                crate::Value::from(self).to_json_value()
+            }
+        }
+    )+};
+}
+
+impl_temporal_param!(
+    chrono::NaiveDate,
+    chrono::NaiveDateTime,
+    chrono::DateTime<chrono::Utc>,
+    chrono::DateTime<chrono::FixedOffset>,
+    chrono::DateTime<chrono_tz::Tz>,
+);
 
 impl Param for bool {
     fn as_json_value(&self) -> serde_json::Value {
@@ -335,8 +381,37 @@ impl From<serde_json::Value> for Params {
 mod tests {
     use super::*;
     use databend_common_ast::ast::{Expr, Literal};
-    use databend_common_ast::parser::{parse_expr, tokenize_sql};
+    use databend_common_ast::parser::parse_expr;
     use serde_json::json;
+
+    #[test]
+    fn temporal_params_preserve_wall_clock_and_offsets() {
+        let dt = chrono::DateTime::parse_from_rfc3339("2025-01-01T12:00:00.123456+05:30").unwrap();
+        let local = dt.naive_local();
+        let params = Params::from((
+            local.date(),
+            local,
+            Some(dt),
+            dt.to_utc(),
+            dt.with_timezone(&chrono_tz::Asia::Shanghai),
+            None::<chrono::NaiveDateTime>,
+            "2025-01-01 12:00:00",
+        ));
+        assert_eq!(
+            params.to_json_value(),
+            json!([
+                "2025-01-01",
+                "2025-01-01 12:00:00.123456",
+                "2025-01-01 12:00:00.123456+05:30",
+                "2025-01-01 06:30:00.123456+00:00",
+                "2025-01-01 14:30:00.123456+08:00",
+                null,
+                "2025-01-01 12:00:00"
+            ])
+        );
+        assert_eq!(params.replace("SELECT ?, ?, ?, ?, ?, ?, ?"),
+            "SELECT '2025-01-01', '2025-01-01 12:00:00.123456', '2025-01-01 12:00:00.123456+05:30', '2025-01-01 06:30:00.123456+00:00', '2025-01-01 14:30:00.123456+08:00', NULL, '2025-01-01 12:00:00'");
+    }
 
     fn bound_expr(params: Params, query: &str) -> Expr {
         let sql = params.replace(query);

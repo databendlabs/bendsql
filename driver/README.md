@@ -120,19 +120,57 @@ let book_stats = conn.query("SELECT COUNT(*) FROM books").iter_ext().await?;
 
 ### ORM Support
 
-```rust
-use databend_driver::serde_bend;
+Derive `FromRow` to read a struct with `query_as`, and `ToRow`
+to write it with `insert`. Derive both for a struct you read and write.
+`Clone` is not required.
 
-#[derive(serde_bend, Debug)]
+Result columns are read by position, not by name. Column k is read into the
+k-th field that is not marked `skip_read` or `skip`, in declaration order.
+Skipped fields take no column and are initialized with `Default`. `?fields`
+expands to the columns of exactly those fields, in the same order, so
+`SELECT ?fields` always lines up with the struct. If you write the column list
+yourself or use `SELECT *`, keep it in field order: columns of compatible
+types that are out of order are read into the wrong fields without an error.
+A result with fewer columns than the struct reads is an error; extra trailing
+columns are ignored.
+
+Inserts write every field that is not marked `skip_write` or `skip`, in
+declaration order. For nullable fields such as `Option<String>`, `None` is
+written as SQL `NULL`. `insert.write()` rejects rows containing `NaN` or
+infinity before buffering them. Rows are written when `insert.end()` is
+awaited. The table name passed to `insert` may be qualified (`db.table`) or
+quoted, but must be a table name only; anything else is rejected. The driver
+uses the Databend PostgreSQL dialect for local validation. With `databend-common-ast`
+0.2.5, use double quotes for names containing a backtick (e.g. `` "has`tick" ``)
+if the server dialect supports them; doubled backticks are not yet recognized.
+
+`?fields` is expanded only where it appears as a placeholder, not inside
+string literals, quoted names or comments. Values bound to `query_as`
+and `insert` follow the `server_side_params` setting, like
+`query` and `exec`.
+
+Field options go in `#[row(...)]`:
+
+- `rename = "..."` sets the column name used by `?fields` and inserts. It does
+  not affect how results are read. Use the logical name without SQL quotes
+  (for example, `rename = "User ID"`); the driver quotes column names.
+- `skip_read` leaves the field out of reads and `?fields`.
+- `skip_write` leaves the field out of inserts.
+- `skip` does both.
+
+```rust
+use databend_driver::{params, FromRow, ToRow};
+
+#[derive(FromRow, ToRow, Debug)]
 struct Book {
     title: String,
     author: String,
-    #[serde_bend(rename = "publication_date")]
+    #[row(rename = "publication_date")]
     date: chrono::NaiveDate,
 }
 
-// Query as typed objects
-let cursor = conn.query_as::<Book>("SELECT * FROM books WHERE author = ?")
+// `?fields` expands to the columns Book reads, including publication_date.
+let cursor = conn.query_as::<Book>("SELECT ?fields FROM books WHERE author = ?")
     .bind(params!["Antoine de Saint-Exupéry"])
     .await?;
 
@@ -141,15 +179,38 @@ for book in books {
     println!("{:?}", book);
 }
 
-// Insert typed objects  
+// Insert typed objects
 let mut insert = conn.insert::<Book>("books").await?;
 insert.write(&Book {
     title: "New Book".to_string(),
-    author: "New Author".to_string(), 
+    author: "New Author".to_string(),
     date: chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
 }).await?;
 let inserted = insert.end().await?;
 ```
+
+A struct that only derives `FromRow` cannot be inserted, and its field types
+only need the read conversion from `Value` (or `Default` for skipped fields).
+A struct that only derives `ToRow` needs only the write conversion.
+
+```rust
+use databend_driver::FromRow;
+
+#[derive(FromRow)]
+struct BookView {
+    title: String,
+    #[row(rename = "publication_date")]
+    date: chrono::NaiveDate,
+    note: Option<String>,
+}
+```
+
+The derives only implement the `FromRow` and `ToRow` traits and add no
+methods to your struct, so it can define methods with the same names. To call
+`query_field_names`, `insert_field_names` or `to_values` yourself, import the
+traits with `use databend_driver::{FromRow, ToRow};`. To implement the traits by
+hand, implement `FromRow::from_row` and `FromRow::query_field_names`, or
+`ToRow::insert_field_names` and `ToRow::to_values`.
 
 ## Type Mapping
 
@@ -168,8 +229,9 @@ let inserted = insert.end().await?;
 | `DOUBLE`    | `f64`                   |
 | `DECIMAL`   | `String`                |
 | `DATE`      | `chrono::NaiveDate`     |
-| `TIMESTAMP` | `chrono::NaiveDateTime`, `chrono::DateTime<chrono_tz::Tz>` |
-| `TIMESTAMP_TZ` | `chrono::DateTime<chrono::FixedOffset>` |
+| `TIMESTAMP` | `chrono::NaiveDateTime`, `chrono::DateTime<chrono_tz::Tz>`, `chrono::DateTime<chrono::Utc>` |
+| `TIMESTAMP_TZ` | `chrono::DateTime<chrono::FixedOffset>`, `chrono::DateTime<chrono::Utc>` |
+| `TIMESTAMP_NTZ` | `chrono::NaiveDateTime` |
 | `VARCHAR`   | `String`                |
 | `BINARY`    | `Vec<u8>`               |
 
@@ -178,9 +240,19 @@ let inserted = insert.end().await?;
 `Value::Timestamp` stores a `chrono::DateTime<chrono_tz::Tz>` in the session
 timezone, and `Value::TimestampTz` stores a `chrono::DateTime<chrono::FixedOffset>`
 with the offset returned by the server. Converting `TIMESTAMP` to
-`chrono::NaiveDateTime` returns the **UTC** datetime, not the local wall-clock
-time. Converting a `NaiveDateTime` into `Value` interprets it as UTC. Row
-conversion supports `DateTime<Tz>` and `DateTime<FixedOffset>` directly.
+`chrono::NaiveDateTime` returns the session's wall-clock time (`dt.naive_local()`),
+not the client machine's local time. For example, `04:00 UTC` reads as `12:00`
+in `Asia/Shanghai`. To get the previous UTC fields, read `DateTime<Utc>` and
+call `.naive_utc()`. Both `TIMESTAMP` and `TIMESTAMP_TZ` support `DateTime<Utc>`.
+
+For both `.bind()` and `ToRow`, `NaiveDate` binds as a date, `NaiveDateTime`
+as wall-clock text without an offset (`Value::TimestampNtz`), and `DateTime`
+with `Utc`, `chrono_tz::Tz` or `FixedOffset` as text with the numeric offset.
+The server casts this text to the destination type. Use `TIMESTAMP_NTZ` to
+round-trip a wall clock independently of the session timezone. For `TIMESTAMP`,
+a naive input is interpreted in the session timezone. Bind an aware value to
+identify an instant unambiguously during daylight saving time transitions.
+Strings are passed through unchanged.
 
 Both HTTP and Arrow decoding preserve microseconds at the SQL timestamp bounds,
 including `9999-12-31 23:59:59.999999` UTC. A valid UTC instant may display in

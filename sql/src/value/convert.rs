@@ -74,9 +74,20 @@ impl TryFrom<Value> for NaiveDateTime {
     type Error = Error;
     fn try_from(val: Value) -> Result<Self> {
         match val {
-            Value::Timestamp(dt) => Ok(dt.naive_utc()),
+            Value::Timestamp(dt) => Ok(dt.naive_local()),
             Value::TimestampNtz(dt) => Ok(dt),
             _ => Err(FromValueError::new("NaiveDateTime", format!("{val}")).into()),
+        }
+    }
+}
+
+impl TryFrom<Value> for DateTime<chrono::Utc> {
+    type Error = Error;
+    fn try_from(val: Value) -> Result<Self> {
+        match val {
+            Value::Timestamp(dt) => Ok(dt.to_utc()),
+            Value::TimestampTz(dt) => Ok(dt.to_utc()),
+            _ => Err(FromValueError::new("DateTime<Utc>", format!("{val}")).into()),
         }
     }
 }
@@ -243,8 +254,9 @@ impl_tuple_from_value!(
     T22
 );
 
-// This macro implements TryFrom to Option for Nullable column
-macro_rules! impl_try_from_to_option {
+// Nullable column conversions. Keep these concrete: a recursive blanket
+// `From<&Option<T>>` can overflow trait resolution at `Value::from` call sites.
+macro_rules! impl_nullable_conversions {
     ($($t:ty),*) => {
         $(
             impl TryFrom<Value> for Option<$t> {
@@ -257,27 +269,40 @@ macro_rules! impl_try_from_to_option {
                             Ok(Some(inner))
                         },
                     }
+                }
+            }
 
+            impl From<&Option<$t>> for Value {
+                fn from(value: &Option<$t>) -> Self {
+                    match value {
+                        Some(value) => value.into(),
+                        None => Value::Null,
+                    }
                 }
             }
         )*
     };
 }
 
-impl_try_from_to_option!(String);
-impl_try_from_to_option!(bool);
-impl_try_from_to_option!(u8);
-impl_try_from_to_option!(u16);
-impl_try_from_to_option!(u32);
-impl_try_from_to_option!(u64);
-impl_try_from_to_option!(i8);
-impl_try_from_to_option!(i16);
-impl_try_from_to_option!(i32);
-impl_try_from_to_option!(i64);
-impl_try_from_to_option!(f32);
-impl_try_from_to_option!(f64);
-impl_try_from_to_option!(NaiveDateTime);
-impl_try_from_to_option!(NaiveDate);
+impl_nullable_conversions!(
+    String,
+    bool,
+    u8,
+    u16,
+    u32,
+    u64,
+    i8,
+    i16,
+    i32,
+    i64,
+    f32,
+    f64,
+    NaiveDateTime,
+    NaiveDate,
+    DateTime<Tz>,
+    DateTime<chrono::Utc>,
+    DateTime<FixedOffset>
+);
 
 impl From<&String> for Value {
     fn from(s: &String) -> Self {
@@ -439,13 +464,31 @@ impl From<&NaiveDate> for Value {
 
 impl From<NaiveDateTime> for Value {
     fn from(naive_dt: NaiveDateTime) -> Self {
-        Value::Timestamp(naive_dt.and_utc().with_timezone(&Tz::UTC))
+        Value::TimestampNtz(naive_dt)
     }
 }
 
 impl From<&NaiveDateTime> for Value {
     fn from(naive_dt: &NaiveDateTime) -> Self {
-        Value::Timestamp(naive_dt.and_utc().with_timezone(&Tz::UTC))
+        (*naive_dt).into()
+    }
+}
+
+impl From<&DateTime<Tz>> for Value {
+    fn from(dt: &DateTime<Tz>) -> Self {
+        Value::Timestamp(*dt)
+    }
+}
+
+impl From<&DateTime<FixedOffset>> for Value {
+    fn from(dt: &DateTime<FixedOffset>) -> Self {
+        Value::TimestampTz(*dt)
+    }
+}
+
+impl From<&DateTime<chrono::Utc>> for Value {
+    fn from(dt: &DateTime<chrono::Utc>) -> Self {
+        Value::Timestamp(dt.with_timezone(&Tz::UTC))
     }
 }
 

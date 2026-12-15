@@ -85,6 +85,15 @@ Then("Select string {string} should be equal to {string}", async function (input
 
 Then("Select params binding", async function () {
   {
+    const date = new Date("2025-01-01T12:00:00.123+05:30");
+    const expected = "2025-01-01 06:30:00.123000+00:00";
+    assert.equal(this.conn.formatSql("SELECT :ts", { ts: date }), `SELECT '${expected}'`);
+    assert.throws(() => this.conn.formatSql("SELECT ?", [new Date(NaN)]), /Invalid Date/);
+    const row = await this.conn.queryRow("SELECT ?, to_timestamp(?)", [date, date]);
+    assert.deepEqual(row.values(), [expected, date]);
+  }
+
+  {
     const row = await this.conn.queryRow("SELECT $1, $2, $3, $4", (params = [3, false, 4, "55"]));
     assert.deepEqual(row.values(), [3, false, 4, "55"]);
   }

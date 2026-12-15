@@ -36,10 +36,10 @@ use crate::VERSION;
 use anyhow::anyhow;
 use anyhow::Result;
 use async_recursion::async_recursion;
-use chrono::NaiveDateTime;
+use chrono::{DateTime, Utc};
 use clap::ValueEnum;
 use databend_common_ast::parser::all_reserved_keywords;
-use databend_driver::{Client, Connection, ConnectionInfo, LoadMethod, ServerStats, TryFromRow};
+use databend_driver::{Client, Connection, ConnectionInfo, FromRow, LoadMethod, ServerStats};
 use once_cell::sync::Lazy;
 use rustyline::config::Builder;
 use rustyline::error::ReadlineError;
@@ -390,13 +390,13 @@ impl Session {
             println!("Server version: {version}");
         }
 
-        #[derive(TryFromRow)]
+        #[derive(FromRow)]
         struct LicenseInfo {
             license_issuer: String,
             license_type: String,
             organization: String,
-            issued_at: NaiveDateTime,
-            expire_at: NaiveDateTime,
+            issued_at: DateTime<Utc>,
+            expire_at: DateTime<Utc>,
             available_time_until_expiry: String,
             features: String,
         }
@@ -408,15 +408,18 @@ impl Session {
                 let linfo: LicenseInfo = row
                     .try_into()
                     .map_err(|e| anyhow!("parse license info failed: {e}"))?;
-                if chrono::Utc::now().naive_utc() > linfo.expire_at {
-                    eprintln!("-> WARN: License expired at {}", linfo.expire_at);
+                if Utc::now() > linfo.expire_at {
+                    eprintln!(
+                        "-> WARN: License expired at {}",
+                        linfo.expire_at.naive_utc()
+                    );
                 } else {
                     println!(
                         "License({}) issued by [{}] for [{}]",
                         linfo.license_type, linfo.license_issuer, linfo.organization,
                     );
-                    println!("  Issued at: {}", linfo.issued_at);
-                    println!("  Expire at: {}", linfo.expire_at);
+                    println!("  Issued at: {}", linfo.issued_at.naive_utc());
+                    println!("  Expire at: {}", linfo.expire_at.naive_utc());
                     println!("  Features: {}", linfo.features);
                     println!(
                         "  Available time until expiry: {}",

@@ -116,8 +116,8 @@ async fn select_iter_tuple() {
 async fn select_iter_struct() {
     let (conn, table) = prepare_data("select_iter_struct").await;
 
-    use databend_driver::TryFromRow;
-    #[derive(TryFromRow)]
+    use databend_driver::FromRow;
+    #[derive(FromRow)]
     struct RowResult {
         i64: i64,
         u64: u64,

@@ -37,7 +37,7 @@ export declare class Connection {
   info(): Promise<ConnectionInfo>
   /** Get the databend version. */
   version(): Promise<string>
-  formatSql(sql: string, params?: any | undefined | null): string
+  formatSql(sql: string, params?: any): string
   /** Get the last executed query ID */
   lastQueryId(): string | null
   /**
@@ -48,15 +48,15 @@ export declare class Connection {
    */
   killQuery(queryId: string): Promise<void>
   /** Execute a SQL query, return the number of affected rows. */
-  exec(sql: string, params?: any | undefined | null): Promise<number>
+  exec(sql: string, params?: any): Promise<number>
   /** Execute a SQL query, and only return the first row. */
-  queryRow(sql: string, params?: any | undefined | null): Promise<Row | null>
+  queryRow(sql: string, params?: any): Promise<Row | null>
   /** Execute a SQL query and fetch all data into the result */
-  queryAll(sql: string, params?: any | undefined | null): Promise<Array<Row>>
+  queryAll(sql: string, params?: any): Promise<Array<Row>>
   /** Execute a SQL query, and return all rows. */
-  queryIter(sql: string, params?: any | undefined | null): Promise<RowIterator>
+  queryIter(sql: string, params?: any): Promise<RowIterator>
   /** Execute a SQL query, and return all rows with schema and stats. */
-  queryIterExt(sql: string, params?: any | undefined | null): Promise<RowIteratorExt>
+  queryIterExt(sql: string, params?: any): Promise<RowIteratorExt>
   /**
    * Load data with stage attachment.
    * The SQL can be `INSERT INTO tbl VALUES` or `REPLACE INTO tbl VALUES`.

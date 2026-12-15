@@ -109,6 +109,21 @@ def _(context):
     row = context.conn.query_row("SELECT ?", 4)
     assert row.values() == (4,), f"output: {row.values()}"
 
+    if DRIVER_VERSION >= (0, 35, 0):
+        local = datetime(2025, 1, 1, 12, 0, 0, 123456)
+        aware = local.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        expected = (
+            "2025-01-01",
+            "2025-01-01 12:00:00.123456",
+            "2025-01-01 12:00:00.123456+05:30",
+        )
+        row = context.conn.query_row("SELECT ?, ?, ?", [local.date(), local, aware])
+        assert row.values() == expected, row.values()
+        assert (
+            context.conn.format_sql("SELECT :ts", {"ts": aware})
+            == f"SELECT '{expected[2]}'"
+        )
+
     # Test with positional parameters again
     row = context.conn.query_row("SELECT ?, ?, ?, ?", (3, False, 4, "55"))
     assert row.values() == (3, False, 4, "55"), f"output: {row.values()}"

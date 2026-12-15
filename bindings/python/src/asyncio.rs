@@ -99,7 +99,7 @@ impl AsyncDatabendConnection {
         params: Option<Bound<PyAny>>,
     ) -> PyResult<String> {
         let this = self.0.clone();
-        let params = to_sql_params(params);
+        let params = to_sql_params(params)?;
         Ok(this.format_sql(&sql, params))
     }
 
@@ -111,7 +111,7 @@ impl AsyncDatabendConnection {
         params: Option<Bound<'p, PyAny>>,
     ) -> PyResult<Bound<'p, PyAny>> {
         let this = self.0.clone();
-        let params = to_sql_params(params);
+        let params = to_sql_params(params)?;
         future_into_py(py, async move {
             let res = if params.is_empty() {
                 this.exec(&sql).await.map_err(DriverError::new)?
@@ -133,7 +133,7 @@ impl AsyncDatabendConnection {
         params: Option<Bound<'p, PyAny>>,
     ) -> PyResult<Bound<'p, PyAny>> {
         let this = self.0.clone();
-        let params = to_sql_params(params);
+        let params = to_sql_params(params)?;
         future_into_py(py, async move {
             let row = if params.is_empty() {
                 this.query_row(&sql).await.map_err(DriverError::new)?
@@ -156,7 +156,7 @@ impl AsyncDatabendConnection {
         params: Option<Bound<'p, PyAny>>,
     ) -> PyResult<Bound<'p, PyAny>> {
         let this = self.0.clone();
-        let params = to_sql_params(params);
+        let params = to_sql_params(params)?;
         future_into_py(py, async move {
             let rows: Vec<Row> = {
                 let core_rows = if params.is_empty() {
@@ -182,7 +182,7 @@ impl AsyncDatabendConnection {
         params: Option<Bound<'p, PyAny>>,
     ) -> PyResult<Bound<'p, PyAny>> {
         let this = self.0.clone();
-        let params = to_sql_params(params);
+        let params = to_sql_params(params)?;
 
         future_into_py(py, async move {
             let streamer = if params.is_empty() {

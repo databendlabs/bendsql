@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- `Row::from_vec(schema, values)` has been removed. Use `Row::new(schema, values)`
+  with the same arguments; construction behavior is unchanged.
+
+### Date and timestamp parameters
+
+- Rust binds and typed inserts now accept chrono dates and datetimes. Converting
+  a `NaiveDateTime` to `Value` now produces `TimestampNtz` instead of assuming UTC.
+  Aware timestamp parameters include the numeric offset.
+- **Breaking (Rust):** reading `TIMESTAMP` as `NaiveDateTime` now returns the
+  session's wall-clock time instead of UTC. For the old behavior, read
+  `DateTime<Utc>` and call `.naive_utc()`. Both `TIMESTAMP` and `TIMESTAMP_TZ`
+  now support `DateTime<Utc>`. `TIMESTAMP_NTZ` remains timezone-independent.
+- Python accepts `date` and `datetime` parameters; Node.js accepts `Date` as a UTC
+  instant. Existing string parameters are unchanged.
+
+### Rust typed rows
+
+- Replace `#[derive(TryFromRow)]` with `#[derive(FromRow)]`. `TryFrom<Row>` and
+  `RowIterator::try_collect` still work. Unlike the old derive, `FromRow`
+  ignores trailing columns; use `SELECT ?fields` or list the columns in field
+  declaration order. Result aliases do not affect decoding.
+- Replace `#[derive(serde_bend)]` and `RowORM` with `FromRow` for reads and
+  `ToRow` for inserts. Derive both when needed; `Clone` is no longer required.
+  Change `#[serde_bend(rename = "...")]` to `#[row(rename = "...")]`,
+  `skip_deserializing` to `skip_read`, and `skip_serializing` to `skip_write`.
+  A skipped read field uses `Default` without consuming a column. Nullable
+  writes now accept `Option` for strings, booleans, numbers, dates and timestamps.
+- Replace `conn.query(sql).cursor_as::<T>()` with `conn.query_as::<T>(sql)` and
+  `QueryCursor::next()` with `fetch()`. Replace `RowORM::field_names()` with
+  `FromRow::query_field_names()` or `ToRow::insert_field_names()`, as appropriate.
+  Typed queries now follow the connection's `server_side_params` setting.
+
 ### Flight SQL removed
 
 - BendSQL, the Rust driver and the Python and Node.js bindings now connect only
@@ -108,8 +140,8 @@ looks like a broken server response.
   `FromValueError` (`22000`): the value is fine, the requested type does not
   match. `databend_driver_core::error::ConvertError` is renamed
   `FromValueError`.
-- `TryFrom<Row>` for tuples, `#[derive(TryFromRow)]` and `#[derive(serde_bend)]`,
-  and `TryFrom<Value>` for tuples, now fail with `databend_driver::Error`
+- Tuple conversions with `TryFrom<Row>` or `TryFrom<Value>`, and row conversions
+  with `#[derive(FromRow)]`, now fail with `databend_driver::Error`
   (`FromValueError`, `22000`) instead of `String`, so `row.try_into()?` works in
   functions returning the driver's `Result`. The message names the column and
   keeps the cause, for example `cannot convert column 1 (String) to i64:

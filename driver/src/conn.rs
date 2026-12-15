@@ -204,7 +204,7 @@ pub trait IConnection: Send + Sync {
                 ..Default::default()
             };
             results.push(Ok(RowWithStats::Stats(ss)));
-            results.push(Ok(RowWithStats::Row(Row::from_vec(
+            results.push(Ok(RowWithStats::Row(Row::new(
                 schema.clone(),
                 vec![
                     Value::String(fname),
@@ -267,7 +267,7 @@ pub trait IConnection: Send + Sync {
                 ..Default::default()
             };
             results.push(Ok(RowWithStats::Stats(ss)));
-            results.push(Ok(RowWithStats::Row(Row::from_vec(
+            results.push(Ok(RowWithStats::Row(Row::new(
                 schema.clone(),
                 vec![
                     Value::String(local_file.to_string_lossy().to_string()),
