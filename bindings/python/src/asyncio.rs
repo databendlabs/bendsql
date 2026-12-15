@@ -136,7 +136,7 @@ impl AsyncDatabendConnection {
         let params = to_sql_params(params)?;
         future_into_py(py, async move {
             let row = if params.is_empty() {
-                this.query_row(&sql).await.map_err(DriverError::new)?
+                this.query(&sql).one().await.map_err(DriverError::new)?
             } else {
                 this.query(&sql)
                     .bind(params)
@@ -160,7 +160,7 @@ impl AsyncDatabendConnection {
         future_into_py(py, async move {
             let rows: Vec<Row> = {
                 let core_rows = if params.is_empty() {
-                    this.query_all(&sql).await.map_err(DriverError::new)?
+                    this.query(&sql).all().await.map_err(DriverError::new)?
                 } else {
                     this.query(&sql)
                         .bind(params)
@@ -186,7 +186,7 @@ impl AsyncDatabendConnection {
 
         future_into_py(py, async move {
             let streamer = if params.is_empty() {
-                this.query_iter(&sql).await.map_err(DriverError::new)?
+                this.query(&sql).iter().await.map_err(DriverError::new)?
             } else {
                 this.query(&sql)
                     .bind(params)

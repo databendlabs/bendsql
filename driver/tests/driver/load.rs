@@ -99,7 +99,7 @@ async fn prepare_data_with_file(
 async fn check_result(table: &str, client: &Client) {
     let conn = client.get_conn().await.unwrap();
     let sql = format!("SELECT * FROM `{table}`");
-    let rows = conn.query_iter(&sql).await.unwrap();
+    let rows = conn.query(&sql).iter().await.unwrap();
     let result: Vec<(String, String, String, NaiveDateTime)> =
         rows.map(|r| r.unwrap().try_into().unwrap()).collect().await;
 

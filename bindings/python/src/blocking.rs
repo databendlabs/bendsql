@@ -114,7 +114,7 @@ impl BlockingDatabendConnection {
         let params = to_sql_params(params)?;
         let ret = wait_for_future(py, async move {
             if params.is_empty() {
-                this.query_row(&sql).await.map_err(DriverError::new)
+                this.query(&sql).one().await.map_err(DriverError::new)
             } else {
                 this.query(&sql)
                     .bind(params)
@@ -137,7 +137,7 @@ impl BlockingDatabendConnection {
         let params = to_sql_params(params)?;
         let rows = wait_for_future(py, async move {
             if params.is_empty() {
-                this.query_all(&sql).await.map_err(DriverError::new)
+                this.query(&sql).all().await.map_err(DriverError::new)
             } else {
                 this.query(&sql)
                     .bind(params)
@@ -160,7 +160,7 @@ impl BlockingDatabendConnection {
         let params = to_sql_params(params)?;
         let it = wait_for_future(py, async {
             if params.is_empty() {
-                this.query_iter(&sql).await.map_err(DriverError::new)
+                this.query(&sql).iter().await.map_err(DriverError::new)
             } else {
                 this.query(&sql)
                     .bind(params)

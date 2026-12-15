@@ -168,22 +168,6 @@ impl Connection {
         ExecBuilder::new(self, sql)
     }
 
-    pub async fn query_iter(&self, sql: &str) -> Result<RowIterator> {
-        QueryBuilder::new(self, sql).iter().await
-    }
-
-    pub async fn query_iter_ext(&self, sql: &str) -> Result<RowStatsIterator> {
-        QueryBuilder::new(self, sql).iter_ext().await
-    }
-
-    pub async fn query_row(&self, sql: &str) -> Result<Option<Row>> {
-        QueryBuilder::new(self, sql).one().await
-    }
-
-    pub async fn query_all(&self, sql: &str) -> Result<Vec<Row>> {
-        QueryBuilder::new(self, sql).all().await
-    }
-
     /// Get presigned url for a given operation and stage location.
     /// The operation can be "UPLOAD" or "DOWNLOAD".
     pub async fn get_presigned_url(

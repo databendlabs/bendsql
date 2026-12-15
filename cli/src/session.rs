@@ -314,7 +314,7 @@ impl Session {
         let Some(db) = &self.keywords else {
             return;
         };
-        let mut rows = match self.conn.query_iter(PROMPT_SQL).await {
+        let mut rows = match self.conn.query(PROMPT_SQL).iter().await {
             Ok(rows) => rows,
             Err(_) => {
                 eprintln!("WARN: loading autocomplete keywords failed; SQL remains available.");
@@ -402,7 +402,7 @@ impl Session {
         }
 
         // license info
-        match self.conn.query_iter("call admin$license_info()").await {
+        match self.conn.query("call admin$license_info()").iter().await {
             Ok(mut rows) => {
                 let row = rows.next().await.unwrap()?;
                 let linfo: LicenseInfo = row
@@ -987,10 +987,10 @@ impl Session {
                             _ = wait_for_interrupt(self.interrupted.clone()) => {
                                 return Err(anyhow!("{INTERRUPTED_MESSAGE} during query submission: server execution may continue; its state may be unknown"));
                             }
-                            data = self.conn.query_iter_ext(query) => data?,
+                            data = self.conn.query(query).iter_ext() => data?,
                         }
                     }
-                    _ => self.conn.query_iter_ext(query).await?,
+                    _ => self.conn.query(query).iter_ext().await?,
                 };
 
                 let mut displayer = FormatDisplay::new(
