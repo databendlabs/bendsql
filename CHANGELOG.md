@@ -5,6 +5,18 @@
 - `Row::from_vec(schema, values)` has been removed. Use `Row::new(schema, values)`
   with the same arguments; construction behavior is unchanged.
 
+### Date and timestamp parameters
+
+- Rust binds and typed inserts now accept chrono dates and datetimes. Converting
+  a `NaiveDateTime` to `Value` now produces `TimestampNtz` instead of assuming UTC.
+  Aware timestamp parameters include the numeric offset.
+- **Breaking (Rust):** reading `TIMESTAMP` as `NaiveDateTime` now returns the
+  session's wall-clock time instead of UTC. For the old behavior, read
+  `DateTime<Utc>` and call `.naive_utc()`. Both `TIMESTAMP` and `TIMESTAMP_TZ`
+  now support `DateTime<Utc>`. `TIMESTAMP_NTZ` remains timezone-independent.
+- Python accepts `date` and `datetime` parameters; Node.js accepts `Date` as a UTC
+  instant. Existing string parameters are unchanged.
+
 ### Rust typed rows
 
 - Replace `#[derive(TryFromRow)]` with `#[derive(FromRow)]`. `TryFrom<Row>` and

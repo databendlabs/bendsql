@@ -74,9 +74,20 @@ impl TryFrom<Value> for NaiveDateTime {
     type Error = Error;
     fn try_from(val: Value) -> Result<Self> {
         match val {
-            Value::Timestamp(dt) => Ok(dt.naive_utc()),
+            Value::Timestamp(dt) => Ok(dt.naive_local()),
             Value::TimestampNtz(dt) => Ok(dt),
             _ => Err(FromValueError::new("NaiveDateTime", format!("{val}")).into()),
+        }
+    }
+}
+
+impl TryFrom<Value> for DateTime<chrono::Utc> {
+    type Error = Error;
+    fn try_from(val: Value) -> Result<Self> {
+        match val {
+            Value::Timestamp(dt) => Ok(dt.to_utc()),
+            Value::TimestampTz(dt) => Ok(dt.to_utc()),
+            _ => Err(FromValueError::new("DateTime<Utc>", format!("{val}")).into()),
         }
     }
 }
@@ -287,7 +298,10 @@ impl_nullable_conversions!(
     f32,
     f64,
     NaiveDateTime,
-    NaiveDate
+    NaiveDate,
+    DateTime<Tz>,
+    DateTime<chrono::Utc>,
+    DateTime<FixedOffset>
 );
 
 impl From<&String> for Value {
@@ -450,13 +464,31 @@ impl From<&NaiveDate> for Value {
 
 impl From<NaiveDateTime> for Value {
     fn from(naive_dt: NaiveDateTime) -> Self {
-        Value::Timestamp(naive_dt.and_utc().with_timezone(&Tz::UTC))
+        Value::TimestampNtz(naive_dt)
     }
 }
 
 impl From<&NaiveDateTime> for Value {
     fn from(naive_dt: &NaiveDateTime) -> Self {
-        Value::Timestamp(naive_dt.and_utc().with_timezone(&Tz::UTC))
+        (*naive_dt).into()
+    }
+}
+
+impl From<&DateTime<Tz>> for Value {
+    fn from(dt: &DateTime<Tz>) -> Self {
+        Value::Timestamp(*dt)
+    }
+}
+
+impl From<&DateTime<FixedOffset>> for Value {
+    fn from(dt: &DateTime<FixedOffset>) -> Self {
+        Value::TimestampTz(*dt)
+    }
+}
+
+impl From<&DateTime<chrono::Utc>> for Value {
+    fn from(dt: &DateTime<chrono::Utc>) -> Self {
+        Value::Timestamp(dt.with_timezone(&Tz::UTC))
     }
 }
 

@@ -30,7 +30,7 @@ use databend_client::{is_cloud_webapi_host, PresignedResponse};
 use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::parser::token::TokenKind;
-use databend_common_ast::parser::tokenize_sql;
+use databend_common_ast::parser::{parse_table_ref, tokenize_sql, Dialect};
 use databend_driver_core::error::{Error, Result};
 use databend_driver_core::rows::{Row, RowIterator, RowStatsIterator, ServerStats};
 use databend_driver_core::value::{NumberValue, Value};
@@ -467,49 +467,33 @@ fn replace_query_fields_placeholder(sql: &str, field_names: &[&str]) -> Result<S
 /// into the generated `INSERT` as is.
 ///
 /// Accepts one to three names separated by `.` (`table`, `db.table` or
-/// `catalog.db.table`). Each name is a plain identifier or keyword, or is
-/// quoted with backticks or double quotes. Anything else, including comments,
-/// is rejected.
+/// `catalog.db.table`). Use the same dialect as parameter binding so both
+/// backticks and double quotes are available before the first query.
 fn validate_table_name(table: &str) -> Result<()> {
     let invalid = || {
         Error::bad_argument(format!(
             "invalid table name {table:?}: expected `table`, `db.table` or `catalog.db.table`"
         ))
     };
-    let tokens = tokenize_sql(table).map_err(|_| invalid())?;
-    let mut names = 0;
-    let mut expect_name = true;
-    // End of the previous token when it was a backtick-quoted name.
-    let mut backtick_end = None;
+    let name = parse_table_ref(table, Dialect::PostgreSQL).map_err(|_| invalid())?;
+    // The parser skips comments. Only whitespace and the separating dot may
+    // occur outside the static identifiers in the original SQL fragment.
     let mut end = 0;
-    for token in tokens.iter().filter(|token| token.kind != TokenKind::EOI) {
-        let start = token.span.start as usize;
-        // The tokenizer drops comments, so require that only whitespace lies
-        // between tokens.
-        if !table[end..start].trim().is_empty() {
-            return Err(invalid());
-        }
-        let text = token.text();
-        let is_string = token.kind == TokenKind::LiteralString;
-        let backtick = is_string && text.starts_with('`');
-        let quoted = backtick || (is_string && text.starts_with('"'));
-        if backtick && backtick_end == Some(start) {
-            // An escaped backtick (`a``b`) is tokenized as two adjacent
-            // backtick tokens; together they are one name.
-        } else if expect_name
-            && (quoted || token.kind == TokenKind::Ident || token.kind.is_keyword())
+    for ident in [name.catalog, name.database, Some(name.table)]
+        .into_iter()
+        .flatten()
+    {
+        let span = ident.span.ok_or_else(invalid)?;
+        let separator = if end == 0 { "" } else { "." };
+        if ident.is_hole()
+            || ident.is_variable()
+            || table[end..span.start as usize].trim() != separator
         {
-            names += 1;
-            expect_name = false;
-        } else if !expect_name && token.kind == TokenKind::Dot {
-            expect_name = true;
-        } else {
             return Err(invalid());
         }
-        backtick_end = backtick.then_some(token.span.end as usize);
-        end = token.span.end as usize;
+        end = span.end as usize;
     }
-    if expect_name || names > 3 || !table[end..].trim().is_empty() {
+    if !table[end..].trim().is_empty() {
         return Err(invalid());
     }
     Ok(())
@@ -866,8 +850,10 @@ mod tests {
             " db1 . books ",
             "`User Table`",
             "\"User Table\"",
-            "db1.`has``tick`",
-            "`a``b``c`",
+            "db1.\"has`tick\"",
+            "\"a\"\"b\"\"c\"",
+            "db.`select`",
+            "db.user",
             "库.表",
         ] {
             assert!(validate_table_name(name).is_ok(), "{name}");
@@ -878,6 +864,9 @@ mod tests {
             "db1.",
             ".books",
             "db1..books",
+            "db.select",
+            "db /* comment */ . books",
+            "books/branch",
             "a.b.c.d",
             "'books'",
             "`a` `b`",

@@ -18,7 +18,7 @@ extern crate napi_derive;
 mod error;
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
-use databend_driver::LoadMethod;
+use databend_driver::{LoadMethod, Param};
 use napi::{bindgen_prelude::*, Env};
 use once_cell::sync::Lazy;
 use std::str::FromStr;
@@ -81,6 +81,42 @@ impl Client {
     }
 }
 
+// N-API's serde_json conversion treats Date as an object with no enumerable
+// properties. Recognize it before traversing named and positional parameters.
+pub struct BindValue(serde_json::Value);
+
+impl FromNapiValue for BindValue {
+    unsafe fn from_napi_value(env: sys::napi_env, val: sys::napi_value) -> Result<Self> {
+        let js = napi::JsUnknown::from_napi_value(env, val)?;
+        if js.get_type()? != napi::ValueType::Object {
+            return serde_json::Value::from_napi_value(env, val).map(Self);
+        }
+        if js.is_date()? {
+            let millis = napi::JsDate::from_napi_value(env, val)?.value_of()?;
+            if !millis.is_finite() {
+                return Err(Error::from_reason("Invalid Date parameter"));
+            }
+            let dt = chrono::DateTime::from_timestamp_millis(millis as i64)
+                .ok_or_else(|| Error::from_reason("Date parameter out of range"))?;
+            return Ok(Self(dt.as_json_value()));
+        }
+        if js.is_array()? {
+            let entries = Vec::<Self>::from_napi_value(env, val)?;
+            return Ok(Self(serde_json::Value::Array(
+                entries.into_iter().map(|v| v.0).collect(),
+            )));
+        }
+        let obj = Object::from_napi_value(env, val)?;
+        let mut entries = serde_json::Map::new();
+        for key in Object::keys(&obj)? {
+            if let Some(Self(value)) = obj.get(&key)? {
+                entries.insert(key, value);
+            }
+        }
+        Ok(Self(serde_json::Value::Object(entries)))
+    }
+}
+
 #[napi]
 pub struct Connection {
     inner: Arc<databend_driver::Connection>,
@@ -111,8 +147,12 @@ impl Connection {
     }
 
     #[napi]
-    pub fn format_sql(&self, sql: String, params: Option<serde_json::Value>) -> Result<String> {
-        Ok(self.inner.format_sql(&sql, params))
+    pub fn format_sql(
+        &self,
+        sql: String,
+        #[napi(ts_arg_type = "any")] params: Option<BindValue>,
+    ) -> Result<String> {
+        Ok(self.inner.format_sql(&sql, params.map(|p| p.0)))
     }
 
     /// Get the last executed query ID
@@ -132,8 +172,12 @@ impl Connection {
 
     /// Execute a SQL query, return the number of affected rows.
     #[napi(ts_return_type = "Promise<number>")]
-    pub async fn exec(&self, sql: String, params: Option<serde_json::Value>) -> DriverOutcome<i64> {
-        let result = if let Some(p) = params {
+    pub async fn exec(
+        &self,
+        sql: String,
+        #[napi(ts_arg_type = "any")] params: Option<BindValue>,
+    ) -> DriverOutcome<i64> {
+        let result = if let Some(BindValue(p)) = params {
             self.inner.exec(&sql).bind(p).await
         } else {
             self.inner.exec(&sql).await
@@ -146,9 +190,9 @@ impl Connection {
     pub async fn query_row(
         &self,
         sql: String,
-        params: Option<serde_json::Value>,
+        #[napi(ts_arg_type = "any")] params: Option<BindValue>,
     ) -> DriverOutcome<Option<Row>> {
-        let ret = if let Some(p) = params {
+        let ret = if let Some(BindValue(p)) = params {
             self.inner.query(&sql).bind(p).one().await
         } else {
             self.inner.query_row(&sql).await
@@ -162,9 +206,9 @@ impl Connection {
     pub async fn query_all(
         &self,
         sql: String,
-        params: Option<serde_json::Value>,
+        #[napi(ts_arg_type = "any")] params: Option<BindValue>,
     ) -> DriverOutcome<Vec<Row>> {
-        let rows = if let Some(p) = params {
+        let rows = if let Some(BindValue(p)) = params {
             self.inner.query(&sql).bind(p).all().await
         } else {
             self.inner.query_all(&sql).await
@@ -182,9 +226,9 @@ impl Connection {
     pub async fn query_iter(
         &self,
         sql: String,
-        params: Option<serde_json::Value>,
+        #[napi(ts_arg_type = "any")] params: Option<BindValue>,
     ) -> DriverOutcome<RowIterator> {
-        let iterator = if let Some(p) = params {
+        let iterator = if let Some(BindValue(p)) = params {
             self.inner.query(&sql).bind(p).iter().await
         } else {
             self.inner.query_iter(&sql).await
@@ -199,9 +243,9 @@ impl Connection {
     pub async fn query_iter_ext(
         &self,
         sql: String,
-        params: Option<serde_json::Value>,
+        #[napi(ts_arg_type = "any")] params: Option<BindValue>,
     ) -> DriverOutcome<RowIteratorExt> {
-        let iterator = if let Some(p) = params {
+        let iterator = if let Some(BindValue(p)) = params {
             self.inner.query(&sql).bind(p).iter_ext().await
         } else {
             self.inner.query_iter_ext(&sql).await

@@ -228,10 +228,14 @@ async fn select_datetime_boundaries() {
         assert_eq!(values[0].to_string(), expected);
         assert_eq!(values[1].to_string(), "9999-12-31 23:59:59.999999 +0530");
         let naive = NaiveDateTime::try_from(values[0].clone()).unwrap();
-        assert_eq!(naive.and_utc().timestamp_micros(), 253_402_300_799_999_999);
+        let utc = DateTime::<chrono::Utc>::try_from(values[0].clone()).unwrap();
+        let offset_utc = DateTime::<chrono::Utc>::try_from(values[1].clone()).unwrap();
         let (ts, z): (DateTime<Tz>, DateTime<chrono::FixedOffset>) = row.try_into().unwrap();
         assert_eq!(ts.timestamp_micros(), 253_402_300_799_999_999);
         assert_eq!(ts.timezone(), tz);
+        assert_eq!(naive, ts.naive_local());
+        assert_eq!(utc, ts.to_utc());
+        assert_eq!(offset_utc, z.to_utc());
         assert_eq!(z.timestamp_micros(), 253_402_280_999_999_999);
         assert_eq!(z.offset().local_minus_utc(), 19800);
     }

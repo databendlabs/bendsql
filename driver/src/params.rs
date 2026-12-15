@@ -231,6 +231,25 @@ impl Param for u128 {
     }
 }
 
+// Keep ordinary binds and ToRow inserts on the same temporal encoder.
+macro_rules! impl_temporal_param {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl Param for $ty {
+            fn as_json_value(&self) -> serde_json::Value {
+                crate::Value::from(self).to_json_value()
+            }
+        }
+    )+};
+}
+
+impl_temporal_param!(
+    chrono::NaiveDate,
+    chrono::NaiveDateTime,
+    chrono::DateTime<chrono::Utc>,
+    chrono::DateTime<chrono::FixedOffset>,
+    chrono::DateTime<chrono_tz::Tz>,
+);
+
 impl Param for bool {
     fn as_json_value(&self) -> serde_json::Value {
         serde_json::Value::Bool(*self)
@@ -364,6 +383,35 @@ mod tests {
     use databend_common_ast::ast::{Expr, Literal};
     use databend_common_ast::parser::parse_expr;
     use serde_json::json;
+
+    #[test]
+    fn temporal_params_preserve_wall_clock_and_offsets() {
+        let dt = chrono::DateTime::parse_from_rfc3339("2025-01-01T12:00:00.123456+05:30").unwrap();
+        let local = dt.naive_local();
+        let params = Params::from((
+            local.date(),
+            local,
+            Some(dt),
+            dt.to_utc(),
+            dt.with_timezone(&chrono_tz::Asia::Shanghai),
+            None::<chrono::NaiveDateTime>,
+            "2025-01-01 12:00:00",
+        ));
+        assert_eq!(
+            params.to_json_value(),
+            json!([
+                "2025-01-01",
+                "2025-01-01 12:00:00.123456",
+                "2025-01-01 12:00:00.123456+05:30",
+                "2025-01-01 06:30:00.123456+00:00",
+                "2025-01-01 14:30:00.123456+08:00",
+                null,
+                "2025-01-01 12:00:00"
+            ])
+        );
+        assert_eq!(params.replace("SELECT ?, ?, ?, ?, ?, ?, ?"),
+            "SELECT '2025-01-01', '2025-01-01 12:00:00.123456', '2025-01-01 12:00:00.123456+05:30', '2025-01-01 06:30:00.123456+00:00', '2025-01-01 14:30:00.123456+08:00', NULL, '2025-01-01 12:00:00'");
+    }
 
     fn bound_expr(params: Params, query: &str) -> Expr {
         let sql = params.replace(query);

@@ -318,6 +318,90 @@ async fn test_orm_disposable_database_cleaned_after_failed_comparison(
     Ok(())
 }
 
+#[tokio::test]
+async fn temporal_insert_preserves_instant_and_wall_clock() -> databend_driver::Result<()> {
+    #[derive(Debug, PartialEq, FromRow, ToRow)]
+    struct Event {
+        local: NaiveDateTime,
+        instant: chrono::DateTime<chrono::Utc>,
+        missing: Option<chrono::DateTime<chrono::Utc>>,
+    }
+    let dt = chrono::DateTime::parse_from_rfc3339("2025-01-01T12:00:00.123456+05:30").unwrap();
+    let event = Event {
+        local: dt.naive_local(),
+        instant: dt.to_utc(),
+        missing: None,
+    };
+    for mode in ["enable", "disable"] {
+        let dsn = option_env!("TEST_DATABEND_DSN").unwrap_or(DEFAULT_DSN);
+        let separator = if dsn.contains('?') { '&' } else { '?' };
+        let conn = Client::new(format!("{dsn}{separator}server_side_params={mode}"))
+            .get_conn()
+            .await?;
+        conn.exec("SET timezone = 'Asia/Shanghai'").await?;
+        let database = format!(
+            "orm_dates_{mode}_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        );
+        let table = format!("{database}.events");
+        with_test_database(&conn, &database, async {
+            conn.exec(&format!("CREATE TABLE {table} (`local` TIMESTAMP, instant TIMESTAMP, missing TIMESTAMP NULL)")).await?;
+            let mut insert = conn.insert::<Event>(&table).await?;
+            insert.write(&event).await?;
+            insert.end().await?;
+            let same_session: Event = conn.query_row(&format!("SELECT * FROM {table}")).await?
+                .ok_or_else(|| Error::bad_argument("missing temporal row"))?.try_into()?;
+            check_eq(&same_session, &event, mode)?;
+            conn.exec("SET timezone = 'UTC'").await?;
+            let row = conn.query_row(&format!("SELECT * FROM {table}")).await?
+                .ok_or_else(|| Error::bad_argument("missing temporal row"))?;
+            let actual: Event = row.try_into()?;
+            let expected = Event {
+                local: event.local - chrono::Duration::hours(8),
+                ..event
+            };
+            check_eq(&actual, &expected, mode)
+        }).await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn temporal_writes_match_regular_params() {
+    use databend_driver::Params;
+
+    #[derive(ToRow)]
+    struct Event {
+        day: NaiveDate,
+        local: NaiveDateTime,
+        instant: chrono::DateTime<chrono::Utc>,
+        original: Option<chrono::DateTime<chrono::FixedOffset>>,
+        missing: Option<NaiveDateTime>,
+    }
+
+    let dt = chrono::DateTime::parse_from_rfc3339("2025-01-01T12:00:00.123456-03:30").unwrap();
+    let event = Event {
+        day: dt.date_naive(),
+        local: dt.naive_local(),
+        instant: dt.to_utc(),
+        original: Some(dt),
+        missing: None,
+    };
+    let values = event.to_values();
+    assert_eq!(values[1], Value::TimestampNtz(event.local));
+    assert_eq!(values[4], Value::Null);
+    let encoded = Params::QuestionParams(values.iter().map(Value::to_json_value).collect());
+    let bound = Params::from((
+        event.day,
+        event.local,
+        event.instant,
+        event.original,
+        event.missing,
+    ));
+    assert_eq!(encoded.to_json_value(), bound.to_json_value());
+}
+
 #[test]
 fn test_usage_patterns() {
     assert_eq!(

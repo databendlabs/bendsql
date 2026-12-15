@@ -13,10 +13,19 @@
 // limitations under the License.
 
 use crate::_macro_internal::Value;
-use crate::value::base::{
-    date_from_day_count, NumberValue, TIMESTAMP_FORMAT, TIMESTAMP_TIMEZONE_FORMAT,
-};
+use crate::value::base::{date_from_day_count, NumberValue, TIMESTAMP_FORMAT};
 use crate::value::format::display::{display_decimal_128, display_decimal_256};
+
+// Unlike result display, a bound instant must not depend on the session timezone.
+fn timestamp_param(dt: chrono::DateTime<chrono::FixedOffset>) -> String {
+    // Do not round historical sub-minute offsets to a different instant.
+    let format = if dt.offset().local_minus_utc() % 60 == 0 {
+        "%Y-%m-%d %H:%M:%S%.6f%:z"
+    } else {
+        "%Y-%m-%d %H:%M:%S%.6f%::z"
+    };
+    dt.format(format).to_string()
+}
 
 impl Value {
     /// Convert a Value to a serde_json::Value for use in Params.
@@ -48,12 +57,8 @@ impl Value {
                     serde_json::Value::String(display_decimal_256(*v, s.scale))
                 }
             },
-            Value::Timestamp(dt) => {
-                serde_json::Value::String(dt.format(TIMESTAMP_FORMAT).to_string())
-            }
-            Value::TimestampTz(dt) => {
-                serde_json::Value::String(dt.format(TIMESTAMP_TIMEZONE_FORMAT).to_string())
-            }
+            Value::Timestamp(dt) => serde_json::Value::String(timestamp_param(dt.fixed_offset())),
+            Value::TimestampTz(dt) => serde_json::Value::String(timestamp_param(*dt)),
             Value::TimestampNtz(dt) => {
                 serde_json::Value::String(dt.format(TIMESTAMP_FORMAT).to_string())
             }
@@ -95,8 +100,7 @@ impl Value {
         }
     }
 
-    // for now only used in ORM to fmt values to insert,
-    // for Params, rust use Param::as_sql_string, and py/js bindings are handled in binding code
+    // Parameter binding uses to_json_value followed by the driver's SQL literal formatter.
     pub fn to_sql_string(&self) -> String {
         match self {
             Value::Null => "NULL".to_string(),
@@ -109,13 +113,8 @@ impl Value {
             }
             Value::String(s) => format!("'{}'", s),
             Value::Number(n) => n.to_string(),
-            Value::Timestamp(dt) => {
-                format!("'{}'", dt.format(TIMESTAMP_FORMAT))
-            }
-            Value::TimestampTz(dt) => {
-                let formatted = dt.format(TIMESTAMP_TIMEZONE_FORMAT);
-                format!("'{formatted}'")
-            }
+            Value::Timestamp(dt) => format!("'{}'", timestamp_param(dt.fixed_offset())),
+            Value::TimestampTz(dt) => format!("'{}'", timestamp_param(*dt)),
             Value::TimestampNtz(dt) => {
                 format!("'{}'", dt.format(TIMESTAMP_FORMAT))
             }

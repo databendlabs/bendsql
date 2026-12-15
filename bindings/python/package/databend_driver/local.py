@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import date, datetime
 from importlib import import_module
 from pathlib import Path
 from tempfile import mkdtemp
@@ -457,10 +458,14 @@ def _sql_literal(value: Any) -> str:
         return "TRUE" if value else "FALSE"
     if isinstance(value, (int, float)):
         return str(value)
+    if isinstance(value, datetime):
+        value = value.isoformat(" ", "microseconds")
+    elif isinstance(value, date):
+        value = value.isoformat()
     if isinstance(value, str):
         return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
     raise TypeError(
-        f"Invalid parameter type for {value!r}, expected str, bool, int, float or None"
+        f"Invalid parameter type for {value!r}, expected str, bool, int, float, date, datetime or None"
     )
 
 

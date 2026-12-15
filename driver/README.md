@@ -139,7 +139,10 @@ declaration order. For nullable fields such as `Option<String>`, `None` is
 written as SQL `NULL`. `insert.write()` rejects rows containing `NaN` or
 infinity before buffering them. Rows are written when `insert.end()` is
 awaited. The table name passed to `insert` may be qualified (`db.table`) or
-quoted, but must be a table name only; anything else is rejected.
+quoted, but must be a table name only; anything else is rejected. The driver
+uses the Databend PostgreSQL dialect for local validation. With `databend-common-ast`
+0.2.5, use double quotes for names containing a backtick (e.g. `` "has`tick" ``)
+if the server dialect supports them; doubled backticks are not yet recognized.
 
 `?fields` is expanded only where it appears as a placeholder, not inside
 string literals, quoted names or comments. Values bound to `query_as`
@@ -226,8 +229,9 @@ hand, implement `FromRow::from_row` and `FromRow::query_field_names`, or
 | `DOUBLE`    | `f64`                   |
 | `DECIMAL`   | `String`                |
 | `DATE`      | `chrono::NaiveDate`     |
-| `TIMESTAMP` | `chrono::NaiveDateTime`, `chrono::DateTime<chrono_tz::Tz>` |
-| `TIMESTAMP_TZ` | `chrono::DateTime<chrono::FixedOffset>` |
+| `TIMESTAMP` | `chrono::NaiveDateTime`, `chrono::DateTime<chrono_tz::Tz>`, `chrono::DateTime<chrono::Utc>` |
+| `TIMESTAMP_TZ` | `chrono::DateTime<chrono::FixedOffset>`, `chrono::DateTime<chrono::Utc>` |
+| `TIMESTAMP_NTZ` | `chrono::NaiveDateTime` |
 | `VARCHAR`   | `String`                |
 | `BINARY`    | `Vec<u8>`               |
 
@@ -236,9 +240,19 @@ hand, implement `FromRow::from_row` and `FromRow::query_field_names`, or
 `Value::Timestamp` stores a `chrono::DateTime<chrono_tz::Tz>` in the session
 timezone, and `Value::TimestampTz` stores a `chrono::DateTime<chrono::FixedOffset>`
 with the offset returned by the server. Converting `TIMESTAMP` to
-`chrono::NaiveDateTime` returns the **UTC** datetime, not the local wall-clock
-time. Converting a `NaiveDateTime` into `Value` interprets it as UTC. Row
-conversion supports `DateTime<Tz>` and `DateTime<FixedOffset>` directly.
+`chrono::NaiveDateTime` returns the session's wall-clock time (`dt.naive_local()`),
+not the client machine's local time. For example, `04:00 UTC` reads as `12:00`
+in `Asia/Shanghai`. To get the previous UTC fields, read `DateTime<Utc>` and
+call `.naive_utc()`. Both `TIMESTAMP` and `TIMESTAMP_TZ` support `DateTime<Utc>`.
+
+For both `.bind()` and `ToRow`, `NaiveDate` binds as a date, `NaiveDateTime`
+as wall-clock text without an offset (`Value::TimestampNtz`), and `DateTime`
+with `Utc`, `chrono_tz::Tz` or `FixedOffset` as text with the numeric offset.
+The server casts this text to the destination type. Use `TIMESTAMP_NTZ` to
+round-trip a wall clock independently of the session timezone. For `TIMESTAMP`,
+a naive input is interpreted in the session timezone. Bind an aware value to
+identify an instant unambiguously during daylight saving time transitions.
+Strings are passed through unchanged.
 
 Both HTTP and Arrow decoding preserve microseconds at the SQL timestamp bounds,
 including `9999-12-31 23:59:59.999999` UTC. A valid UTC instant may display in

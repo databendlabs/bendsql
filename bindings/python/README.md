@@ -217,6 +217,11 @@ row = await context.conn.query_row("SELECT ?", 3)
 row = await context.conn.query_row("SELECT ?, ?, ?, ?", params=(3, False, 4, "55"))
 ```
 
+Parameters and cursor CSV writes accept `datetime.date` and `datetime.datetime`.
+Naive datetimes bind without a timezone; aware datetimes include their UTC
+_offset_ at that instant. For example, a datetime at noon in UTC+05:30 binds
+as `2025-01-01 12:00:00.000000+05:30`. String inputs are not reformatted.
+
 Named parameters use token-aware matching, so `:a` will not corrupt `:ab`.
 For local embedded connections, passing a mismatched number of `?` placeholders
 and values raises a `ValueError` immediately.
