@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use async_trait::async_trait;
 use log::info;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -25,7 +24,7 @@ use tokio::io::BufReader;
 use tokio_stream::Stream;
 
 use crate::client::LoadMethod;
-use crate::conn::{ConnectionInfo, IConnection, Reader};
+use crate::conn::{ConnectionInfo, Reader};
 use databend_client::schema::{Schema, SchemaRef};
 use databend_client::Pages;
 use databend_client::{mask_secrets, APIClient, ResultFormatSettings};
@@ -36,8 +35,7 @@ use databend_driver_core::rows::{
 
 const LOAD_PLACEHOLDER: &str = "@_databend_load";
 
-#[derive(Clone)]
-pub struct RestAPIConnection {
+pub(crate) struct RestAPIConnection {
     client: Arc<APIClient>,
 }
 
@@ -117,9 +115,8 @@ impl RestAPIConnection {
     }
 }
 
-#[async_trait]
-impl IConnection for RestAPIConnection {
-    async fn info(&self) -> ConnectionInfo {
+impl RestAPIConnection {
+    pub(crate) async fn info(&self) -> ConnectionInfo {
         ConnectionInfo {
             handler: if self.client.is_cloud_webapi() {
                 "CloudWebAPI"
@@ -136,68 +133,72 @@ impl IConnection for RestAPIConnection {
         }
     }
 
-    fn last_query_id(&self) -> Option<String> {
+    pub(crate) fn last_query_id(&self) -> Option<String> {
         self.client.last_query_id()
     }
 
-    fn set_warehouse(&self, warehouse: &str) -> Result<()> {
+    pub(crate) fn set_warehouse(&self, warehouse: &str) -> Result<()> {
         self.client.set_warehouse(warehouse.to_string());
         Ok(())
     }
 
-    fn set_database(&self, database: &str) -> Result<()> {
+    pub(crate) fn set_database(&self, database: &str) -> Result<()> {
         self.client.set_database(database.to_string());
         Ok(())
     }
 
-    fn set_role(&self, role: &str) -> Result<()> {
+    pub(crate) fn set_role(&self, role: &str) -> Result<()> {
         self.client.set_role(role.to_string());
         Ok(())
     }
 
-    fn set_session(&self, key: &str, value: &str) -> Result<()> {
+    pub(crate) fn set_session(&self, key: &str, value: &str) -> Result<()> {
         self.client.set_session(key.to_string(), value.to_string());
         Ok(())
     }
 
-    async fn close(&self) -> Result<()> {
+    pub(crate) async fn close(&self) -> Result<()> {
         self.client.close().await;
         Ok(())
     }
 
-    fn close_with_spawn(&self) -> Result<()> {
+    pub(crate) fn close_with_spawn(&self) -> Result<()> {
         self.client.close_with_spawn();
         Ok(())
     }
 
-    fn supports_server_side_params(&self) -> bool {
+    pub(crate) fn supports_server_side_params(&self) -> bool {
         self.client.capability().server_side_params
     }
 
-    async fn exec(&self, sql: &str) -> Result<i64> {
+    pub(crate) async fn exec(&self, sql: &str) -> Result<i64> {
         info!("exec: {}", mask_secrets(sql));
         let page = self.client.query_all(sql, None).await?;
         Ok(page.stats.progresses.write_progress.rows as i64)
     }
 
-    async fn exec_with_params(&self, sql: &str, params: Option<serde_json::Value>) -> Result<i64> {
+    pub(crate) async fn exec_with_params(
+        &self,
+        sql: &str,
+        params: Option<serde_json::Value>,
+    ) -> Result<i64> {
         info!("exec with params: {}", mask_secrets(sql));
         let page = self.client.query_all(sql, params).await?;
         Ok(page.stats.progresses.write_progress.rows as i64)
     }
 
-    async fn kill_query(&self, query_id: &str) -> Result<()> {
+    pub(crate) async fn kill_query(&self, query_id: &str) -> Result<()> {
         Ok(self.client.kill_query(query_id).await?)
     }
 
-    async fn query_iter(&self, sql: &str) -> Result<RowIterator> {
+    pub(crate) async fn query_iter(&self, sql: &str) -> Result<RowIterator> {
         info!("query iter: {}", mask_secrets(sql));
         let rows_with_progress = self.query_iter_ext(sql).await?;
         let rows = rows_with_progress.filter_rows().await?;
         Ok(rows)
     }
 
-    async fn query_iter_ext(&self, sql: &str) -> Result<RowStatsIterator> {
+    pub(crate) async fn query_iter_ext(&self, sql: &str) -> Result<RowStatsIterator> {
         info!("query iter ext: {}", mask_secrets(sql));
         let pages = self.client.start_query(sql, true, None).await?;
         let (schema, rows) = RestAPIRows::from_pages(pages).await?;
@@ -205,7 +206,7 @@ impl IConnection for RestAPIConnection {
         Ok(RowStatsIterator::new(Arc::new(schema), Box::pin(rows)).with_query_id(query_id))
     }
 
-    async fn query_iter_with_params(
+    pub(crate) async fn query_iter_with_params(
         &self,
         sql: &str,
         params: Option<serde_json::Value>,
@@ -216,7 +217,7 @@ impl IConnection for RestAPIConnection {
         Ok(rows)
     }
 
-    async fn query_iter_ext_with_params(
+    pub(crate) async fn query_iter_ext_with_params(
         &self,
         sql: &str,
         params: Option<serde_json::Value>,
@@ -228,12 +229,12 @@ impl IConnection for RestAPIConnection {
         Ok(RowStatsIterator::new(Arc::new(schema), Box::pin(rows)).with_query_id(query_id))
     }
 
-    async fn upload_to_stage(&self, stage: &str, data: Reader, size: u64) -> Result<()> {
+    pub(crate) async fn upload_to_stage(&self, stage: &str, data: Reader, size: u64) -> Result<()> {
         self.client.upload_to_stage(stage, data, size).await?;
         Ok(())
     }
 
-    async fn load_data(
+    pub(crate) async fn load_data(
         &self,
         sql: &str,
         data: Reader,
@@ -272,7 +273,12 @@ impl IConnection for RestAPIConnection {
         }
     }
 
-    async fn load_file(&self, sql: &str, fp: &Path, method: LoadMethod) -> Result<ServerStats> {
+    pub(crate) async fn load_file(
+        &self,
+        sql: &str,
+        fp: &Path,
+        method: LoadMethod,
+    ) -> Result<ServerStats> {
         info!("load file: {}, file: {:?}", mask_secrets(sql), fp,);
         let file = File::open(fp).await?;
         let metadata = file.metadata().await?;
@@ -281,7 +287,7 @@ impl IConnection for RestAPIConnection {
         self.load_data(sql, Box::new(data), size, method).await
     }
 
-    async fn load_file_with_options(
+    pub(crate) async fn load_file_with_options(
         &self,
         sql: &str,
         fp: &Path,
@@ -296,7 +302,7 @@ impl IConnection for RestAPIConnection {
             .await
     }
 
-    async fn stream_load(
+    pub(crate) async fn stream_load(
         &self,
         sql: &str,
         data: Vec<Vec<&str>>,
@@ -323,7 +329,7 @@ impl IConnection for RestAPIConnection {
 }
 
 impl<'o> RestAPIConnection {
-    pub async fn try_create(dsn: &str, name: String) -> Result<Self> {
+    pub(crate) async fn try_create(dsn: &str, name: String) -> Result<Self> {
         let client = APIClient::new(dsn, Some(name)).await?;
         Ok(Self { client })
     }

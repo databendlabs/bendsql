@@ -20,7 +20,6 @@ use std::path::Path;
 use std::str::FromStr;
 use url::Url;
 
-use crate::conn::IConnection;
 use crate::params::parse_statement;
 use crate::placeholder::PlaceholderVisitor;
 use crate::ConnectionInfo;
@@ -86,7 +85,7 @@ pub struct Client {
 use crate::conn::Reader;
 
 pub struct Connection {
-    inner: Box<dyn IConnection>,
+    inner: RestAPIConnection,
 }
 
 impl Client {
@@ -115,9 +114,7 @@ impl Client {
         match u.scheme() {
             "databend" | "databend+http" | "databend+https" => {
                 let conn = RestAPIConnection::try_create(&self.dsn, self.name.clone()).await?;
-                Ok(Connection {
-                    inner: Box::new(conn),
-                })
+                Ok(Connection { inner: conn })
             }
             _ => Err(Error::bad_argument(format!(
                 "Unsupported scheme: {}",
@@ -136,10 +133,6 @@ impl Drop for Connection {
 }
 
 impl Connection {
-    pub fn inner(&self) -> &dyn IConnection {
-        self.inner.as_ref()
-    }
-
     pub async fn info(&self) -> ConnectionInfo {
         self.inner.info().await
     }

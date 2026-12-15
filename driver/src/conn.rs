@@ -18,14 +18,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use log::info;
 use tokio::fs::File;
 use tokio::io::AsyncRead;
 use tokio::io::BufReader;
 use tokio_stream::StreamExt;
 
-use crate::client::LoadMethod;
+use crate::rest_api::RestAPIConnection;
 use databend_client::schema::{DataType, Field, NumberDataType, Schema};
 use databend_client::StageLocation;
 use databend_client::{presign_download_from_stage, PresignedResponse};
@@ -45,110 +44,42 @@ pub struct ConnectionInfo {
 
 pub type Reader = Box<dyn AsyncRead + Send + Sync + Unpin + 'static>;
 
-#[async_trait]
-pub trait IConnection: Send + Sync {
-    async fn info(&self) -> ConnectionInfo;
-    async fn close(&self) -> Result<()> {
-        Ok(())
-    }
-
-    fn close_with_spawn(&self) -> Result<()> {
-        Ok(())
-    }
-
-    fn last_query_id(&self) -> Option<String>;
-
-    async fn version(&self) -> Result<String> {
+impl RestAPIConnection {
+    pub(crate) async fn version(&self) -> Result<String> {
         let (row, query_id) = first_row(self.query_iter(VERSION_SQL).await?).await?;
         version_from_row(row).map_err(|error| error.with_query_id(query_id.as_deref()))
     }
 
-    async fn exec(&self, sql: &str) -> Result<i64>;
-    async fn kill_query(&self, query_id: &str) -> Result<()>;
-    async fn query_iter(&self, sql: &str) -> Result<RowIterator>;
-    async fn query_iter_ext(&self, sql: &str) -> Result<RowStatsIterator>;
-
-    fn supports_server_side_params(&self) -> bool {
-        false
-    }
-
-    async fn exec_with_params(&self, sql: &str, _params: Option<serde_json::Value>) -> Result<i64> {
-        self.exec(sql).await
-    }
-
-    async fn query_iter_with_params(
-        &self,
-        sql: &str,
-        _params: Option<serde_json::Value>,
-    ) -> Result<RowIterator> {
-        self.query_iter(sql).await
-    }
-
-    async fn query_iter_ext_with_params(
-        &self,
-        sql: &str,
-        _params: Option<serde_json::Value>,
-    ) -> Result<RowStatsIterator> {
-        self.query_iter_ext(sql).await
-    }
-
-    async fn query_row(&self, sql: &str) -> Result<Option<Row>> {
+    pub(crate) async fn query_row(&self, sql: &str) -> Result<Option<Row>> {
         let rows = self.query_all(sql).await?;
         let row = rows.into_iter().next();
         Ok(row)
     }
 
-    async fn query_all(&self, sql: &str) -> Result<Vec<Row>> {
+    pub(crate) async fn query_all(&self, sql: &str) -> Result<Vec<Row>> {
         let rows = self.query_iter(sql).await?;
         rows.collect().await
     }
 
     /// Get presigned url for a given operation and stage location.
     /// The operation can be "UPLOAD" or "DOWNLOAD".
-    async fn get_presigned_url(&self, operation: &str, stage: &str) -> Result<PresignedResponse> {
+    pub(crate) async fn get_presigned_url(
+        &self,
+        operation: &str,
+        stage: &str,
+    ) -> Result<PresignedResponse> {
         info!("get presigned url: {} {}", operation, stage);
         let sql = format!("PRESIGN {operation} {stage}");
         let (row, query_id) = first_row(self.query_iter(&sql).await?).await?;
         presigned_from_row(operation, row).map_err(|error| error.with_query_id(query_id.as_deref()))
     }
 
-    async fn upload_to_stage(&self, stage: &str, data: Reader, size: u64) -> Result<()>;
-
-    async fn load_data(
-        &self,
-        sql: &str,
-        data: Reader,
-        size: u64,
-        method: LoadMethod,
-    ) -> Result<ServerStats>;
-
-    async fn load_file(&self, sql: &str, fp: &Path, method: LoadMethod) -> Result<ServerStats>;
-
-    async fn load_file_with_options(
-        &self,
-        sql: &str,
-        fp: &Path,
-        file_format_options: Option<BTreeMap<&str, &str>>,
-        copy_options: Option<BTreeMap<&str, &str>>,
-    ) -> Result<ServerStats>;
-
-    async fn stream_load(
-        &self,
-        sql: &str,
-        data: Vec<Vec<&str>>,
-        _method: LoadMethod,
-    ) -> Result<ServerStats>;
-
-    fn set_warehouse(&self, warehouse: &str) -> Result<()>;
-
-    fn set_database(&self, database: &str) -> Result<()>;
-
-    fn set_role(&self, role: &str) -> Result<()>;
-
-    fn set_session(&self, key: &str, value: &str) -> Result<()>;
-
     // PUT file://<path_to_file>/<filename> internalStage|externalStage
-    async fn put_files(&self, local_file: &str, stage: &str) -> Result<RowStatsIterator> {
+    pub(crate) async fn put_files(
+        &self,
+        local_file: &str,
+        stage: &str,
+    ) -> Result<RowStatsIterator> {
         let mut total_count: usize = 0;
         let mut total_size: usize = 0;
         let local_dsn = url::Url::parse(local_file).map_err(|e| {
@@ -219,7 +150,11 @@ pub trait IConnection: Send + Sync {
         ))
     }
 
-    async fn get_files(&self, stage: &str, local_file: &str) -> Result<RowStatsIterator> {
+    pub(crate) async fn get_files(
+        &self,
+        stage: &str,
+        local_file: &str,
+    ) -> Result<RowStatsIterator> {
         let mut total_count: usize = 0;
         let mut total_size: usize = 0;
         let local_dsn = url::Url::parse(local_file).map_err(|e| {
