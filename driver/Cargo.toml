@@ -26,7 +26,6 @@ databend-driver-core = { workspace = true }
 databend-driver-macros = { workspace = true }
 tokio-stream = { workspace = true }
 
-async-trait = "0.1"
 csv = "1.3"
 databend-common-ast = "0.2.5"
 derive-visitor = { version = "0.4.0", features = ["std-types-drive"] }

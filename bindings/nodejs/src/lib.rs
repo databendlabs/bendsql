@@ -195,7 +195,7 @@ impl Connection {
         let ret = if let Some(BindValue(p)) = params {
             self.inner.query(&sql).bind(p).one().await
         } else {
-            self.inner.query_row(&sql).await
+            self.inner.query(&sql).one().await
         };
         ret.map(|row| row.map(|r| Row::new(r, self.opts.clone())))
             .into()
@@ -211,7 +211,7 @@ impl Connection {
         let rows = if let Some(BindValue(p)) = params {
             self.inner.query(&sql).bind(p).all().await
         } else {
-            self.inner.query_all(&sql).await
+            self.inner.query(&sql).all().await
         };
         rows.map(|rows| {
             rows.into_iter()
@@ -231,7 +231,7 @@ impl Connection {
         let iterator = if let Some(BindValue(p)) = params {
             self.inner.query(&sql).bind(p).iter().await
         } else {
-            self.inner.query_iter(&sql).await
+            self.inner.query(&sql).iter().await
         };
         iterator
             .map(|iter| RowIterator::new(iter, self.opts.clone(), self.inner.clone()))
@@ -248,7 +248,7 @@ impl Connection {
         let iterator = if let Some(BindValue(p)) = params {
             self.inner.query(&sql).bind(p).iter_ext().await
         } else {
-            self.inner.query_iter_ext(&sql).await
+            self.inner.query(&sql).iter_ext().await
         };
         iterator
             .map(|iter| RowIteratorExt::new(iter, self.opts.clone(), self.inner.clone()))

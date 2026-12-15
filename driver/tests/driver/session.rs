@@ -23,14 +23,14 @@ async fn set_timezone() {
     let client = Client::new(dsn.to_string());
     let conn = client.get_conn().await.unwrap();
 
-    let row = conn.query_row("select timezone()").await.unwrap();
+    let row = conn.query("select timezone()").one().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (String,) = row.try_into().unwrap();
     assert_eq!(val, "UTC");
 
     conn.exec("set timezone='Europe/London'").await.unwrap();
-    let row = conn.query_row("select timezone()").await.unwrap();
+    let row = conn.query("select timezone()").one().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (String,) = row.try_into().unwrap();
@@ -43,7 +43,7 @@ async fn set_timezone_with_dsn() {
     let client = Client::new(format!("{dsn}&timezone=Europe/London"));
     let conn = client.get_conn().await.unwrap();
 
-    let row = conn.query_row("select timezone()").await.unwrap();
+    let row = conn.query("select timezone()").one().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (String,) = row.try_into().unwrap();
@@ -70,7 +70,7 @@ async fn change_password_with_basic_auth() {
     conn.exec(r"ALTER USER USER() IDENTIFIED BY 'test''new\\password';")
         .await
         .unwrap();
-    let row = conn.query_row("SELECT 1").await.unwrap().unwrap();
+    let row = conn.query("SELECT 1").one().await.unwrap().unwrap();
     assert_eq!(<(i64,)>::try_from(row).unwrap(), (1,));
     admin.exec("DROP USER change_password_test").await.unwrap();
 }

@@ -5,6 +5,16 @@
 - `Row::from_vec(schema, values)` has been removed. Use `Row::new(schema, values)`
   with the same arguments; construction behavior is unchanged.
 
+### Rust connection and query API
+
+- `conn::IConnection`, `Connection::inner()` and `rest_api::RestAPIConnection`
+  are no longer public. Use `Client::get_conn()` and call methods on the returned
+  `Connection` directly.
+- Replace `conn.query_row(sql)`, `conn.query_all(sql)`, `conn.query_iter(sql)` and
+  `conn.query_iter_ext(sql)` with `conn.query(sql).one()`, `.all()`, `.iter()` and
+  `.iter_ext()`, respectively. Result and parameter-binding behavior is unchanged.
+  The Python and Node.js APIs are unchanged.
+
 ### Date and timestamp parameters
 
 - Rust binds and typed inserts now accept chrono dates and datetimes. Converting

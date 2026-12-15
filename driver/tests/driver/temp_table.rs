@@ -22,7 +22,7 @@ async fn temp_table_persists_across_requests() {
     let client = Client::new(dsn.to_string());
     let conn = client.get_conn().await.unwrap();
 
-    let row = conn.query_row("select version()").await.unwrap();
+    let row = conn.query("select version()").one().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (String,) = row.try_into().unwrap();
@@ -32,7 +32,7 @@ async fn temp_table_persists_across_requests() {
     let n = conn.exec("insert into t1 values (1),(2)").await.unwrap();
     assert_eq!(n, 2);
 
-    let row = conn.query_row("select count(*) from t1").await.unwrap();
+    let row = conn.query("select count(*) from t1").one().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (i64,) = row.try_into().unwrap();
