@@ -247,8 +247,8 @@ impl Session {
             let db = config.open()?;
             // ast keywords
             {
-                let mut keywords = all_reserved_keywords();
-                keywords.push("GENDATA".to_string());
+                let keywords =
+                    all_reserved_keywords().chain(std::iter::once("GENDATA".to_string()));
                 let mut batch = sled::Batch::default();
                 for word in keywords {
                     batch.insert(word.to_ascii_lowercase().as_str(), "k")

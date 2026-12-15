@@ -186,6 +186,39 @@ async fn select_date() {
 }
 
 #[tokio::test]
+async fn select_timestamp_ntz_params() -> databend_driver::Result<()> {
+    let dsn = option_env!("TEST_DATABEND_DSN").unwrap_or(DEFAULT_DSN);
+    let separator = if dsn.contains('?') { '&' } else { '?' };
+    let ts = "2025-01-01 12:00:00.123456";
+    let expected = NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S%.f").unwrap();
+    for mode in ["disable", "enable"] {
+        let conn = Client::new(format!("{dsn}{separator}server_side_params={mode}"))
+            .get_conn()
+            .await?;
+        let sql = "SELECT CAST(? AS TIMESTAMP_NTZ), ?::TIMESTAMP_NTZ, ?";
+        assert_eq!(
+            conn.format_sql(sql, (ts, ts, 7)),
+            format!("SELECT CAST('{ts}' AS TIMESTAMP_NTZ), '{ts}'::TIMESTAMP_NTZ, 7")
+        );
+        // Older servers do not expose TIMESTAMP_NTZ.
+        if conn
+            .query("SHOW SETTINGS LIKE 'enable_timestamp_ntz'")
+            .one()
+            .await?
+            .is_none()
+        {
+            continue;
+        }
+        conn.exec("SET enable_timestamp_ntz = 1").await?;
+        conn.exec("SET timezone = 'Asia/Shanghai'").await?;
+        let row = conn.query(sql).bind((ts, ts, 7)).one().await?.unwrap();
+        let actual: (NaiveDateTime, NaiveDateTime, i64) = row.try_into()?;
+        assert_eq!(actual, (expected, expected, 7), "{mode}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn select_datetime() {
     let conn = prepare().await;
     let row = conn
