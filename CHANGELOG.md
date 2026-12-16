@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Client-side parameter binding now handles `TIMESTAMP_NTZ` casts. ORM inserts
+  also accept table names containing escaped backticks.
+
 - `Row::from_vec(schema, values)` has been removed. Use `Row::new(schema, values)`
   with the same arguments; construction behavior is unchanged.
 

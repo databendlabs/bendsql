@@ -140,9 +140,8 @@ written as SQL `NULL`. `insert.write()` rejects rows containing `NaN` or
 infinity before buffering them. Rows are written when `insert.end()` is
 awaited. The table name passed to `insert` may be qualified (`db.table`) or
 quoted, but must be a table name only; anything else is rejected. The driver
-uses the Databend PostgreSQL dialect for local validation. With `databend-common-ast`
-0.2.5, use double quotes for names containing a backtick (e.g. `` "has`tick" ``)
-if the server dialect supports them; doubled backticks are not yet recognized.
+uses the Databend PostgreSQL dialect for local validation. Double a backtick
+inside a backtick-quoted name, e.g. ``` db.`has``tick` ```.
 
 `?fields` is expanded only where it appears as a placeholder, not inside
 string literals, quoted names or comments. Values bound to `query_as`

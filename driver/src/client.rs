@@ -828,6 +828,8 @@ mod tests {
             "`User Table`",
             "\"User Table\"",
             "db1.\"has`tick\"",
+            "db1.`has``tick`",
+            "`db``name`.`有``?``号`",
             "\"a\"\"b\"\"c\"",
             "db.`select`",
             "db.user",

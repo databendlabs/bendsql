@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 
 use databend_common_ast::ast::Statement;
-use databend_common_ast::parser::token::TokenKind;
 use databend_common_ast::parser::{parse_sql, tokenize_sql, Dialect};
 use databend_driver_core::error::{Error, Result};
 
@@ -164,33 +163,7 @@ impl Params {
 
 pub(crate) fn parse_statement(sql: &str) -> Option<Statement> {
     let tokens = tokenize_sql(sql).ok()?;
-    // databend-common-ast 0.2.5 splits `a``b` into adjacent backtick tokens.
-    // Only the statement kind and placeholder spans are used from this AST.
-    // Mask the doubled backticks for parsing without changing any byte offsets;
-    // the binder applies those spans to the original SQL, not the masked copy.
-    let mut masked = None;
-    for pair in tokens.windows(2) {
-        let (left, right) = (&pair[0], &pair[1]);
-        if left.span.end == right.span.start
-            && left.kind == TokenKind::LiteralString
-            && right.kind == TokenKind::LiteralString
-            && left.text().starts_with('`')
-            && right.text().starts_with('`')
-        {
-            let boundary = right.span.start as usize;
-            masked
-                .get_or_insert_with(|| sql.to_owned())
-                .replace_range(boundary - 1..boundary + 1, "__");
-        }
-    }
-    let masked_tokens;
-    let tokens = if let Some(masked) = &masked {
-        masked_tokens = tokenize_sql(masked).ok()?;
-        &masked_tokens
-    } else {
-        &tokens
-    };
-    parse_sql(tokens, Dialect::PostgreSQL)
+    parse_sql(&tokens, Dialect::PostgreSQL)
         .ok()
         .map(|(stmt, _)| stmt)
 }
@@ -639,6 +612,24 @@ mod tests {
         let params: Params = (big,).into();
         let json = params.to_json_value();
         assert_eq!(json, serde_json::json!([big]));
+    }
+
+    #[test]
+    fn bind_timestamp_ntz_casts() {
+        let ts = "2025-01-01 12:00:00.123456";
+        assert_eq!(
+            params! {ts, 7}.replace("SELECT CAST(? AS TIMESTAMP_NTZ), '?' AS `a``?`, ? /* ? */"),
+            format!("SELECT CAST('{ts}' AS TIMESTAMP_NTZ), '?' AS `a``?`, 7 /* ? */")
+        );
+        assert_eq!(
+            params! {ts}.replace("SELECT ?::TIMESTAMP_NTZ"),
+            format!("SELECT '{ts}'::TIMESTAMP_NTZ")
+        );
+        assert_eq!(
+            params! {ts => ts, n => 7}
+                .replace("SELECT :ts::TIMESTAMP_NTZ, CAST(:ts AS TIMESTAMP_NTZ), :n, ':ts' -- :n"),
+            format!("SELECT '{ts}'::TIMESTAMP_NTZ, CAST('{ts}' AS TIMESTAMP_NTZ), 7, ':ts' -- :n")
+        );
     }
 
     #[test]

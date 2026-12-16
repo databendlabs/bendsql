@@ -182,7 +182,7 @@ async fn test_orm_quoted_names_and_nullable_floats() -> databend_driver::Result<
             std::process::id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap()
         );
-        let table = format!("{database}.readings");
+        let table = format!("{database}.`sensor``readings`");
         with_test_database(&connection, &database, async {
             connection
                 .exec(&format!(
