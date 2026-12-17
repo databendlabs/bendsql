@@ -63,6 +63,7 @@ use tokio_util::io::ReaderStream;
 use url::Url;
 
 const HEADER_QUERY_ID: &str = "X-DATABEND-QUERY-ID";
+const HEADER_QUERY_ATTEMPT: &str = "X-DATABEND-QUERY-ATTEMPT";
 /// Extra time beyond `wait_time_secs` for retrying `/kill` before registration.
 const KILL_REGISTRATION_SLACK: Duration = Duration::from_secs(2);
 const HEADER_TENANT: &str = "X-DATABEND-TENANT";
@@ -2312,6 +2313,13 @@ impl APIClient {
         // server; a final connect failure then does not make it safe.
         let mut maybe_sent = false;
         let is_submission = matches!(request_kind, RequestKind::QueryStart);
+        if is_submission {
+            // We only resend a submission when no earlier send was dispatched.
+            // It is still attempt 0, even when the HTTP send count increases.
+            request
+                .headers_mut()
+                .insert(HEADER_QUERY_ATTEMPT, HeaderValue::from_static("0"));
+        }
 
         loop {
             attempts += 1;
