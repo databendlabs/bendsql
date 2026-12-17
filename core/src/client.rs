@@ -1160,6 +1160,7 @@ impl APIClient {
                 RequestKind::QueryStart,
                 Some(&mut submission),
                 self.transport.allow_replay(&RequestKind::QueryStart),
+                0,
             )
             .await?;
         // Without a decoded response the query stays owned under this ID.
@@ -1440,7 +1441,14 @@ impl APIClient {
                 // One poll, sent again: count the attempts of both sends.
                 let earlier = response.attempts;
                 response = self
-                    .query_request_helper(request, false, RequestKind::QueryPage)
+                    .query_request_helper_with_replay(
+                        request,
+                        false,
+                        RequestKind::QueryPage,
+                        None,
+                        self.transport.allow_replay(&RequestKind::QueryPage),
+                        earlier,
+                    )
                     .await
                     .map_err(|error| error.add_attempts(earlier))?;
                 response.attempts = response.attempts.saturating_add(earlier);
@@ -1568,7 +1576,14 @@ impl APIClient {
             .build()
             .map_err(Error::from_build)?;
         let response = self
-            .query_request_helper_with_replay(request, true, RequestKind::QueryStart, None, false)
+            .query_request_helper_with_replay(
+                request,
+                true,
+                RequestKind::QueryStart,
+                None,
+                false,
+                0,
+            )
             .await?;
         let (mut resp, mut attempts) = self.decode_detached_query_page(response)?;
         loop {
@@ -2292,6 +2307,7 @@ impl APIClient {
             request_kind,
             None,
             allow_replay,
+            0,
         )
         .await
     }
@@ -2305,6 +2321,7 @@ impl APIClient {
         request_kind: RequestKind,
         mut submission: Option<&mut QuerySubmission<'_>>,
         allow_replay: bool,
+        earlier_page_sends: u32,
     ) -> Result<HttpResponseData> {
         let mut attempts = 0;
         let max_attempts = self.max_attempts;
@@ -2321,7 +2338,17 @@ impl APIClient {
                 .insert(HEADER_QUERY_ATTEMPT, HeaderValue::from_static("0"));
         }
 
+        // A next_uri can also point to /final, which is not a page or poll.
+        let is_page = matches!(request_kind, RequestKind::QueryPage)
+            && !request.url().path().ends_with("/final");
         loop {
+            if is_page {
+                // Each new page or poll starts at zero, including repeated URLs.
+                request.headers_mut().insert(
+                    HEADER_QUERY_ATTEMPT,
+                    HeaderValue::from(earlier_page_sends.saturating_add(attempts)),
+                );
+            }
             attempts += 1;
             // Use the latest Cloud session header on retries, even if the
             // previous response body could not be read.
