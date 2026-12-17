@@ -31,6 +31,7 @@ struct RecordedRequest {
     authorization: Option<String>,
     accept: Option<String>,
     query_id: Option<String>,
+    query_attempt: Option<String>,
 }
 
 type ResponseHandler = dyn Fn(usize, &RecordedRequest) -> (u16, &'static str, String) + Send + Sync;
@@ -205,6 +206,7 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
     let mut authorization = None::<String>;
     let mut accept = None;
     let mut query_id = None;
+    let mut query_attempt = None;
 
     for line in lines {
         if line.is_empty() {
@@ -227,6 +229,8 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
             accept = Some(value);
         } else if key == "x-databend-query-id" {
             query_id = Some(value);
+        } else if key == "x-databend-query-attempt" {
+            assert!(query_attempt.replace(value).is_none());
         }
     }
 
@@ -253,6 +257,7 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
         authorization,
         accept,
         query_id,
+        query_attempt,
     })
 }
 
@@ -326,6 +331,10 @@ async fn password_change_updates_auth_before_final_and_next_query() {
         };
         assert_eq!(req.method, method);
         assert_eq!(req.path, path);
+        assert_eq!(
+            req.query_attempt.as_deref(),
+            (method == "POST").then_some("0")
+        );
         assert_basic_password(req, password);
         (200, "application/json", body)
     });
@@ -372,6 +381,10 @@ async fn password_change_poll_retries_with_new_password_after_401() {
         assert_eq!(req.method, method);
         assert_eq!(req.path, path);
         assert_basic_password(req, password);
+        assert_eq!(
+            req.query_attempt.as_deref(),
+            Some(if idx == 2 { "1" } else { "0" })
+        );
         (status, "application/json", body)
     });
     let (port, requests, server) = spawn_test_server(handler);
@@ -669,6 +682,47 @@ async fn native_login_ignores_session_tokens_and_does_not_refresh_on_401() {
         );
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn page_attempt_resets_after_a_retry() {
+    let handler: Arc<ResponseHandler> = Arc::new(|idx, req| {
+        let page = "/v1/query/query-id/page/1";
+        let next = "/v1/query/query-id/page/2";
+        match idx {
+            0 => (
+                200,
+                "application/json",
+                query_response_with_next_uri("first", page),
+            ),
+            1 if req.path == page => (401, "application/json", unauthorized_json_body()),
+            2 if req.path == page => (
+                200,
+                "application/json",
+                query_response_with_next_uri("middle", next),
+            ),
+            3 if req.path == next => (200, "application/json", ok_query_response("last")),
+            _ => panic!("unexpected request: {req:?}"),
+        }
+    });
+    let (port, requests, server) = spawn_test_server(handler);
+    let token_file = create_temp_token_file("test-token");
+    let dsn = build_dsn(
+        port,
+        2,
+        &format!("access_token_file={}", token_file.display()),
+    );
+    let client = APIClient::new(&dsn, None).await.unwrap();
+    client.query_all("SELECT 1", None).await.unwrap();
+    server.abort();
+    std::fs::remove_file(token_file).unwrap();
+    let sent = requests.lock().unwrap();
+    assert_eq!(
+        sent.iter()
+            .map(|r| r.query_attempt.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("0"), Some("0"), Some("1"), Some("0")]
+    );
 }
 
 #[tokio::test]
@@ -1551,7 +1605,13 @@ async fn retry_401_with_access_token_file_reload_then_success() {
     let result = client.query_all("select 'reloaded'", None).await.unwrap();
 
     assert_eq!(result.data, vec![vec![Some("reloaded".to_string())]]);
-    assert_eq!(requests.lock().unwrap().len(), 2);
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].query_id.as_deref().is_some_and(|id| !id.is_empty()));
+    assert_eq!(sent[0].query_id, sent[1].query_id);
+    for request in sent.iter() {
+        assert_eq!(request.query_attempt.as_deref(), Some("0"));
+    }
 
     server.abort();
     let _ = std::fs::remove_file(&token_file);
