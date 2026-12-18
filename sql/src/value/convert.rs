@@ -790,6 +790,14 @@ mod tests {
             (midpoint + 1) as f32,
             "the case above must be one where rounding twice differs"
         );
+        // Cases from review: both used to round to the lower f32.
+        let v: u64 = 18_014_399_583_223_809;
+        assert_eq!(
+            f32::try_from(Value::from(v)).unwrap().to_bits(),
+            0x5a80_0001
+        );
+        let d = decimal128(10_000_000_596_046_448, 16);
+        assert_eq!(f32::try_from(d).unwrap(), 1.000_000_1_f32);
         // 1 / 3 to 38 digits rounds correctly in both float types.
         let third = decimal128("3".repeat(38).parse().unwrap(), 38);
         assert_eq!(f64::try_from(third.clone()).unwrap(), 1.0 / 3.0);
