@@ -782,6 +782,46 @@ mod tests {
     }
 
     #[test]
+    fn display_empty_binary_array() {
+        let ty = DataType::Array(Box::new(DataType::Binary));
+        let settings = settings(BinaryFormat::Hex);
+        for encoded in ["[]", r#"[""]"#, r#"["",AB,""]"#] {
+            let value = Value::try_from((&ty, encoded.to_string(), &settings)).unwrap();
+            assert_eq!(value.to_string(), encoded);
+        }
+        assert_eq!(Value::Binary(vec![]).to_string(), "");
+    }
+
+    #[test]
+    fn decode_nested_empty_binary() {
+        let ty = DataType::Array(Box::new(DataType::Nullable(Box::new(DataType::Binary))));
+        for (format, encoded, expected) in [
+            (BinaryFormat::Hex, r#"["",AB,NULL,""]"#, vec![0xab]),
+            (
+                BinaryFormat::Base64,
+                r#"["","NULL",NULL,""]"#,
+                vec![0x35, 0x42, 0xcb],
+            ),
+            (
+                BinaryFormat::Utf8,
+                r#"["","a,]""\\n",NULL,""]"#,
+                b"a,]\"\\n".to_vec(),
+            ),
+        ] {
+            let value = Value::try_from((&ty, encoded.to_string(), &settings(format))).unwrap();
+            assert_eq!(
+                value,
+                Value::Array(vec![
+                    Value::Binary(vec![]),
+                    Value::Binary(expected),
+                    Value::Null,
+                    Value::Binary(vec![]),
+                ])
+            );
+        }
+    }
+
+    #[test]
     fn decode_nested_base64_map_binary_key() {
         let mut decoder = ValueDecoder::new(settings(BinaryFormat::Base64));
         let map_ty = DataType::Map(Box::new(DataType::Tuple(vec![

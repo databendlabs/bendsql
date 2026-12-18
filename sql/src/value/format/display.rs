@@ -63,6 +63,7 @@ impl Value {
                 }
             }
             Value::Number(n) => write!(f, "{n}"),
+            Value::Binary(s) if !raw && s.is_empty() => write!(f, "\"\""),
             Value::Binary(s) => write!(f, "{}", hex::encode_upper(s)),
             Value::String(s) | Value::Bitmap(s) | Value::Interval(s) => {
                 if raw {
