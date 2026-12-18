@@ -47,6 +47,27 @@
   `FromRow::query_field_names()` or `ToRow::insert_field_names()`, as appropriate.
   Typed queries now follow the connection's `server_side_params` setting.
 
+### Numeric result conversions
+
+- **Breaking (Rust):** reading a result value as a Rust integer, float or
+  `bool` now fails if the type cannot hold the value, instead of returning a
+  different value. This affects `FromRow` fields, tuple rows,
+  `RowIterator::try_collect` and values inside `Vec`, `Option` and `HashMap`.
+  Integers must fit the target type: an `Int64` of 3000000000 read as `i32`
+  used to return -1294967296. A float or decimal read as an integer must have no
+  fractional part: `-1.9` read as `u8` used to return 0. An `f64` or decimal
+  read as `f32` must not exceed the `f32` range; within it, the value rounds to
+  the nearest `f32`, and a value too small for `f32` rounds to zero. Read wider
+  columns into a wider type, such as `i64` or `f64`.
+- **Breaking (Rust):** `bool` now accepts only booleans and integers 0 and 1.
+  An integer 0 of any width other than `Int8`, such as a `UInt8` flag column,
+  used to read as `true`. Floats and decimals are rejected.
+- Decimals can now be read as integers, when integral, and as floats. Integers
+  above 2^53 read as `f64` still round. Dates still read as their day count
+  since 1970-01-01. A decimal whose scale exceeds its type's maximum, such as
+  an Arrow decimal with a negative scale, cannot be converted.
+- Conversion errors name the target type, such as `i64`, instead of `number`.
+
 ### Flight SQL removed
 
 - BendSQL, the Rust driver and the Python and Node.js bindings now connect only
