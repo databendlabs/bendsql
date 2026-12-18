@@ -12,6 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod display;
+pub(crate) mod display;
 mod into_string;
 mod to_sql_string;

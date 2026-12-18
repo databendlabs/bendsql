@@ -142,6 +142,28 @@ async fn select_boolean() {
 }
 
 #[tokio::test]
+async fn select_numbers_convert_only_when_exact() {
+    let conn = prepare().await;
+    // Integer 0/1 flags, such as a UInt8 column, read as booleans.
+    let row = conn
+        .query("select to_uint8(0), to_uint8(1), 3000000000::Int64, 2.5::Float64")
+        .one()
+        .await
+        .unwrap()
+        .unwrap();
+    let (off, on, big, ratio): (bool, bool, i64, f64) = row.clone().try_into().unwrap();
+    assert_eq!((off, on, big, ratio), (false, true, 3_000_000_000, 2.5));
+    // A value the target type cannot hold is an error, not a truncated value.
+    let error = <(bool, bool, i32, f64)>::try_from(row.clone()).unwrap_err();
+    assert!(error.to_string().contains("out of range"), "{error}");
+    let error = <(bool, bool, i64, i64)>::try_from(row).unwrap_err();
+    assert!(
+        error.to_string().contains("has a fractional part"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn select_u16() {
     let conn = prepare().await;
     let row = conn.query("select to_uint16(15532)").one().await.unwrap();

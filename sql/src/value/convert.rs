@@ -17,58 +17,178 @@ use chrono_tz::Tz;
 use std::collections::HashMap;
 use std::hash::Hash;
 
+use ethnum::i256;
+
 use crate::error::{conversion_cause, Error, FromValueError, Result};
+use crate::value::format::display::{display_decimal_128, display_decimal_256};
 
 use super::{date_from_day_count, NumberValue, Value, DAYS_FROM_CE};
 
-impl TryFrom<Value> for bool {
-    type Error = Error;
-    fn try_from(val: Value) -> Result<Self> {
-        match val {
-            Value::Boolean(b) => Ok(b),
-            Value::Number(n) => Ok(n != NumberValue::Int8(0)),
-            _ => Err(FromValueError::new("bool", format!("{val:?}")).into()),
+// Numeric conversions succeed only when the target type can hold the value:
+// integers must be in range, and a float or decimal read as an integer must
+// have no fractional part. Reading an integer or decimal as a float may round.
+
+const OUT_OF_RANGE: &str = "out of range";
+const FRACTIONAL: &str = "has a fractional part";
+
+fn conversion_error(target: &'static str, val: &Value, reason: Option<&str>) -> Error {
+    let error = FromValueError::new(target, format!("{val:?}"));
+    match reason {
+        Some(reason) => error.with_message(reason.to_owned()).into(),
+        None => error.into(),
+    }
+}
+
+/// The exact integer that `n` holds, or why it holds none.
+fn exact_integer(n: &NumberValue) -> std::result::Result<i128, &'static str> {
+    match *n {
+        NumberValue::Int8(v) => Ok(v.into()),
+        NumberValue::Int16(v) => Ok(v.into()),
+        NumberValue::Int32(v) => Ok(v.into()),
+        NumberValue::Int64(v) => Ok(v.into()),
+        NumberValue::UInt8(v) => Ok(v.into()),
+        NumberValue::UInt16(v) => Ok(v.into()),
+        NumberValue::UInt32(v) => Ok(v.into()),
+        NumberValue::UInt64(v) => Ok(v.into()),
+        NumberValue::Float32(v) => float_integer(v.into()),
+        NumberValue::Float64(v) => float_integer(v),
+        NumberValue::Decimal64(v, size) => decimal_integer(v.into(), size.scale),
+        NumberValue::Decimal128(v, size) => decimal_integer(v, size.scale),
+        NumberValue::Decimal256(v, size) => {
+            let Some(factor) = i256::new(10).checked_pow(size.scale.into()) else {
+                // Every unscaled value is smaller than 10^scale.
+                return if v == i256::ZERO {
+                    Ok(0)
+                } else {
+                    Err(FRACTIONAL)
+                };
+            };
+            if v % factor != i256::ZERO {
+                return Err(FRACTIONAL);
+            }
+            i128::try_from(v / factor).map_err(|_| OUT_OF_RANGE)
         }
     }
 }
 
-// This macro implements TryFrom for NumberValue
-macro_rules! impl_try_from_number_value {
+fn float_integer(v: f64) -> std::result::Result<i128, &'static str> {
+    // 2^127 is exactly representable, so every integral float below it fits.
+    let limit = 2f64.powi(127);
+    if !v.is_finite() {
+        Err("is not finite")
+    } else if v.fract() != 0.0 {
+        Err(FRACTIONAL)
+    } else if (-limit..limit).contains(&v) {
+        Ok(v as i128)
+    } else {
+        Err(OUT_OF_RANGE)
+    }
+}
+
+fn decimal_integer(v: i128, scale: u8) -> std::result::Result<i128, &'static str> {
+    let Some(factor) = 10i128.checked_pow(scale.into()) else {
+        // Every unscaled value is smaller than 10^scale.
+        return if v == 0 { Ok(0) } else { Err(FRACTIONAL) };
+    };
+    if v % factor != 0 {
+        return Err(FRACTIONAL);
+    }
+    Ok(v / factor)
+}
+
+/// The value as an `f64`, or `None` if it is not numeric.
+fn float_value(val: &Value) -> Option<f64> {
+    let parse = |text: String| text.parse::<f64>().expect("decimal text is a number");
+    let v = match val {
+        Value::Number(NumberValue::Float32(v)) => (*v).into(),
+        Value::Number(NumberValue::Float64(v)) => *v,
+        Value::Number(NumberValue::Decimal64(v, size)) => {
+            parse(display_decimal_128((*v).into(), size.scale))
+        }
+        Value::Number(NumberValue::Decimal128(v, size)) => {
+            parse(display_decimal_128(*v, size.scale))
+        }
+        Value::Number(NumberValue::Decimal256(v, size)) => {
+            parse(display_decimal_256(*v, size.scale))
+        }
+        // Integers above 2^53 round to the nearest float.
+        Value::Number(n) => exact_integer(n).expect("integer variant") as f64,
+        // A date is its day count since 1970-01-01.
+        Value::Date(d) => (*d).into(),
+        _ => return None,
+    };
+    Some(v)
+}
+
+impl TryFrom<Value> for bool {
+    type Error = Error;
+    fn try_from(val: Value) -> Result<Self> {
+        match &val {
+            Value::Boolean(b) => Ok(*b),
+            // Integer columns, such as a UInt8 flag, hold 0 or 1.
+            Value::Number(
+                n @ (NumberValue::Int8(_)
+                | NumberValue::Int16(_)
+                | NumberValue::Int32(_)
+                | NumberValue::Int64(_)
+                | NumberValue::UInt8(_)
+                | NumberValue::UInt16(_)
+                | NumberValue::UInt32(_)
+                | NumberValue::UInt64(_)),
+            ) => match exact_integer(n) {
+                Ok(0) => Ok(false),
+                Ok(1) => Ok(true),
+                _ => Err(conversion_error("bool", &val, Some("expected 0 or 1"))),
+            },
+            _ => Err(conversion_error("bool", &val, None)),
+        }
+    }
+}
+
+macro_rules! impl_try_from_value_for_integer {
     ($($t:ty),*) => {
         $(
             impl TryFrom<Value> for $t {
                 type Error = Error;
                 fn try_from(val: Value) -> Result<Self> {
-                    match val {
-                        Value::Number(NumberValue::Int8(i)) => Ok(i as $t),
-                        Value::Number(NumberValue::Int16(i)) => Ok(i as $t),
-                        Value::Number(NumberValue::Int32(i)) => Ok(i as $t),
-                        Value::Number(NumberValue::Int64(i)) => Ok(i as $t),
-                        Value::Number(NumberValue::UInt8(i)) => Ok(i as $t),
-                        Value::Number(NumberValue::UInt16(i)) => Ok(i as $t),
-                        Value::Number(NumberValue::UInt32(i)) => Ok(i as $t),
-                        Value::Number(NumberValue::UInt64(i)) => Ok(i as $t),
-                        Value::Number(NumberValue::Float32(i)) => Ok(i as $t),
-                        Value::Number(NumberValue::Float64(i)) => Ok(i as $t),
-                        Value::Date(i) => Ok(i as $t),
-                        _ => Err(FromValueError::new("number", format!("{:?}", val)).into()),
-                    }
+                    let integer = match &val {
+                        Value::Number(n) => exact_integer(n),
+                        // A date is its day count since 1970-01-01.
+                        Value::Date(d) => Ok((*d).into()),
+                        _ => return Err(conversion_error(stringify!($t), &val, None)),
+                    };
+                    integer
+                        .and_then(|i| <$t>::try_from(i).map_err(|_| OUT_OF_RANGE))
+                        .map_err(|reason| conversion_error(stringify!($t), &val, Some(reason)))
                 }
             }
         )*
     };
 }
 
-impl_try_from_number_value!(u8);
-impl_try_from_number_value!(u16);
-impl_try_from_number_value!(u32);
-impl_try_from_number_value!(u64);
-impl_try_from_number_value!(i8);
-impl_try_from_number_value!(i16);
-impl_try_from_number_value!(i32);
-impl_try_from_number_value!(i64);
-impl_try_from_number_value!(f32);
-impl_try_from_number_value!(f64);
+impl_try_from_value_for_integer!(u8, u16, u32, u64, i8, i16, i32, i64);
+
+impl TryFrom<Value> for f64 {
+    type Error = Error;
+    fn try_from(val: Value) -> Result<Self> {
+        float_value(&val).ok_or_else(|| conversion_error("f64", &val, None))
+    }
+}
+
+impl TryFrom<Value> for f32 {
+    type Error = Error;
+    fn try_from(val: Value) -> Result<Self> {
+        if let Value::Number(NumberValue::Float32(v)) = val {
+            return Ok(v);
+        }
+        let v = float_value(&val).ok_or_else(|| conversion_error("f32", &val, None))?;
+        // NaN and infinities carry over; finite values must fit.
+        if v.is_finite() && v.abs() > f64::from(f32::MAX) {
+            return Err(conversion_error("f32", &val, Some(OUT_OF_RANGE)));
+        }
+        Ok(v as f32)
+    }
+}
 
 impl TryFrom<Value> for NaiveDateTime {
     type Error = Error;
@@ -495,5 +615,173 @@ impl From<&DateTime<chrono::Utc>> for Value {
 impl From<&f64> for Value {
     fn from(n: &f64) -> Self {
         Value::Number(NumberValue::Float64(*n))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_client::schema::DecimalSize;
+
+    use super::*;
+
+    fn number(n: NumberValue) -> Value {
+        Value::Number(n)
+    }
+
+    fn decimal128(v: i128, scale: u8) -> Value {
+        number(NumberValue::Decimal128(
+            v,
+            DecimalSize {
+                precision: 38,
+                scale,
+            },
+        ))
+    }
+
+    fn decimal256(v: i256, scale: u8) -> Value {
+        number(NumberValue::Decimal256(
+            v,
+            DecimalSize {
+                precision: 76,
+                scale,
+            },
+        ))
+    }
+
+    fn rejects<T>(val: Value, reason: &str)
+    where
+        T: TryFrom<Value, Error = Error> + std::fmt::Debug,
+    {
+        let text = format!("{val:?}");
+        let error = T::try_from(val).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains(std::any::type_name::<T>()) && message.contains(reason),
+            "{text}: {message}"
+        );
+    }
+
+    #[test]
+    fn integers_must_be_in_range() {
+        assert_eq!(
+            i8::try_from(number(NumberValue::Int8(i8::MIN))).unwrap(),
+            i8::MIN
+        );
+        assert_eq!(
+            u64::try_from(number(NumberValue::UInt64(u64::MAX))).unwrap(),
+            u64::MAX
+        );
+        assert_eq!(
+            i64::try_from(number(NumberValue::UInt32(u32::MAX))).unwrap(),
+            i64::from(u32::MAX)
+        );
+        assert_eq!(u8::try_from(number(NumberValue::Int64(255))).unwrap(), 255);
+
+        rejects::<i32>(number(NumberValue::Int64(3_000_000_000)), OUT_OF_RANGE);
+        rejects::<u32>(number(NumberValue::Int32(-1)), OUT_OF_RANGE);
+        rejects::<i64>(number(NumberValue::UInt64(u64::MAX)), OUT_OF_RANGE);
+        rejects::<u8>(number(NumberValue::UInt16(256)), OUT_OF_RANGE);
+    }
+
+    #[test]
+    fn floats_become_integers_only_when_integral() {
+        assert_eq!(
+            i32::try_from(number(NumberValue::Float64(-3.0))).unwrap(),
+            -3
+        );
+        assert_eq!(u8::try_from(number(NumberValue::Float32(2.0))).unwrap(), 2);
+
+        rejects::<u8>(number(NumberValue::Float64(-1.9)), FRACTIONAL);
+        rejects::<i64>(number(NumberValue::Float64(3.5)), FRACTIONAL);
+        rejects::<u8>(number(NumberValue::Float64(-1.0)), OUT_OF_RANGE);
+        rejects::<i64>(number(NumberValue::Float64(1e20)), OUT_OF_RANGE);
+        rejects::<i64>(number(NumberValue::Float64(1e300)), OUT_OF_RANGE);
+        rejects::<i64>(number(NumberValue::Float64(f64::NAN)), "is not finite");
+        rejects::<i32>(number(NumberValue::Float32(f32::INFINITY)), "is not finite");
+    }
+
+    #[test]
+    fn decimals_become_integers_only_when_integral() {
+        assert_eq!(i64::try_from(decimal128(12300, 2)).unwrap(), 123);
+        assert_eq!(i32::try_from(decimal128(-500, 1)).unwrap(), -50);
+        assert_eq!(u8::try_from(decimal128(0, 38)).unwrap(), 0);
+        let digits = i256::from_str_radix("1".repeat(40).as_str(), 10).unwrap();
+        assert_eq!(
+            u64::try_from(decimal256(i256::new(42) * i256::new(10).pow(30), 30)).unwrap(),
+            42
+        );
+
+        rejects::<i64>(decimal128(12345, 2), FRACTIONAL);
+        rejects::<i64>(decimal128(1, 38), FRACTIONAL);
+        rejects::<i8>(decimal128(12800, 2), OUT_OF_RANGE);
+        rejects::<u64>(decimal256(digits, 0), OUT_OF_RANGE);
+        rejects::<u64>(decimal256(digits, 1), FRACTIONAL);
+    }
+
+    #[test]
+    fn numbers_become_floats() {
+        assert_eq!(f64::try_from(number(NumberValue::Int32(-7))).unwrap(), -7.0);
+        // Integers above 2^53 round instead of failing.
+        assert_eq!(
+            f64::try_from(number(NumberValue::UInt64(u64::MAX))).unwrap(),
+            u64::MAX as f64
+        );
+        assert_eq!(f64::try_from(decimal128(12345, 2)).unwrap(), 123.45);
+        assert_eq!(f32::try_from(decimal128(-25, 1)).unwrap(), -2.5);
+        assert_eq!(
+            f32::try_from(number(NumberValue::Float64(1.5))).unwrap(),
+            1.5
+        );
+        assert!(f32::try_from(number(NumberValue::Float64(f64::NAN)))
+            .unwrap()
+            .is_nan());
+        assert_eq!(
+            f32::try_from(number(NumberValue::Float64(f64::NEG_INFINITY))).unwrap(),
+            f32::NEG_INFINITY
+        );
+
+        rejects::<f32>(number(NumberValue::Float64(1e39)), OUT_OF_RANGE);
+        rejects::<f32>(decimal256(i256::new(10).pow(40), 0), OUT_OF_RANGE);
+        rejects::<f64>(Value::String("1".into()), "String");
+    }
+
+    #[test]
+    fn bools_accept_only_booleans_and_integer_flags() {
+        assert!(bool::try_from(Value::Boolean(true)).unwrap());
+        assert!(!bool::try_from(number(NumberValue::UInt8(0))).unwrap());
+        assert!(!bool::try_from(number(NumberValue::Int32(0))).unwrap());
+        assert!(bool::try_from(number(NumberValue::UInt64(1))).unwrap());
+
+        rejects::<bool>(number(NumberValue::UInt8(2)), "expected 0 or 1");
+        rejects::<bool>(number(NumberValue::Int8(-1)), "expected 0 or 1");
+        rejects::<bool>(number(NumberValue::Float64(0.0)), "Float64");
+        rejects::<bool>(decimal128(1, 0), "Decimal128");
+    }
+
+    #[test]
+    fn dates_are_day_counts() {
+        assert_eq!(i32::try_from(Value::Date(19444)).unwrap(), 19444);
+        assert_eq!(f64::try_from(Value::Date(-1)).unwrap(), -1.0);
+        rejects::<u8>(Value::Date(19444), OUT_OF_RANGE);
+        rejects::<u32>(Value::Date(-1), OUT_OF_RANGE);
+    }
+
+    #[test]
+    fn nested_values_use_the_same_checks() {
+        assert_eq!(
+            Vec::<u8>::try_from(Value::Binary(vec![200])).unwrap(),
+            [200]
+        );
+        assert_eq!(Option::<i32>::try_from(Value::Null).unwrap(), None);
+        for message in [
+            Vec::<i8>::try_from(Value::Binary(vec![200]))
+                .unwrap_err()
+                .to_string(),
+            Option::<i32>::try_from(number(NumberValue::Int64(i64::MAX)))
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(message.contains(OUT_OF_RANGE), "{message}");
+        }
     }
 }
