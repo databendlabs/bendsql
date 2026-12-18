@@ -63,7 +63,8 @@
   used to read as `true`. Floats and decimals are rejected.
 - Decimals can now be read as integers, when integral, and as floats. Integers
   above 2^53 read as `f64` still round. Dates still read as their day count
-  since 1970-01-01.
+  since 1970-01-01. A decimal whose scale exceeds its type's maximum, such as
+  an Arrow decimal with a negative scale, cannot be converted.
 - Conversion errors name the target type, such as `i64`, instead of `number`.
 
 ### Flight SQL removed

@@ -17,21 +17,25 @@ use chrono_tz::Tz;
 use std::collections::HashMap;
 use std::hash::Hash;
 
+use databend_client::schema::DecimalSize;
 use ethnum::i256;
 
 use crate::error::{conversion_cause, Error, FromValueError, Result};
-use crate::value::format::display::{display_decimal_128, display_decimal_256};
 
 use super::{date_from_day_count, NumberValue, Value, DAYS_FROM_CE};
 
 // Numeric conversions succeed only when the target type can hold the value:
 // integers must be in range, and a float or decimal read as an integer must
-// have no fractional part. Reading an integer or decimal as a float may round.
+// have no fractional part. A value in a float target's range is rounded once,
+// directly to the target type.
 
 const OUT_OF_RANGE: &str = "out of range";
 const FRACTIONAL: &str = "has a fractional part";
+const UNSUPPORTED_SCALE: &str = "has an unsupported decimal scale";
 
-fn conversion_error(target: &'static str, val: &Value, reason: Option<&str>) -> Error {
+type Reason = &'static str;
+
+fn conversion_error(target: &'static str, val: &Value, reason: Option<Reason>) -> Error {
     let error = FromValueError::new(target, format!("{val:?}"));
     match reason {
         Some(reason) => error.with_message(reason.to_owned()).into(),
@@ -39,8 +43,18 @@ fn conversion_error(target: &'static str, val: &Value, reason: Option<&str>) -> 
     }
 }
 
+/// A decimal's unscaled value and scale. The scale must fit the backing type
+/// (`max_scale` digits). The Arrow decoder stores negative scales, which it
+/// does not support, as large `u8` values, so they are rejected here.
+fn decimal(v: i256, size: DecimalSize, max_scale: u8) -> std::result::Result<(i256, u32), Reason> {
+    if size.scale > max_scale {
+        return Err(UNSUPPORTED_SCALE);
+    }
+    Ok((v, size.scale.into()))
+}
+
 /// The exact integer that `n` holds, or why it holds none.
-fn exact_integer(n: &NumberValue) -> std::result::Result<i128, &'static str> {
+fn exact_integer(n: &NumberValue) -> std::result::Result<i128, Reason> {
     match *n {
         NumberValue::Int8(v) => Ok(v.into()),
         NumberValue::Int16(v) => Ok(v.into()),
@@ -52,26 +66,13 @@ fn exact_integer(n: &NumberValue) -> std::result::Result<i128, &'static str> {
         NumberValue::UInt64(v) => Ok(v.into()),
         NumberValue::Float32(v) => float_integer(v.into()),
         NumberValue::Float64(v) => float_integer(v),
-        NumberValue::Decimal64(v, size) => decimal_integer(v.into(), size.scale),
-        NumberValue::Decimal128(v, size) => decimal_integer(v, size.scale),
-        NumberValue::Decimal256(v, size) => {
-            let Some(factor) = i256::new(10).checked_pow(size.scale.into()) else {
-                // Every unscaled value is smaller than 10^scale.
-                return if v == i256::ZERO {
-                    Ok(0)
-                } else {
-                    Err(FRACTIONAL)
-                };
-            };
-            if v % factor != i256::ZERO {
-                return Err(FRACTIONAL);
-            }
-            i128::try_from(v / factor).map_err(|_| OUT_OF_RANGE)
-        }
+        NumberValue::Decimal64(v, size) => decimal_integer(decimal(i256::new(v.into()), size, 38)?),
+        NumberValue::Decimal128(v, size) => decimal_integer(decimal(i256::new(v), size, 38)?),
+        NumberValue::Decimal256(v, size) => decimal_integer(decimal(v, size, 76)?),
     }
 }
 
-fn float_integer(v: f64) -> std::result::Result<i128, &'static str> {
+fn float_integer(v: f64) -> std::result::Result<i128, Reason> {
     // 2^127 is exactly representable, so every integral float below it fits.
     let limit = 2f64.powi(127);
     if !v.is_finite() {
@@ -85,40 +86,89 @@ fn float_integer(v: f64) -> std::result::Result<i128, &'static str> {
     }
 }
 
-fn decimal_integer(v: i128, scale: u8) -> std::result::Result<i128, &'static str> {
-    let Some(factor) = 10i128.checked_pow(scale.into()) else {
-        // Every unscaled value is smaller than 10^scale.
-        return if v == 0 { Ok(0) } else { Err(FRACTIONAL) };
-    };
-    if v % factor != 0 {
+/// `v / 10^scale` if it is an integer. `scale` is at most 76, so `10^scale`
+/// fits an `i256`.
+fn decimal_integer((v, scale): (i256, u32)) -> std::result::Result<i128, Reason> {
+    let factor = i256::new(10).pow(scale);
+    if v % factor != i256::ZERO {
         return Err(FRACTIONAL);
     }
-    Ok(v / factor)
+    i128::try_from(v / factor).map_err(|_| OUT_OF_RANGE)
 }
 
-/// The value as an `f64`, or `None` if it is not numeric.
-fn float_value(val: &Value) -> Option<f64> {
-    let parse = |text: String| text.parse::<f64>().expect("decimal text is a number");
-    let v = match val {
-        Value::Number(NumberValue::Float32(v)) => (*v).into(),
-        Value::Number(NumberValue::Float64(v)) => *v,
-        Value::Number(NumberValue::Decimal64(v, size)) => {
-            parse(display_decimal_128((*v).into(), size.scale))
-        }
-        Value::Number(NumberValue::Decimal128(v, size)) => {
-            parse(display_decimal_128(*v, size.scale))
-        }
-        Value::Number(NumberValue::Decimal256(v, size)) => {
-            parse(display_decimal_256(*v, size.scale))
-        }
-        // Integers above 2^53 round to the nearest float.
-        Value::Number(n) => exact_integer(n).expect("integer variant") as f64,
-        // A date is its day count since 1970-01-01.
-        Value::Date(d) => (*d).into(),
-        _ => return None,
-    };
-    Some(v)
+/// `f32::MAX` as an exact integer: (2^24 - 1) * 2^104.
+fn f32_max() -> i256 {
+    i256::new((1 << 24) - 1) << 104
 }
+
+/// Whether `v / 10^scale` lies within `[-max, max]`, compared exactly.
+fn decimal_within((v, scale): (i256, u32), max: i256) -> bool {
+    match max.checked_mul(i256::new(10).pow(scale)) {
+        Some(limit) => -limit <= v && v <= limit,
+        // The limit exceeds every i256, so every unscaled value is within it.
+        None => true,
+    }
+}
+
+// Each float target converts its source directly, so the result is rounded
+// once. `$max` is the target's largest finite value as an exact integer, or
+// `None` if every decimal is within range.
+macro_rules! impl_try_from_value_for_float {
+    ($t:ty, $max:expr) => {
+        impl TryFrom<Value> for $t {
+            type Error = Error;
+            fn try_from(val: Value) -> Result<Self> {
+                let error = |reason| conversion_error(stringify!($t), &val, reason);
+                let from_decimal = |parts: std::result::Result<(i256, u32), Reason>| {
+                    let parts = parts.map_err(|reason| error(Some(reason)))?;
+                    let max: Option<i256> = $max;
+                    if max.is_some_and(|max| !decimal_within(parts, max)) {
+                        return Err(error(Some(OUT_OF_RANGE)));
+                    }
+                    // The exact decimal text parses to the correctly rounded value.
+                    let (v, scale) = parts;
+                    Ok(format!("{v}e-{scale}")
+                        .parse::<$t>()
+                        .expect("decimal text is a number"))
+                };
+                let n = match &val {
+                    Value::Number(n) => n,
+                    // A date is its day count since 1970-01-01.
+                    Value::Date(d) => return Ok(*d as $t),
+                    _ => return Err(error(None)),
+                };
+                Ok(match *n {
+                    NumberValue::Int8(v) => v as $t,
+                    NumberValue::Int16(v) => v as $t,
+                    NumberValue::Int32(v) => v as $t,
+                    NumberValue::Int64(v) => v as $t,
+                    NumberValue::UInt8(v) => v as $t,
+                    NumberValue::UInt16(v) => v as $t,
+                    NumberValue::UInt32(v) => v as $t,
+                    NumberValue::UInt64(v) => v as $t,
+                    NumberValue::Float32(v) => v as $t,
+                    NumberValue::Float64(v) => {
+                        // NaN and infinities carry over; finite values must fit.
+                        if v.is_finite() && v.abs() > <$t>::MAX as f64 {
+                            return Err(error(Some(OUT_OF_RANGE)));
+                        }
+                        v as $t
+                    }
+                    NumberValue::Decimal64(v, size) => {
+                        from_decimal(decimal(i256::new(v.into()), size, 38))?
+                    }
+                    NumberValue::Decimal128(v, size) => {
+                        from_decimal(decimal(i256::new(v), size, 38))?
+                    }
+                    NumberValue::Decimal256(v, size) => from_decimal(decimal(v, size, 76))?,
+                })
+            }
+        }
+    };
+}
+
+impl_try_from_value_for_float!(f32, Some(f32_max()));
+impl_try_from_value_for_float!(f64, None);
 
 impl TryFrom<Value> for bool {
     type Error = Error;
@@ -167,28 +217,6 @@ macro_rules! impl_try_from_value_for_integer {
 }
 
 impl_try_from_value_for_integer!(u8, u16, u32, u64, i8, i16, i32, i64);
-
-impl TryFrom<Value> for f64 {
-    type Error = Error;
-    fn try_from(val: Value) -> Result<Self> {
-        float_value(&val).ok_or_else(|| conversion_error("f64", &val, None))
-    }
-}
-
-impl TryFrom<Value> for f32 {
-    type Error = Error;
-    fn try_from(val: Value) -> Result<Self> {
-        if let Value::Number(NumberValue::Float32(v)) = val {
-            return Ok(v);
-        }
-        let v = float_value(&val).ok_or_else(|| conversion_error("f32", &val, None))?;
-        // NaN and infinities carry over; finite values must fit.
-        if v.is_finite() && v.abs() > f64::from(f32::MAX) {
-            return Err(conversion_error("f32", &val, Some(OUT_OF_RANGE)));
-        }
-        Ok(v as f32)
-    }
-}
 
 impl TryFrom<Value> for NaiveDateTime {
     type Error = Error;
@@ -620,8 +648,6 @@ impl From<&f64> for Value {
 
 #[cfg(test)]
 mod tests {
-    use databend_client::schema::DecimalSize;
-
     use super::*;
 
     fn number(n: NumberValue) -> Value {
@@ -743,6 +769,86 @@ mod tests {
         rejects::<f32>(number(NumberValue::Float64(1e39)), OUT_OF_RANGE);
         rejects::<f32>(decimal256(i256::new(10).pow(40), 0), OUT_OF_RANGE);
         rejects::<f64>(Value::String("1".into()), "String");
+    }
+
+    #[test]
+    fn floats_are_rounded_once() {
+        // 2^60 + 2^36 is halfway between two adjacent f32 values. Rounding the
+        // neighbors through f64 first would round both to the lower f32.
+        let midpoint: u64 = (1 << 60) + (1 << 36);
+        for x in [midpoint - 1, midpoint, midpoint + 1] {
+            assert_eq!(f32::try_from(Value::from(x)).unwrap(), x as f32, "{x}");
+            assert_eq!(f64::try_from(Value::from(x)).unwrap(), x as f64, "{x}");
+            let signed = -(x as i64);
+            assert_eq!(f32::try_from(Value::from(signed)).unwrap(), signed as f32);
+            let exact = i128::from(x);
+            assert_eq!(f32::try_from(decimal128(exact, 0)).unwrap(), x as f32);
+            assert_eq!(f32::try_from(decimal128(-exact, 0)).unwrap(), signed as f32);
+        }
+        assert_ne!(
+            ((midpoint + 1) as f64) as f32,
+            (midpoint + 1) as f32,
+            "the case above must be one where rounding twice differs"
+        );
+        // 1 / 3 to 38 digits rounds correctly in both float types.
+        let third = decimal128("3".repeat(38).parse().unwrap(), 38);
+        assert_eq!(f64::try_from(third.clone()).unwrap(), 1.0 / 3.0);
+        assert_eq!(f32::try_from(third).unwrap(), 1.0f32 / 3.0);
+    }
+
+    #[test]
+    fn decimal_f32_range_is_exact() {
+        let max = f32_max();
+        assert_eq!(max.to_string(), format!("{:.0}", f32::MAX));
+        for (unscaled, scale, ok) in [
+            (max, 0, true),
+            (max + 1, 0, false),
+            (-max, 0, true),
+            (-max - 1, 0, false),
+            (max * 10, 1, true),
+            (max * 10 + 1, 1, false),
+            (-max * 10 - 1, 1, false),
+        ] {
+            let value = decimal256(unscaled, scale);
+            match f32::try_from(value.clone()) {
+                Ok(v) if ok => assert_eq!(v.abs(), f32::MAX, "{value:?}"),
+                Ok(v) => panic!("{value:?} converted to {v}"),
+                Err(_) if ok => panic!("{value:?} was rejected"),
+                Err(_) => rejects::<f32>(value, OUT_OF_RANGE),
+            }
+        }
+        // Every decimal is within the f64 range.
+        assert_eq!(
+            f64::try_from(decimal256(max + 1, 0)).unwrap(),
+            f64::from(f32::MAX)
+        );
+    }
+
+    #[test]
+    fn unsupported_decimal_scales_are_errors() {
+        // Scale 255 is how the Arrow decoder stores a negative scale of -1.
+        let cases = [
+            number(NumberValue::Decimal64(
+                10,
+                DecimalSize {
+                    precision: 18,
+                    scale: 39,
+                },
+            )),
+            decimal128(10, 39),
+            decimal128(10, 255),
+            decimal256(i256::new(10), 77),
+            decimal256(i256::new(10), 255),
+        ];
+        for value in cases {
+            rejects::<f64>(value.clone(), UNSUPPORTED_SCALE);
+            rejects::<f32>(value.clone(), UNSUPPORTED_SCALE);
+            rejects::<i64>(value, UNSUPPORTED_SCALE);
+        }
+        // The largest supported scales still convert.
+        assert_eq!(f64::try_from(decimal128(1, 38)).unwrap(), 1e-38);
+        assert_eq!(f64::try_from(decimal256(i256::new(1), 76)).unwrap(), 1e-76);
+        assert_eq!(i64::try_from(decimal256(i256::ZERO, 76)).unwrap(), 0);
     }
 
     #[test]

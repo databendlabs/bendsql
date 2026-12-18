@@ -522,6 +522,28 @@ mod tests {
     }
 
     #[test]
+    fn negative_scale_decimal_fails_to_convert_without_panicking() {
+        // Arrow allows negative scales; the decoder does not support them yet,
+        // so converting such a value must return an error.
+        let field = ArrowField::new("d", ArrowDataType::Decimal128(10, -1), false);
+        let array: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![10])
+                .with_precision_and_scale(10, -1)
+                .unwrap(),
+        );
+        let settings = ResultFormatSettings::default();
+        let value = Value::try_from((&field, &array, 0, &settings)).unwrap();
+        for result in [
+            f64::try_from(value.clone()).map(|_| ()),
+            f32::try_from(value.clone()).map(|_| ()),
+            i64::try_from(value).map(|_| ()),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("unsupported decimal scale"), "{error}");
+        }
+    }
+
+    #[test]
     fn decode_timestamp_ntz_ignores_session_timezone() {
         let field = ArrowField::new(
             "ts",
