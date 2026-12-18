@@ -226,13 +226,27 @@ hand, implement `FromRow::from_row` and `FromRow::query_field_names`, or
 | `BIGINT`    | `i64`,`u64`             |
 | `FLOAT`     | `f32`                   |
 | `DOUBLE`    | `f64`                   |
-| `DECIMAL`   | `String`                |
+| `DECIMAL`   | `String`, integers, `f32`, `f64` |
 | `DATE`      | `chrono::NaiveDate`     |
 | `TIMESTAMP` | `chrono::NaiveDateTime`, `chrono::DateTime<chrono_tz::Tz>`, `chrono::DateTime<chrono::Utc>` |
 | `TIMESTAMP_TZ` | `chrono::DateTime<chrono::FixedOffset>`, `chrono::DateTime<chrono::Utc>` |
 | `TIMESTAMP_NTZ` | `chrono::NaiveDateTime` |
 | `VARCHAR`   | `String`                |
 | `BINARY`    | `Vec<u8>`               |
+
+### Numeric conversions
+
+A field's numeric type does not have to match its column's type. For example,
+`count(*)` returns `UInt64`, which can be read as `i64` or `i32` when the count
+fits. A conversion succeeds only when the field type can hold the value:
+
+- An integer type accepts an integer, float or decimal that is in range and has
+  no fractional part. Otherwise the read fails with `out of range` or
+  `has a fractional part`.
+- `f32` and `f64` accept integers, floats and decimals, rounding to the nearest
+  value. `f32` rejects finite values beyond its range.
+- `bool` accepts booleans and the integers 0 and 1.
+- `DATE` can also be read as a number: its days since 1970-01-01.
 
 ### Date and timestamp representation
 
