@@ -55,9 +55,10 @@
   `RowIterator::try_collect` and values inside `Vec`, `Option` and `HashMap`.
   Integers must fit the target type: an `Int64` of 3000000000 read as `i32`
   used to return -1294967296. A float or decimal read as an integer must have no
-  fractional part: `-1.9` read as `u8` used to return 0. An `f64` read as `f32`
-  must be within the `f32` range. Read wider columns into a wider type, such
-  as `i64` or `f64`.
+  fractional part: `-1.9` read as `u8` used to return 0. An `f64` or decimal
+  read as `f32` must not exceed the `f32` range; within it, the value rounds to
+  the nearest `f32`, and a value too small for `f32` rounds to zero. Read wider
+  columns into a wider type, such as `i64` or `f64`.
 - **Breaking (Rust):** `bool` now accepts only booleans and integers 0 and 1.
   An integer 0 of any width other than `Int8`, such as a `UInt8` flag column,
   used to read as `true`. Floats and decimals are rejected.

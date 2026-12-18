@@ -27,7 +27,7 @@ use super::{date_from_day_count, NumberValue, Value, DAYS_FROM_CE};
 // Numeric conversions succeed only when the target type can hold the value:
 // integers must be in range, and a float or decimal read as an integer must
 // have no fractional part. A value in a float target's range is rounded once,
-// directly to the target type.
+// directly to the target type; a value too small for it rounds to zero.
 
 const OUT_OF_RANGE: &str = "out of range";
 const FRACTIONAL: &str = "has a fractional part";
@@ -148,7 +148,8 @@ macro_rules! impl_try_from_value_for_float {
                     NumberValue::UInt64(v) => v as $t,
                     NumberValue::Float32(v) => v as $t,
                     NumberValue::Float64(v) => {
-                        // NaN and infinities carry over; finite values must fit.
+                        // NaN and infinities carry over; finite values must not
+                        // exceed the target's range. Tiny values round to zero.
                         if v.is_finite() && v.abs() > <$t>::MAX as f64 {
                             return Err(error(Some(OUT_OF_RANGE)));
                         }
@@ -765,6 +766,14 @@ mod tests {
             f32::try_from(number(NumberValue::Float64(f64::NEG_INFINITY))).unwrap(),
             f32::NEG_INFINITY
         );
+
+        // Values too small for f32 round to the nearest f32, which is zero.
+        assert_eq!(
+            f32::try_from(number(NumberValue::Float64(1e-60))).unwrap(),
+            0.0
+        );
+        let tiny = f32::try_from(decimal256(i256::new(-1), 75)).unwrap();
+        assert!(tiny == 0.0 && tiny.is_sign_negative());
 
         rejects::<f32>(number(NumberValue::Float64(1e39)), OUT_OF_RANGE);
         rejects::<f32>(decimal256(i256::new(10).pow(40), 0), OUT_OF_RANGE);
