@@ -37,14 +37,14 @@ conn.close().await
 
 ```rust
 // Simple query
-let row = conn.query("SELECT * FROM books").one().await.unwrap();
+let row = conn.query("SELECT * FROM books").first().await.unwrap();
 let (title, author, date): (String, String, chrono::NaiveDate) = row.unwrap().try_into().unwrap();
 println!("{} {} {}", title, author, date);
 
 // Using Builder pattern for better flexibility
 let row = conn.query("SELECT * FROM books WHERE title = ?")
     .bind(params!["The Little Prince"])
-    .one()
+    .first()
     .await.unwrap();
 ```
 
@@ -74,20 +74,20 @@ The driver supports multiple parameter binding styles:
 // Positional parameters (PostgreSQL style)
 let row = conn.query("SELECT $1, $2, $3, $4")
     .bind((3, false, 4, "55"))
-    .one()
+    .first()
     .await.unwrap();
 
 // Named parameters
 let params = params! {a => 3, b => false, c => 4, d => "55"};
 let row = conn.query("SELECT :a, :b, :c, :d")
     .bind(params)
-    .one()
+    .first()
     .await.unwrap();
 
 // Question mark placeholders  
 let row = conn.query("SELECT ?, ?, ?, ?")
     .bind((3, false, 4, "55"))
-    .one()
+    .first()
     .await.unwrap();
 
 // Insert with parameters
@@ -112,7 +112,7 @@ if let Some(author_filter) = author_name {
 let books = query.all().await?;
 
 // Different execution modes
-let single_book = conn.query("SELECT * FROM books LIMIT 1").one().await?;
+let single_book = conn.query("SELECT * FROM books LIMIT 1").first().await?;
 let all_books = conn.query("SELECT * FROM books").all().await?;
 let book_stream = conn.query("SELECT * FROM books").iter().await?;
 let book_stats = conn.query("SELECT COUNT(*) FROM books").iter_ext().await?;
@@ -288,7 +288,7 @@ INSERT INTO example VALUES ('{"a": 1, "b": "hello"}');
 ```
 
 ```rust
-let row = conn.query("SELECT * FROM example LIMIT 1").one().await.unwrap();
+let row = conn.query("SELECT * FROM example LIMIT 1").first().await.unwrap();
 let (data,): (String,) = row.unwrap().try_into().unwrap();
 let value: serde_json::Value = serde_json::from_str(&data).unwrap();
 println!("{:?}", value);
@@ -308,8 +308,13 @@ conn.exec("INSERT INTO test VALUES (?)").bind(params![1]).await?;
 conn.query("SELECT * FROM test WHERE id = ?").bind(params![1]).all().await?;
 ```
 
+Replace `.one()` with `.first()`. It returns `None` for an empty result and
+stops at the first row otherwise, with or without bound parameters. It does
+not check for additional rows or errors on later pages. Use `.all()` or
+consume `.iter()` to completion if you need to catch those errors.
+
 Replace `conn.query_row(sql)`, `conn.query_all(sql)`, `conn.query_iter(sql)`,
-`conn.query_iter_ext(sql)` with `conn.query(sql).one()`, `.all()`, `.iter()`,
+`conn.query_iter_ext(sql)` with `conn.query(sql).first()`, `.all()`, `.iter()`,
 and `.iter_ext()`, respectively. Use `Connection` directly instead of
 `conn.inner()`. For example, use `conn.query(sql).iter().await?` instead of
 `conn.inner().query_iter(sql).await?`.

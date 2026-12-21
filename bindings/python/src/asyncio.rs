@@ -136,11 +136,11 @@ impl AsyncDatabendConnection {
         let params = to_sql_params(params)?;
         future_into_py(py, async move {
             let row = if params.is_empty() {
-                this.query(&sql).one().await.map_err(DriverError::new)?
+                this.query(&sql).first().await.map_err(DriverError::new)?
             } else {
                 this.query(&sql)
                     .bind(params)
-                    .one()
+                    .first()
                     .await
                     .map_err(DriverError::new)?
             };

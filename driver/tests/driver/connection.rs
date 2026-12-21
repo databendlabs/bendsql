@@ -25,14 +25,14 @@ async fn trait_with_clone() {
     let conn = client.get_conn().await.unwrap();
     let conn = Arc::new(conn);
 
-    let row = conn.query("select 'hello'").one().await.unwrap();
+    let row = conn.query("select 'hello'").first().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (String,) = row.try_into().unwrap();
     assert_eq!(val, "hello");
 
     let conn2 = conn.clone();
-    let row = conn2.query("select 'world'").one().await.unwrap();
+    let row = conn2.query("select 'world'").first().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (String,) = row.try_into().unwrap();

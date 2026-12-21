@@ -395,13 +395,14 @@ impl RestAPIRows {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<RowWithStats>>> {
-        // With one row left, poll `pages` first so it can finalize before the last row.
-        if self.data.len() > 1 {
+        // Finalize before yielding the last row, but never fetch another data
+        // page while a row is available: first() may stop at this row.
+        let buffered = self.data.len() + self.rows.len();
+        if buffered > 1 || (buffered == 1 && self.pages.has_next_page()) {
             if let Some(data) = self.data.pop_front() {
                 let row = Row::try_from((self.schema.clone(), data, &self.settings))?;
                 return Poll::Ready(Some(Ok(RowWithStats::Row(row))));
             }
-        } else if self.rows.len() > 1 {
             if let Some(row) = self.rows.pop_front() {
                 return Poll::Ready(Some(Ok(RowWithStats::Row(row))));
             }
@@ -449,7 +450,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    /// Answer every request with `body`, a finished query response.
+    /// Return `body` on submission and fail any request for a later data page.
     async fn serve(body: String) -> (u16, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -476,6 +477,11 @@ mod tests {
                         }
                     }
                 }
+                let body = if request.starts_with(b"GET /v1/query/server-id/page/") {
+                    "invalid page"
+                } else {
+                    body.as_str()
+                };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -486,10 +492,8 @@ mod tests {
         (port, server)
     }
 
-    /// A connection to a server that answers every query with `data` in
-    /// two Int32 columns, as the query `server-id`.
-    async fn connect(data: serde_json::Value) -> (RestAPIConnection, tokio::task::JoinHandle<()>) {
-        let body = serde_json::json!({
+    fn response(data: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
             "id": "server-id",
             "schema": [{"name": "a", "type": "Int32"}, {"name": "b", "type": "Int32"}],
             "data": data,
@@ -502,13 +506,58 @@ mod tests {
             },
             "next_uri": null
         })
-        .to_string();
-        let (port, server) = serve(body).await;
+    }
+
+    #[tokio::test]
+    async fn first_stops_at_a_single_row_page() {
+        let mut body = response(serde_json::json!([["1", "2"]]));
+        body["next_uri"] = serde_json::json!("/v1/query/server-id/page/1");
+        let (port, server) = serve(body.to_string()).await;
+        let dsn = format!("databend://127.0.0.1:{port}/default?sslmode=disable&login=disable");
+        let conn = crate::Client::new(dsn).get_conn().await.unwrap();
+        for query in [
+            conn.query("SELECT 1, 2"),
+            conn.query("SELECT ?, 2").bind((1,)),
+        ] {
+            let row = query.first().await.unwrap().unwrap();
+            let values: (i32, i32) = row.try_into().unwrap();
+            assert_eq!(values, (1, 2));
+        }
+        assert!(conn.query("SELECT 1, 2").all().await.is_err());
+        server.abort();
+    }
+
+    async fn connect(data: serde_json::Value) -> (RestAPIConnection, tokio::task::JoinHandle<()>) {
+        let (port, server) = serve(response(data).to_string()).await;
         let dsn = format!("databend://127.0.0.1:{port}/default?sslmode=disable&login=disable");
         let conn = RestAPIConnection::try_create(&dsn, "test".to_string())
             .await
             .unwrap();
         (conn, server)
+    }
+
+    #[tokio::test]
+    async fn first_stops_before_a_later_decode_error() {
+        for (data, expected) in [
+            (serde_json::json!([]), None),
+            (
+                serde_json::json!([["1", "2"], ["invalid", "3"]]),
+                Some((1, 2)),
+            ),
+        ] {
+            let (port, server) = serve(response(data).to_string()).await;
+            let conn = crate::Client::new(format!(
+                "databend://127.0.0.1:{port}/default?sslmode=disable&login=disable"
+            ))
+            .get_conn()
+            .await
+            .unwrap();
+            let row = conn.query("SELECT 1, 2").first().await.unwrap();
+            assert_eq!(row.map(|r| <(i32, i32)>::try_from(r).unwrap()), expected);
+            let all = conn.query("SELECT 1, 2").all().await;
+            assert_eq!(all.is_err(), expected.is_some());
+            server.abort();
+        }
     }
 
     #[tokio::test]

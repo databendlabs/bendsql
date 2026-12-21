@@ -50,7 +50,11 @@ async fn select_null() {
         let client = Client::new(dsn.to_string());
         let conn = client.get_conn().await.unwrap();
         conn.exec("SET format_null_as_str=1").await.unwrap();
-        let row = conn.query("select * from select_null").one().await.unwrap();
+        let row = conn
+            .query("select * from select_null")
+            .first()
+            .await
+            .unwrap();
         assert!(row.is_some());
         let row = row.unwrap();
         let (val1, val2, val3): (Option<String>, Option<u64>, Option<String>) =
@@ -64,7 +68,11 @@ async fn select_null() {
         let client = Client::new(dsn.to_string());
         let conn = client.get_conn().await.unwrap();
         conn.exec("SET format_null_as_str=0").await.unwrap();
-        let row = conn.query("select * from select_null").one().await.unwrap();
+        let row = conn
+            .query("select * from select_null")
+            .first()
+            .await
+            .unwrap();
         assert!(row.is_some());
         let row = row.unwrap();
         let (val1, val2, val3): (Option<String>, Option<u64>, Option<String>) =
@@ -82,7 +90,7 @@ async fn select_null() {
 #[tokio::test]
 async fn select_string() {
     let conn = prepare().await;
-    let row = conn.query("select 'hello'").one().await.unwrap();
+    let row = conn.query("select 'hello'").first().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (String,) = row.try_into().unwrap();
@@ -97,7 +105,7 @@ async fn select_params() {
     let row = conn
         .query("SELECT $1, $2, $3, $4")
         .bind((3, false, 4, "55"))
-        .one()
+        .first()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -110,7 +118,7 @@ async fn select_params() {
     let row = conn
         .query("SELECT :a, :b, :c, :d")
         .bind(params)
-        .one()
+        .first()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -122,7 +130,7 @@ async fn select_params() {
     let row = conn
         .query("SELECT ?, ?, ?, ?")
         .bind((3, false, 4, "55"))
-        .one()
+        .first()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -134,7 +142,7 @@ async fn select_params() {
 #[tokio::test]
 async fn select_boolean() {
     let conn = prepare().await;
-    let row = conn.query("select true").one().await.unwrap();
+    let row = conn.query("select true").first().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (bool,) = row.try_into().unwrap();
@@ -147,7 +155,7 @@ async fn select_numbers_convert_only_when_exact() {
     // Integer 0/1 flags, such as a UInt8 column, read as booleans.
     let row = conn
         .query("select to_uint8(0), to_uint8(1), 3000000000::Int64, 2.5::Float64")
-        .one()
+        .first()
         .await
         .unwrap()
         .unwrap();
@@ -166,7 +174,7 @@ async fn select_numbers_convert_only_when_exact() {
 #[tokio::test]
 async fn select_u16() {
     let conn = prepare().await;
-    let row = conn.query("select to_uint16(15532)").one().await.unwrap();
+    let row = conn.query("select to_uint16(15532)").first().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (u16,) = row.try_into().unwrap();
@@ -178,7 +186,7 @@ async fn select_f64() {
     let conn = prepare().await;
     let row = conn
         .query("select to_float64(3.1415925)")
-        .one()
+        .first()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -192,7 +200,7 @@ async fn select_date() {
     let conn = prepare().await;
     let row = conn
         .query("select to_date('2023-03-28')")
-        .one()
+        .first()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -225,7 +233,7 @@ async fn select_timestamp_ntz_params() -> databend_driver::Result<()> {
         // Older servers do not expose TIMESTAMP_NTZ.
         if conn
             .query("SHOW SETTINGS LIKE 'enable_timestamp_ntz'")
-            .one()
+            .first()
             .await?
             .is_none()
         {
@@ -233,7 +241,7 @@ async fn select_timestamp_ntz_params() -> databend_driver::Result<()> {
         }
         conn.exec("SET enable_timestamp_ntz = 1").await?;
         conn.exec("SET timezone = 'Asia/Shanghai'").await?;
-        let row = conn.query(sql).bind((ts, ts, 7)).one().await?.unwrap();
+        let row = conn.query(sql).bind((ts, ts, 7)).first().await?.unwrap();
         let actual: (NaiveDateTime, NaiveDateTime, i64) = row.try_into()?;
         assert_eq!(actual, (expected, expected, 7), "{mode}");
     }
@@ -245,7 +253,7 @@ async fn select_datetime() {
     let conn = prepare().await;
     let row = conn
         .query("select to_datetime('2023-03-28 12:34:56.789')")
-        .one()
+        .first()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -279,7 +287,7 @@ async fn select_datetime_boundaries() {
                 "SELECT to_timestamp(253402300799999999), \
                  to_timestamp_tz('9999-12-31 23:59:59.999999 +0530')",
             )
-            .one()
+            .first()
             .await
             .unwrap()
             .unwrap();
@@ -305,7 +313,7 @@ async fn select_decimal() {
     let conn = prepare().await;
     let row = conn
         .query("select 1::Decimal(15,2), 2.0 + 3.0")
-        .one()
+        .first()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -355,7 +363,7 @@ async fn select_nullable() {
     let conn = prepare().await;
     let row = conn
         .query("select sum(number) from numbers(0)")
-        .one()
+        .first()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -369,7 +377,7 @@ async fn select_nullable_u64() {
     let conn = prepare().await;
     let row = conn
         .query("select sum(number) from numbers(100)")
-        .one()
+        .first()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -382,13 +390,13 @@ async fn select_nullable_u64() {
 async fn select_array() {
     let conn = prepare().await;
 
-    let row1 = conn.query("select []").one().await.unwrap().unwrap();
+    let row1 = conn.query("select []").first().await.unwrap().unwrap();
     let (val1,): (Vec<String>,) = row1.try_into().unwrap();
     assert_eq!(val1, Vec::<String>::new());
 
     let row2 = conn
         .query("select [1, 2, 3, 4, 5]")
-        .one()
+        .first()
         .await
         .unwrap()
         .unwrap();
@@ -397,7 +405,7 @@ async fn select_array() {
 
     let row3 = conn
         .query("select [10::Decimal(15,2), 1.1+2.3]")
-        .one()
+        .first()
         .await
         .unwrap()
         .unwrap();
@@ -406,7 +414,7 @@ async fn select_array() {
 
     let row4 = conn
         .query("select [to_binary('xyz')]")
-        .one()
+        .first()
         .await
         .unwrap()
         .unwrap();
@@ -418,13 +426,13 @@ async fn select_array() {
 async fn select_map() {
     let conn = prepare().await;
 
-    let row1 = conn.query("select {}").one().await.unwrap().unwrap();
+    let row1 = conn.query("select {}").first().await.unwrap().unwrap();
     let (val1,): (HashMap<u8, u8>,) = row1.try_into().unwrap();
     assert_eq!(val1, HashMap::new());
 
     let row2 = conn
         .query("select {'k1':'v1','k2':'v2'}")
-        .one()
+        .first()
         .await
         .unwrap()
         .unwrap();
@@ -441,7 +449,7 @@ async fn select_map() {
 
     let row3 = conn
         .query("select {'xx':to_date('2020-01-01')}")
-        .one()
+        .first()
         .await
         .unwrap()
         .unwrap();
@@ -458,7 +466,7 @@ async fn select_map() {
 
     let row4 = conn
         .query("select {1: 'a', 2: 'b'}")
-        .one()
+        .first()
         .await
         .unwrap()
         .unwrap();
@@ -477,7 +485,7 @@ async fn select_tuple() {
 
     let row1 = conn
         .query("select (parse_json('[1,2]'), [1,2], true)")
-        .one()
+        .first()
         .await
         .unwrap()
         .unwrap();
@@ -486,7 +494,7 @@ async fn select_tuple() {
 
     let row2 = conn
         .query("select (to_binary('xyz'), to_timestamp('2024-10-22 10:11:12'))")
-        .one()
+        .first()
         .await
         .unwrap()
         .unwrap();
@@ -536,7 +544,7 @@ async fn select_multiple_columns() {
     let conn = prepare().await;
     let row = conn
         .query("select to_uint8(1), to_float64(2.2), '3'")
-        .one()
+        .first()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -550,7 +558,11 @@ async fn select_multiple_columns() {
 #[tokio::test]
 async fn select_multiple_rows() {
     let conn = prepare().await;
-    let row = conn.query("select * from numbers(3)").one().await.unwrap();
+    let row = conn
+        .query("select * from numbers(3)")
+        .first()
+        .await
+        .unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (u64,) = row.try_into().unwrap();
@@ -560,7 +572,7 @@ async fn select_multiple_rows() {
 #[tokio::test]
 async fn select_sleep() {
     let conn = prepare().await;
-    let row = conn.query("select SLEEP(3);").one().await.unwrap();
+    let row = conn.query("select SLEEP(3);").first().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (u8,) = row.try_into().unwrap();

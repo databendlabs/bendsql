@@ -179,6 +179,13 @@ impl Pages {
         Ok(())
     }
 
+    /// Whether advancing would request another result page rather than finalize.
+    pub fn has_next_page(&self) -> bool {
+        self.next_uri
+            .as_deref()
+            .is_some_and(|uri| uri.contains("/page/"))
+    }
+
     pub fn add_back(&mut self, page: Page) {
         self.first_page = Some(page);
     }
@@ -362,11 +369,9 @@ impl Pages {
 
 impl Drop for Pages {
     fn drop(&mut self) {
-        if let Some(uri) = &self.next_uri {
-            if uri.contains("/page/") || self.next_page_future.is_none() {
-                debug!("Dropping pages for {}", self.query_id);
-                self.client.finalize_query(&self.query_id)
-            }
+        if self.next_uri.is_some() && (self.next_page_future.is_none() || self.has_next_page()) {
+            debug!("Dropping pages for {}", self.query_id);
+            self.client.finalize_query(&self.query_id);
         }
         self.client.unregister_query_for_heartbeat(&self.query_id);
         // A dropped or failed result may still be running on the server, so it
