@@ -22,8 +22,7 @@ use url::Url;
 
 use crate::params::parse_statement;
 use crate::placeholder::PlaceholderVisitor;
-use crate::ConnectionInfo;
-use crate::Params;
+use crate::{ConnectionInfo, Params, Reader};
 
 use databend_client::{is_cloud_webapi_host, PresignedResponse};
 use databend_common_ast::ast::quote::QuotedIdent;
@@ -81,8 +80,6 @@ pub struct Client {
     dsn: String,
     name: String,
 }
-
-use crate::conn::Reader;
 
 pub struct Connection {
     inner: RestAPIConnection,
@@ -243,11 +240,11 @@ impl Connection {
     }
 
     /// Starts a typed query. Use `?fields` to select the columns in read order.
-    pub fn query_as<T>(&self, sql: &str) -> ORMQueryBuilder<'_, T>
+    pub fn query_as<T>(&self, sql: &str) -> TypedQueryBuilder<'_, T>
     where
         T: FromRow,
     {
-        ORMQueryBuilder::new(self, sql)
+        TypedQueryBuilder::new(self, sql)
     }
 
     /// Starts a typed insert into `table_name`.
@@ -476,15 +473,16 @@ fn validate_table_name(table: &str) -> Result<()> {
     Ok(())
 }
 
-// ORM Query Builder
-pub struct ORMQueryBuilder<'a, T> {
+/// A typed query created by [`Connection::query_as`].
+#[must_use = "the typed query does not run unless awaited"]
+pub struct TypedQueryBuilder<'a, T> {
     connection: &'a Connection,
     sql: String,
     params: Option<Params>,
     _phantom: std::marker::PhantomData<T>,
 }
 
-impl<'a, T> ORMQueryBuilder<'a, T>
+impl<'a, T> TypedQueryBuilder<'a, T>
 where
     T: FromRow,
 {
@@ -512,7 +510,7 @@ where
     }
 }
 
-impl<'a, T> std::future::IntoFuture for ORMQueryBuilder<'a, T>
+impl<'a, T> std::future::IntoFuture for TypedQueryBuilder<'a, T>
 where
     T: FromRow + Send + 'a,
 {
@@ -525,7 +523,8 @@ where
     }
 }
 
-// Builder pattern for query operations
+/// A query created by [`Connection::query`].
+#[must_use = "the query does not run until you await `first()`, `all()`, `iter()` or `iter_ext()`"]
 pub struct QueryBuilder<'a> {
     connection: &'a Connection,
     sql: String,
@@ -614,7 +613,8 @@ impl<'a> QueryBuilder<'a> {
     }
 }
 
-// Builder pattern for execution operations
+/// A statement created by [`Connection::exec`].
+#[must_use = "the statement does not run unless awaited"]
 pub struct ExecBuilder<'a> {
     connection: &'a Connection,
     sql: String,

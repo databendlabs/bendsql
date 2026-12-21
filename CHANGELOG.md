@@ -13,6 +13,9 @@
 - `conn::IConnection`, `Connection::inner()` and `rest_api::RestAPIConnection`
   are no longer public. Use `Client::get_conn()` and call methods on the returned
   `Connection` directly.
+- The `conn` and `rest_api` modules are private. Import `Reader` and
+  `ConnectionInfo` from `databend_driver`. The crate root also exports
+  `QueryBuilder`, `TypedQueryBuilder` and `ExecBuilder`.
 - Replace `conn.query_row(sql)`, `conn.query_all(sql)`, `conn.query_iter(sql)` and
   `conn.query_iter_ext(sql)` with `conn.query(sql).first()`, `.all()`, `.iter()` and
   `.iter_ext()`, respectively.

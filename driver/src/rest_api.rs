@@ -350,7 +350,7 @@ impl<'o> RestAPIConnection {
     }
 }
 
-pub struct RestAPIRows {
+struct RestAPIRows {
     pages: Pages,
     query_id: Option<String>,
 
