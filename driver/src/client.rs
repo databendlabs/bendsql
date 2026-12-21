@@ -474,6 +474,7 @@ fn validate_table_name(table: &str) -> Result<()> {
 }
 
 /// A typed query created by [`Connection::query_as`].
+#[must_use = "the typed query does not run unless awaited"]
 pub struct TypedQueryBuilder<'a, T> {
     connection: &'a Connection,
     sql: String,
@@ -523,6 +524,7 @@ where
 }
 
 /// A query created by [`Connection::query`].
+#[must_use = "the query does not run until you await `first()`, `all()`, `iter()` or `iter_ext()`"]
 pub struct QueryBuilder<'a> {
     connection: &'a Connection,
     sql: String,
@@ -612,6 +614,7 @@ impl<'a> QueryBuilder<'a> {
 }
 
 /// A statement created by [`Connection::exec`].
+#[must_use = "the statement does not run unless awaited"]
 pub struct ExecBuilder<'a> {
     connection: &'a Connection,
     sql: String,
