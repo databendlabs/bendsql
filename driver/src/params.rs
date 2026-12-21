@@ -179,7 +179,7 @@ macro_rules! impl_param_for_json_number {
     )*)
 }
 
-impl_param_for_json_number! { i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64 }
+impl_param_for_json_number! { i8 i16 i32 i64 isize u8 u16 u32 u64 usize }
 
 // i128/u128 cannot be represented in JSON numbers, store as string
 impl Param for i128 {
@@ -204,8 +204,8 @@ impl Param for u128 {
     }
 }
 
-// Keep ordinary binds and ToRow inserts on the same temporal encoder.
-macro_rules! impl_temporal_param {
+// Keep ordinary binds and ToRow inserts on the same encoder.
+macro_rules! impl_param_via_value {
     ($($ty:ty),+ $(,)?) => {$(
         impl Param for $ty {
             fn as_json_value(&self) -> serde_json::Value {
@@ -215,7 +215,9 @@ macro_rules! impl_temporal_param {
     )+};
 }
 
-impl_temporal_param!(
+impl_param_via_value!(
+    f32,
+    f64,
     chrono::NaiveDate,
     chrono::NaiveDateTime,
     chrono::DateTime<chrono::Utc>,
@@ -356,6 +358,31 @@ mod tests {
     use databend_common_ast::ast::{Expr, Literal};
     use databend_common_ast::parser::parse_expr;
     use serde_json::json;
+
+    #[test]
+    fn non_finite_floats_bind_as_text_not_null() {
+        let positional = params![
+            f32::NAN,
+            f64::INFINITY,
+            Some(f32::NEG_INFINITY),
+            None::<f64>
+        ];
+        assert_eq!(
+            positional.to_json_value(),
+            json!(["NaN", "inf", "-inf", null])
+        );
+        assert_eq!(
+            positional.replace("SELECT ?, ?, ?, ?"),
+            "SELECT 'NaN', 'inf', '-inf', NULL"
+        );
+        let named = params! { n => f64::NAN, p => f32::INFINITY, m => f64::NEG_INFINITY };
+        assert_eq!(
+            named.to_json_value(),
+            json!({"n": "NaN", "p": "inf", "m": "-inf"})
+        );
+        let finite = Params::from((f32::MAX, f64::MIN, -0.0_f64));
+        assert_eq!(finite.to_json_value(), json!([f32::MAX, f64::MIN, -0.0]));
+    }
 
     #[test]
     fn temporal_params_preserve_wall_clock_and_offsets() {

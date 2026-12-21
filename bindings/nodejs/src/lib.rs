@@ -88,7 +88,14 @@ pub struct BindValue(serde_json::Value);
 impl FromNapiValue for BindValue {
     unsafe fn from_napi_value(env: sys::napi_env, val: sys::napi_value) -> Result<Self> {
         let js = napi::JsUnknown::from_napi_value(env, val)?;
-        if js.get_type()? != napi::ValueType::Object {
+        let ty = js.get_type()?;
+        if ty == napi::ValueType::Number {
+            let number = f64::from_napi_value(env, val)?;
+            if !number.is_finite() {
+                return Ok(Self(number.as_json_value()));
+            }
+        }
+        if ty != napi::ValueType::Object {
             return serde_json::Value::from_napi_value(env, val).map(Self);
         }
         if js.is_date()? {

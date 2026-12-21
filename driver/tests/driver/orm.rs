@@ -190,30 +190,26 @@ async fn test_orm_quoted_names_and_nullable_floats() -> databend_driver::Result<
                 ))
                 .await?;
             let mut insert = connection.insert::<Reading>(&table).await?;
-            for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-                expect_non_finite_error(
-                    insert.write(&Reading { user_id: 99, reading_id: 99, single_value: Some(invalid), double_value: None }).await,
-                )?;
-            }
-            for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-                expect_non_finite_error(
-                    insert.write(&Reading { user_id: 99, reading_id: 99, single_value: None, double_value: Some(invalid) }).await,
-                )?;
-            }
             let expected = vec![
                 Reading { user_id: 1, reading_id: 7, single_value: Some(1.25), double_value: Some(-2.5) },
                 Reading { user_id: 2, reading_id: 8, single_value: None, double_value: None },
+                Reading { user_id: 3, reading_id: 9, single_value: Some(f32::INFINITY), double_value: Some(f64::NEG_INFINITY) },
+                Reading { user_id: 4, reading_id: 10, single_value: Some(f32::NEG_INFINITY), double_value: Some(f64::INFINITY) },
             ];
             for reading in &expected {
                 insert.write(reading).await?;
             }
-            check_eq(&insert.end().await?, &2, "inserted row count")?;
+            insert.write(&Reading { user_id: 5, reading_id: 11, single_value: Some(f32::NAN), double_value: Some(f64::NAN) }).await?;
+            check_eq(&insert.end().await?, &5, "inserted row count")?;
 
             // The `?fields` inside the string literal must not be expanded.
             let sql = format!(
                 "SELECT ?fields FROM {table} WHERE `has``tick` >= ? AND 'x?fields' <> '' ORDER BY `User ID`"
             );
-            let rows = connection.query_as::<Reading>(&sql).bind((7,)).await?.fetch_all().await?;
+            let mut rows = connection.query_as::<Reading>(&sql).bind((7,)).await?.fetch_all().await?;
+            let nan = rows.pop().ok_or_else(|| Error::bad_argument("missing NaN row"))?;
+            check_eq(&nan.single_value.map(f32::is_nan), &Some(true), "Float32 NaN")?;
+            check_eq(&nan.double_value.map(f64::is_nan), &Some(true), "Float64 NaN")?;
             check_eq(&rows, &expected, &format!("query_as rows ({mode})"))
         })
         .await?;
@@ -272,19 +268,6 @@ fn check_eq<T: PartialEq + Debug + ?Sized>(
         )));
     }
     Ok(())
-}
-
-fn expect_non_finite_error(result: databend_driver::Result<()>) -> databend_driver::Result<()> {
-    match result {
-        Err(error)
-            if error.sql_state() == "22023" && error.to_string().contains("non-finite float") =>
-        {
-            Ok(())
-        }
-        other => Err(Error::bad_argument(format!(
-            "expected non-finite float error, got {other:?}"
-        ))),
-    }
 }
 
 #[tokio::test]

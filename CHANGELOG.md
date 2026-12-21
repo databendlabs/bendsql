@@ -53,6 +53,13 @@
   `FromRow::query_field_names()` or `ToRow::insert_field_names()`, as appropriate.
   Typed queries now follow the connection's `server_side_params` setting.
 
+### Non-finite float parameters
+
+Rust, Python and Node.js bind non-finite floats as `NaN`, `inf` and `-inf`
+strings rather than silently binding `NULL` or rejecting the parameter.
+Use a floating-point column or an explicit cast such as `SELECT ?::DOUBLE`.
+Rust typed inserts accept these values in scalar float columns only.
+
 ### Numeric result conversions
 
 - **Breaking (Rust):** reading a result value as a Rust integer, float or

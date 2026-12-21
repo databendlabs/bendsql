@@ -68,6 +68,11 @@ while let Some(row) = iter.next().await {
 
 ### Parameter Bindings
 
+Non-finite floats bind as the strings `NaN`, `inf`, and `-inf` because JSON
+cannot represent them as numbers. A `FLOAT` or `DOUBLE` column converts them
+on insert. `SELECT ?` returns a string for these values; use `SELECT ?::DOUBLE`
+for a floating-point result. `None` still binds as SQL `NULL`.
+
 The driver supports multiple parameter binding styles:
 
 ```rust
@@ -136,8 +141,8 @@ columns are ignored.
 
 Inserts write every field that is not marked `skip_write` or `skip`, in
 declaration order. For nullable fields such as `Option<String>`, `None` is
-written as SQL `NULL`. `insert.write()` rejects rows containing `NaN` or
-infinity before buffering them. Rows are written when `insert.end()` is
+written as SQL `NULL`. `insert.write()` accepts `NaN` and infinities in scalar
+float columns but rejects them inside arrays, tuples, maps, or vectors. Rows are written when `insert.end()` is
 awaited. The table name passed to `insert` may be qualified (`db.table`) or
 quoted, but must be a table name only; anything else is rejected. The driver
 uses the Databend PostgreSQL dialect for local validation. Double a backtick

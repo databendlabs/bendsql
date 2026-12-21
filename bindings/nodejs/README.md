@@ -74,6 +74,12 @@ Positional and named `Date` parameters bind as UTC timestamps with an explicit
 calendar date, a wall clock, or an original offset not stored by JavaScript
 `Date`, pass a string instead. Strings are not reformatted.
 
+### Non-finite numbers
+
+`NaN`, `Infinity`, and `-Infinity` bind as the strings `NaN`, `inf`, and `-inf`.
+Use `SELECT ?::DOUBLE` for a floating-point result instead of the string
+returned by `SELECT ?`. `null` still binds as SQL `NULL`.
+
 ### Fetching the first row
 
 `queryRow()` returns the first row or `null` for an empty result. It closes

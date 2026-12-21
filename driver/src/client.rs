@@ -330,7 +330,7 @@ where
         }
     }
 
-    /// Buffer a row for insertion. A row containing a non-finite float is rejected.
+    /// Buffer a row for insertion. Non-finite floats must be scalar columns.
     pub async fn write(&mut self, row: &T) -> Result<()> {
         let values = row.to_values();
         if values.len() != self.field_names.len() {
@@ -341,9 +341,9 @@ where
             )));
         }
         for (index, value) in values.iter().enumerate() {
-            if contains_non_finite_float(value) {
+            if !matches!(value, Value::Number(_)) && contains_non_finite_float(value) {
                 return Err(Error::bad_argument(format!(
-                    "cannot insert a non-finite float in ORM column {}",
+                    "cannot insert a nested non-finite float in ORM column {}",
                     index + 1
                 )));
             }
@@ -382,7 +382,7 @@ where
     }
 }
 
-// serde_json replaces non-finite floats with null, which would silently change the row.
+// A scalar column can cast float text, but a nested JSON string may stay a string.
 fn contains_non_finite_float(value: &Value) -> bool {
     match value {
         Value::Number(NumberValue::Float32(value)) => !value.is_finite(),

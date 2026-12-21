@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
-use databend_driver::Params;
+use databend_driver::{Param, Params};
 use pyo3::exceptions::PyAttributeError;
 use pyo3::types::{PyDate, PyDateTime, PyTuple};
 use pyo3::{
@@ -88,7 +88,7 @@ fn py_to_json(v: Bound<PyAny>) -> PyResult<serde_json::Value> {
         return Ok(serde_json::json!(v));
     }
     if let Ok(v) = v.extract::<f64>() {
-        return Ok(serde_json::json!(v));
+        return Ok(v.as_json_value());
     }
     if let Ok(v) = v.extract::<String>() {
         return Ok(serde_json::Value::String(v));

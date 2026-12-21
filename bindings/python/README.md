@@ -226,6 +226,10 @@ Named parameters use token-aware matching, so `:a` will not corrupt `:ab`.
 For local embedded connections, passing a mismatched number of `?` placeholders
 and values raises a `ValueError` immediately.
 
+Remote connections bind non-finite floats as `NaN`, `inf`, and `-inf` strings.
+Use `SELECT ?::DOUBLE` for a floating-point result instead of the string
+returned by `SELECT ?`. `None` still binds as SQL `NULL`.
+
 ### Fetching the first row
 
 On remote connections, `query_row()` returns the first row or `None` for an
