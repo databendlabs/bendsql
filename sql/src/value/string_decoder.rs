@@ -330,7 +330,8 @@ impl ValueDecoder {
 
         let buf = reader.fill_buf()?;
         let n = collect_binary_token(buf);
-        // Older servers emit no bytes for empty binary values (e.g. [,AB]).
+        // Databend v1.2.979-nightly still emits empty binary tokens (e.g. [,AB]).
+        // Remove this case once all supported servers include databendlabs/databend#21522.
         // Leave the delimiter for the enclosing array, tuple or map to validate.
         if n == 0 && !buf.first().is_some_and(is_binary_delimiter) {
             return Err(DecodeError::new("binary", String::from_utf8_lossy(buf).into()).into());
