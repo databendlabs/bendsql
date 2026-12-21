@@ -226,6 +226,13 @@ Named parameters use token-aware matching, so `:a` will not corrupt `:ab`.
 For local embedded connections, passing a mismatched number of `?` placeholders
 and values raises a `ValueError` immediately.
 
+### Fetching the first row
+
+On remote connections, `query_row()` returns the first row or `None` for an
+empty result. It closes the remaining result, so errors on later pages may
+not be observed. Use `query_all()` or consume `query_iter()` to completion
+if you need to catch those errors.
+
 ### Query ID tracking and query management
 
 For remote REST connections, `conn.last_query_id()` returns the latest query's ID,
@@ -414,7 +421,7 @@ class AsyncDatabendConnection:
     ) -> int: ...
     async def query_row(
         self, sql: str, params: list[string] | tuple[string] | any = None
-    ) -> Row: ...
+    ) -> Row | None: ...
     async def query_iter(
         self, sql: str, params: list[string] | tuple[string] | any = None
     ) -> RowIterator: ...
@@ -449,7 +456,7 @@ class BlockingDatabendConnection:
     ) -> int: ...
     def query_row(
         self, sql: str, params: list[string] | tuple[string] | any = None
-    ) -> Row: ...
+    ) -> Row | None: ...
     def query_iter(
         self, sql: str, params: list[string] | tuple[string] | any = None
     ) -> RowIterator: ...

@@ -193,9 +193,9 @@ impl Connection {
         #[napi(ts_arg_type = "any")] params: Option<BindValue>,
     ) -> DriverOutcome<Option<Row>> {
         let ret = if let Some(BindValue(p)) = params {
-            self.inner.query(&sql).bind(p).one().await
+            self.inner.query(&sql).bind(p).first().await
         } else {
-            self.inner.query(&sql).one().await
+            self.inner.query(&sql).first().await
         };
         ret.map(|row| row.map(|r| Row::new(r, self.opts.clone())))
             .into()

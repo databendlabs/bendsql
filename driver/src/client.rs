@@ -582,39 +582,17 @@ impl<'a> QueryBuilder<'a> {
         self.connection.inner.query_iter_ext(&sql).await
     }
 
-    pub async fn one(self) -> Result<Option<Row>> {
-        if let Some(params) = &self.params {
-            if self.should_use_server_side_params() {
-                let json_params = params.to_json_value();
-                let mut rows = self
-                    .connection
-                    .inner
-                    .query_iter_with_params(&self.sql, Some(json_params))
-                    .await?;
-                return match rows.next().await {
-                    Some(r) => Ok(Some(r?)),
-                    None => Ok(None),
-                };
-            }
-        }
-        let sql = self.get_final_sql();
-        self.connection.inner.query_row(&sql).await
+    /// Returns the first row, or `None` if the result is empty.
+    ///
+    /// Drops the remaining result without waiting for the query to finish.
+    /// To detect errors after the first row, use [`Self::all`] or consume
+    /// [`Self::iter`] to completion.
+    pub async fn first(self) -> Result<Option<Row>> {
+        self.iter().await?.next().await.transpose()
     }
 
     pub async fn all(self) -> Result<Vec<Row>> {
-        if let Some(params) = &self.params {
-            if self.should_use_server_side_params() {
-                let json_params = params.to_json_value();
-                let rows = self
-                    .connection
-                    .inner
-                    .query_iter_with_params(&self.sql, Some(json_params))
-                    .await?;
-                return rows.collect().await;
-            }
-        }
-        let sql = self.get_final_sql();
-        self.connection.inner.query_all(&sql).await
+        self.iter().await?.collect().await
     }
 
     fn should_use_server_side_params(&self) -> bool {

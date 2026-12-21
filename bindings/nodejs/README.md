@@ -74,6 +74,13 @@ Positional and named `Date` parameters bind as UTC timestamps with an explicit
 calendar date, a wall clock, or an original offset not stored by JavaScript
 `Date`, pass a string instead. Strings are not reformatted.
 
+### Fetching the first row
+
+`queryRow()` returns the first row or `null` for an empty result. It closes
+the remaining result, so errors on later pages may not be observed. Use
+`queryAll()` or consume `queryIter()` to completion if you need to catch
+those errors.
+
 ### Query ID tracking
 
 ```javascript

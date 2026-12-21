@@ -114,11 +114,11 @@ impl BlockingDatabendConnection {
         let params = to_sql_params(params)?;
         let ret = wait_for_future(py, async move {
             if params.is_empty() {
-                this.query(&sql).one().await.map_err(DriverError::new)
+                this.query(&sql).first().await.map_err(DriverError::new)
             } else {
                 this.query(&sql)
                     .bind(params)
-                    .one()
+                    .first()
                     .await
                     .map_err(DriverError::new)
             }

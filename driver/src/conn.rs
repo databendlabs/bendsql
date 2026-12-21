@@ -46,19 +46,8 @@ pub type Reader = Box<dyn AsyncRead + Send + Sync + Unpin + 'static>;
 
 impl RestAPIConnection {
     pub(crate) async fn version(&self) -> Result<String> {
-        let (row, query_id) = first_row(self.query_iter(VERSION_SQL).await?).await?;
+        let (row, query_id) = first_row_and_drain(self.query_iter(VERSION_SQL).await?).await?;
         version_from_row(row).map_err(|error| error.with_query_id(query_id.as_deref()))
-    }
-
-    pub(crate) async fn query_row(&self, sql: &str) -> Result<Option<Row>> {
-        let rows = self.query_all(sql).await?;
-        let row = rows.into_iter().next();
-        Ok(row)
-    }
-
-    pub(crate) async fn query_all(&self, sql: &str) -> Result<Vec<Row>> {
-        let rows = self.query_iter(sql).await?;
-        rows.collect().await
     }
 
     /// Get presigned url for a given operation and stage location.
@@ -70,7 +59,7 @@ impl RestAPIConnection {
     ) -> Result<PresignedResponse> {
         info!("get presigned url: {} {}", operation, stage);
         let sql = format!("PRESIGN {operation} {stage}");
-        let (row, query_id) = first_row(self.query_iter(&sql).await?).await?;
+        let (row, query_id) = first_row_and_drain(self.query_iter(&sql).await?).await?;
         presigned_from_row(operation, row).map_err(|error| error.with_query_id(query_id.as_deref()))
     }
 
@@ -320,10 +309,15 @@ const VERSION_SQL: &str = "SELECT version()";
 
 /// The first row of a result, with the ID of its query: an error about the
 /// shape of the result names this query, not the connection's latest one.
-async fn first_row(rows: RowIterator) -> Result<(Option<Row>, Option<String>)> {
+async fn first_row_and_drain(mut rows: RowIterator) -> Result<(Option<Row>, Option<String>)> {
     let query_id = rows.query_id().map(str::to_string);
-    let rows = rows.collect::<Result<Vec<Row>>>().await?;
-    Ok((rows.into_iter().next(), query_id))
+    let first = rows.next().await.transpose()?;
+    if first.is_some() {
+        while let Some(row) = rows.next().await {
+            row?;
+        }
+    }
+    Ok((first, query_id))
 }
 
 /// The server version in the result of [`VERSION_SQL`].

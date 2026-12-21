@@ -306,7 +306,7 @@ async fn test_orm_disposable_database_cleaned_after_failed_comparison(
     let database_row = connection
         .query("SELECT name FROM system.databases WHERE name = ?")
         .bind((database,))
-        .one()
+        .first()
         .await?;
     assert!(
         database_row.is_none(),
@@ -350,11 +350,11 @@ async fn temporal_insert_preserves_instant_and_wall_clock() -> databend_driver::
             let mut insert = conn.insert::<Event>(&table).await?;
             insert.write(&event).await?;
             insert.end().await?;
-            let same_session: Event = conn.query(&format!("SELECT * FROM {table}")).one().await?
+            let same_session: Event = conn.query(&format!("SELECT * FROM {table}")).first().await?
                 .ok_or_else(|| Error::bad_argument("missing temporal row"))?.try_into()?;
             check_eq(&same_session, &event, mode)?;
             conn.exec("SET timezone = 'UTC'").await?;
-            let row = conn.query(&format!("SELECT * FROM {table}")).one().await?
+            let row = conn.query(&format!("SELECT * FROM {table}")).first().await?
                 .ok_or_else(|| Error::bad_argument("missing temporal row"))?;
             let actual: Event = row.try_into()?;
             let expected = Event {
