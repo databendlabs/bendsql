@@ -330,7 +330,9 @@ impl ValueDecoder {
 
         let buf = reader.fill_buf()?;
         let n = collect_binary_token(buf);
-        if n == 0 {
+        // Older servers emit no bytes for empty binary values (e.g. [,AB]).
+        // Leave the delimiter for the enclosing array, tuple or map to validate.
+        if n == 0 && !buf.first().is_some_and(is_binary_delimiter) {
             return Err(DecodeError::new("binary", String::from_utf8_lossy(buf).into()).into());
         }
         let text = std::str::from_utf8(&buf[..n]).map_err(Error::protocol)?;
@@ -576,12 +578,14 @@ fn parse_binary_value(value: &str, settings: &ResultFormatSettings) -> Result<Ve
     }
 }
 
+fn is_binary_delimiter(byte: &u8) -> bool {
+    matches!(byte, b',' | b']' | b')' | b'}' | b':')
+}
+
 fn collect_binary_token(buffer: &[u8]) -> usize {
     buffer
         .iter()
-        .position(|byte| {
-            matches!(byte, b',' | b']' | b')' | b'}' | b':') || byte.is_ascii_whitespace()
-        })
+        .position(|byte| is_binary_delimiter(byte) || byte.is_ascii_whitespace())
         .unwrap_or(buffer.len())
 }
 
@@ -790,6 +794,26 @@ mod tests {
             assert_eq!(value.to_string(), encoded);
         }
         assert_eq!(Value::Binary(vec![]).to_string(), "");
+    }
+
+    #[test]
+    fn decode_legacy_empty_binary() {
+        let settings = settings(BinaryFormat::Hex);
+        let array = DataType::Array(Box::new(DataType::Binary));
+        let tuple = DataType::Tuple(vec![DataType::Binary, DataType::Binary]);
+        let map = DataType::Map(Box::new(tuple.clone()));
+        for (ty, legacy, quoted) in [
+            (&array, "[,]", r#"["",""]"#),
+            (&array, "[,AB,]", r#"["",AB,""]"#),
+            (&tuple, "(,)", r#"("","")"#),
+            (&map, "{:}", r#"{"":""}"#),
+        ] {
+            let decode = |text: &str| Value::try_from((ty, text.to_string(), &settings)).unwrap();
+            assert_eq!(decode(legacy), decode(quoted));
+        }
+        for invalid in ["[AB,", "[AB,}", "[ZZ]"] {
+            assert!(Value::try_from((&array, invalid.to_string(), &settings)).is_err());
+        }
     }
 
     #[test]
