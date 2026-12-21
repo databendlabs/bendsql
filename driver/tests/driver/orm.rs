@@ -159,6 +159,40 @@ async fn test_orm() -> databend_driver::Result<()> {
 }
 
 #[tokio::test]
+async fn test_orm_nested_non_finite_floats() -> databend_driver::Result<()> {
+    struct Samples;
+    impl ToRow for Samples {
+        fn insert_field_names() -> Vec<&'static str> {
+            vec!["samples"]
+        }
+        fn to_values(&self) -> Vec<Value> {
+            vec![Value::Array(vec![
+                f64::NAN.into(),
+                f64::INFINITY.into(),
+                f64::NEG_INFINITY.into(),
+            ])]
+        }
+    }
+
+    let connection = prepare().await;
+    let database = format!(
+        "orm_floats_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    );
+    let table = format!("{database}.readings");
+    with_test_database(&connection, &database, async {
+        connection.exec(&format!("CREATE TABLE {table} (samples ARRAY(DOUBLE))")).await?;
+        let mut insert = connection.insert::<Samples>(&table).await?;
+        insert.write(&Samples).await?;
+        insert.end().await?;
+        let sql = format!("SELECT isnan(samples[1]), isinf(samples[2]), isinf(samples[3]), samples[3] < 0 FROM {table}");
+        let row = connection.query(&sql).first().await?.ok_or_else(|| Error::bad_argument("missing samples"))?;
+        let flags: (bool, bool, bool, bool) = row.try_into()?;
+        check_eq(&flags, &(true, true, true, true), "nested floats")
+    }).await
+}
+
+#[tokio::test]
 async fn test_orm_quoted_names_and_nullable_floats() -> databend_driver::Result<()> {
     #[derive(FromRow, ToRow, Debug, PartialEq)]
     struct Reading {

@@ -141,9 +141,12 @@ columns are ignored.
 
 Inserts write every field that is not marked `skip_write` or `skip`, in
 declaration order. For nullable fields such as `Option<String>`, `None` is
-written as SQL `NULL`. `insert.write()` accepts `NaN` and infinities in scalar
-float columns but rejects them inside arrays, tuples, maps, or vectors. Rows are written when `insert.end()` is
-awaited. The table name passed to `insert` may be qualified (`db.table`) or
+written as SQL `NULL`. Non-finite floats bind as strings even in nested values.
+A `VARIANT` object retains those strings. Prefer server-side binding for
+`ARRAY(DOUBLE)`: client-side binding can fail to infer a common type for mixed
+arrays such as `[0.5, NaN]`.
+
+Rows are written when `insert.end()` is awaited. The table name passed to `insert` may be qualified (`db.table`) or
 quoted, but must be a table name only; anything else is rejected. The driver
 uses the Databend PostgreSQL dialect for local validation. Double a backtick
 inside a backtick-quoted name, e.g. ``` db.`has``tick` ```.

@@ -89,6 +89,9 @@ Then("Select params binding", async function () {
     assert.equal(this.conn.formatSql("SELECT ?, ?, ?, ?", floats), "SELECT 'NaN', 'inf', '-inf', NULL");
     const row = await this.conn.queryRow("SELECT ?, ?, ?, ?", floats);
     assert.deepEqual(row.values(), ["NaN", "inf", "-inf", null]);
+    assert.equal(this.conn.formatSql("SELECT ?", [[0.5, NaN]]), "SELECT [0.5, 'NaN']");
+    const nested = await this.conn.queryRow("SELECT as_string(get(?, 'score'))", [{ score: NaN }]);
+    assert.deepEqual(nested.values(), ["NaN"]);
   }
   {
     const date = new Date("2025-01-01T12:00:00.123+05:30");

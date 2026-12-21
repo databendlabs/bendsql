@@ -80,6 +80,11 @@ calendar date, a wall clock, or an original offset not stored by JavaScript
 Use `SELECT ?::DOUBLE` for a floating-point result instead of the string
 returned by `SELECT ?`. `null` still binds as SQL `NULL`.
 
+This also applies inside arrays and objects. In a `VARIANT` object, `{score: NaN}`
+and `{score: "NaN"}` both store `{"score":"NaN"}`. Prefer server-side binding
+for `ARRAY(DOUBLE)`: it converts `[0.5, NaN]` to floats on insert, whereas
+client-side binding can fail to infer a common type for the mixed array.
+
 ### Fetching the first row
 
 `queryRow()` returns the first row or `null` for an empty result. It closes

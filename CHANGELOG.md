@@ -55,10 +55,15 @@
 
 ### Non-finite float parameters
 
-Rust, Python and Node.js bind non-finite floats as `NaN`, `inf` and `-inf`
-strings rather than silently binding `NULL` or rejecting the parameter.
-Use a floating-point column or an explicit cast such as `SELECT ?::DOUBLE`.
-Rust typed inserts accept these values in scalar float columns only.
+**Breaking (Rust, Python):** NaN and infinities no longer bind as SQL `NULL`.
+If you use NaN for missing data, pass `None` explicitly (`None::<f64>` in Rust).
+Floating-point columns now store the special values, string columns store text,
+and integer or decimal columns may reject the cast.
+
+Rust, Python and Node.js bind these values as `NaN`, `inf` and `-inf` strings.
+Node.js previously rejected them. In nested Rust and Node.js values, JSON fields
+retain these strings. Prefer server-side binding for `ARRAY(DOUBLE)`; client-side
+binding may fail to infer a common type for mixed arrays such as `[0.5, NaN]`.
 
 ### Numeric result conversions
 
