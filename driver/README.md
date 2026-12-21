@@ -318,3 +318,9 @@ Replace `conn.query_row(sql)`, `conn.query_all(sql)`, `conn.query_iter(sql)`,
 and `.iter_ext()`, respectively. Use `Connection` directly instead of
 `conn.inner()`. For example, use `conn.query(sql).iter().await?` instead of
 `conn.inner().query_iter(sql).await?`.
+
+The `conn` and `rest_api` modules are now private. Import `ConnectionInfo` and
+`Reader` from `databend_driver` instead of `databend_driver::conn`. Use
+`RowIterator` or `RowStatsIterator` for results instead of `rest_api::RestAPIRows`.
+If you return a builder from a helper, import `QueryBuilder`, `TypedQueryBuilder`
+or `ExecBuilder` from `databend_driver` for `query`, `query_as` or `exec`, respectively.

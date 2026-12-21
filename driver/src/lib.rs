@@ -13,20 +13,17 @@
 // limitations under the License.
 
 mod client;
-pub mod conn;
+mod conn;
 mod params;
 mod placeholder;
-pub mod rest_api;
+mod rest_api;
 
-pub use client::Client;
-pub use client::Connection;
-pub use client::InsertCursor;
-pub use client::LoadMethod;
-pub use client::QueryCursor;
-pub use client::{FromRow, ToRow};
-pub use conn::ConnectionInfo;
-pub use params::Param;
-pub use params::Params;
+pub use client::{
+    Client, Connection, ExecBuilder, FromRow, InsertCursor, LoadMethod, QueryBuilder, QueryCursor,
+    ToRow, TypedQueryBuilder,
+};
+pub use conn::{ConnectionInfo, Reader};
+pub use params::{Param, Params};
 
 // pub use for convenience
 pub use databend_client::schema::{
