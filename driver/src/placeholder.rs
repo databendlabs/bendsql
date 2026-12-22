@@ -74,8 +74,18 @@ impl<'a> Bindings<'a> {
         })?;
         let mut visitor = PlaceholderVisitor::default();
         statement.drive(&mut visitor);
+        // An ambiguous lambda is visited both as a function argument and as
+        // a lambda. Count each source span once, not each AST occurrence.
+        visitor.placeholders.sort_unstable();
+        visitor.placeholders.dedup();
+        visitor.names.sort_unstable_by_key(|(_, span)| *span);
+        visitor.names.dedup_by_key(|(_, span)| *span);
+        visitor
+            .column_positions
+            .sort_unstable_by_key(|(_, span)| *span);
+        visitor.column_positions.dedup_by_key(|(_, span)| *span);
         let PlaceholderVisitor {
-            mut placeholders,
+            placeholders,
             mut column_positions,
             names,
         } = visitor;
@@ -106,8 +116,6 @@ impl<'a> Bindings<'a> {
             }
             used.len()
         } else {
-            // AST traversal order need not be SQL source order.
-            placeholders.sort_unstable_by_key(|r| r.start);
             let mut positions = HashSet::new();
             for (index, range) in column_positions.into_iter().chain(
                 placeholders
@@ -141,9 +149,8 @@ impl<'a> Bindings<'a> {
         })
     }
 
-    pub(crate) fn render(mut self, sql: &str) -> Result<String> {
-        // All spans refer to the original SQL, not to an intermediate substitution.
-        self.values.sort_unstable_by_key(|(range, _)| range.start);
+    pub(crate) fn render(self, sql: &str) -> Result<String> {
+        // Only one binding style is active, already in source order.
         let mut result = String::with_capacity(sql.len());
         let mut offset = 0;
         for (range, value) in self.values {

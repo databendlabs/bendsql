@@ -609,6 +609,25 @@ mod tests {
             "SELECT 1, 2, 1"
         );
         assert_eq!(named.replace("SELECT (").unwrap_err().sql_state(), "22023");
+        for (sql, params) in [
+            (
+                "SELECT array_map(a, x -> x + ? + ?), ? FROM t",
+                params![1, 2, 1],
+            ),
+            (
+                "SELECT array_map(a, x -> x + $1 + $2), $1 FROM t",
+                params![1, 2],
+            ),
+            (
+                "SELECT array_map(a, x -> x + :id + :other), :id FROM t",
+                named,
+            ),
+        ] {
+            assert_eq!(
+                params.replace(sql).unwrap(),
+                "SELECT array_map(a, x -> x + 1 + 2), 1 FROM t"
+            );
+        }
     }
 
     #[test]

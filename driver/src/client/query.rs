@@ -301,6 +301,26 @@ mod tests {
 
     #[test]
     fn binding_uses_server_params_except_for_dollar_positions() {
+        for server_side in [false, true] {
+            for (placeholder, params) in [
+                ("?", crate::params![42]),
+                ("$1", crate::params![42]),
+                (":min", crate::params! {min => 42}),
+            ] {
+                let sql = format!("SELECT array_filter(a, x -> x > {placeholder}) FROM t");
+                let expected = if server_side && placeholder != "$1" {
+                    (sql.clone(), Some(params.to_json_value()))
+                } else {
+                    (
+                        "SELECT array_filter(a, x -> x > 42) FROM t".to_owned(),
+                        None,
+                    )
+                };
+                let mut stmt = BoundStatement::new(&sql);
+                stmt.params = Some(params);
+                assert_eq!(stmt.resolve(server_side).unwrap(), expected);
+            }
+        }
         for (sql, server_side, expected_sql, expected_params) in [
             ("SELECT ?", true, "SELECT ?", Some(serde_json::json!([42]))),
             ("SELECT ?", false, "SELECT 42", None),
