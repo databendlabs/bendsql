@@ -20,8 +20,6 @@ import time
 from time import sleep
 import unittest
 
-tc = unittest.TestCase()
-
 from behave import given, when, then
 
 os.environ["DATABEND_DRIVER_HEARTBEAT_INTERVAL_SECONDS"] = "1"
@@ -32,6 +30,7 @@ os.environ.setdefault(
 os.environ.setdefault("RUST_BACKTRACE", "1")
 import databend_driver
 
+tc = unittest.TestCase()
 NOW = int(time.time())
 DB_VERSION = os.getenv("DB_VERSION")
 if DB_VERSION is not None:
@@ -352,7 +351,7 @@ def _(context):
 def test_load_file(context, load_method):
     # The load method argument replaced format_options/copy_options in v0.28.0.
     if DRIVER_VERSION < (0, 28, 0):
-        print("SKIP: load_file method requires driver >= 0.28.0")
+        context.scenario.skip("load_file requires driver >= 0.28.0")
         return
 
     if DRIVER_VERSION >= (0, 28, 3) and DB_VERSION >= (1, 2, 792):
@@ -473,6 +472,7 @@ def test_temp_table(context, by_close):
 @then("last_query_id should return query ID after execution")
 def _(context):
     if DRIVER_VERSION < (0, 28, 3):
+        context.scenario.skip("last_query_id requires driver >= 0.28.3")
         return
 
     # Initially no query ID
@@ -514,8 +514,8 @@ def _(context):
 def _(context):
     # The attributes are added after 0.34.3. Older servers send no SQLSTATE;
     # the driver maps it from the error code, so 42P01 holds for both.
-    if DRIVER_VERSION <= (0, 34, 3):
-        print("SKIP")
+    if DRIVER_VERSION < (0, 35, 0):
+        context.scenario.skip("Error attributes require driver >= 0.35.0")
         return
     try:
         context.conn.exec("SELECT * FROM missing_table_for_error_attributes")
@@ -532,6 +532,7 @@ def _(context):
 @then("killQuery should return error for non-existent query ID")
 def _(context):
     if DRIVER_VERSION < (0, 28, 3):
+        context.scenario.skip("kill_query requires driver >= 0.28.3")
         return
 
     # Test API signature
@@ -543,33 +544,30 @@ def _(context):
     # Test killing non-existent query with valid UUID format
     non_existent_query_id = "12345678-1234-1234-1234-123456789012"
 
-    try:
+    with tc.assertRaises(Exception) as caught:
         context.conn.kill_query(non_existent_query_id)
-        assert False, (
-            "kill_query should have raised an exception for non-existent query ID"
-        )
-    except Exception as err:
-        # Should get an error for non-existent query
-        assert isinstance(err, Exception), "Should raise an Exception"
-        assert isinstance(err.args[0], str) and len(err.args[0]) > 0, (
-            "Should return meaningful error message"
-        )
-        print(f"Expected error for non-existent query: {err}")
+    err = caught.exception
+    assert isinstance(err.args[0], str) and err.args[0]
+    if DRIVER_VERSION >= (0, 35, 0) and DB_VERSION >= (1, 2, 966):
+        assert isinstance(err, databend_driver.Error), err
+        assert (err.code, err.sqlstate) == (1053, "42704"), err
 
 
 @then("killQuery from another connection should cancel the query")
 def _(context):
     # Killing a query started by another connection runs `KILL QUERY`, which
     # needs databend#21058 on the server and the driver change after 0.34.3.
-    if not (DRIVER_VERSION > (0, 34, 3) and DB_VERSION > (1, 2, 965)):
-        print("SKIP")
+    if not (DRIVER_VERSION >= (0, 35, 0) and DB_VERSION >= (1, 2, 966)):
+        context.scenario.skip(
+            "Cross-connection KILL requires driver >= 0.35.0 and server >= 1.2.966"
+        )
         return
     # DB_VERSION is unset outside the compatibility matrix; check the server itself.
     import re
 
     server = re.search(r"v(\d+)\.(\d+)\.(\d+)", context.conn.version())
     if server is None or tuple(map(int, server.groups())) <= (1, 2, 965):
-        print("SKIP")
+        context.scenario.skip("Cross-connection KILL requires server >= 1.2.966")
         return
     # Get the first response while the query is registered but still sleeping.
     # A single-row query avoids having to drain buffered results after KILL.
@@ -605,17 +603,19 @@ def _(context):
 @then("Query should not timeout")
 def _(context):
     if not (DRIVER_VERSION > (0, 30, 3) and DB_VERSION >= (1, 2, 709)):
-        print("SKIP")
+        context.scenario.skip("Heartbeat unsupported by driver or server")
         return
 
-    dsn = "databend://root:@localhost:8000/?sslmode=disable&wait_time_secs=3"
+    separator = "&" if "?" in context.dsn else "?"
+    dsn = f"{context.dsn}{separator}wait_time_secs=3&max_rows_per_page=10000&max_rows_in_buffer=20000"
     client = databend_driver.BlockingDatabendClient(dsn)
 
     N = 10000
     conn = client.get_conn()
-    conn.exec("set http_handler_result_timeout_secs=3")
+    # Allow for heartbeat scheduling and network latency, but expire before the 10s pause ends.
+    conn.exec("set http_handler_result_timeout_secs=6")
 
-    sql = "select * from numbers(1000000000)"
+    sql = "select * from numbers(300000)"
     rows = conn.query_iter(sql)
     for i in range(N):
         assert next(rows) is not None
@@ -627,7 +627,7 @@ def _(context):
 @then("Drop result set should close it")
 def _(context):
     if DRIVER_VERSION <= (0, 30, 3):
-        print("SKIP")
+        context.scenario.skip("Result set cleanup unsupported by driver")
         return
     db_name = "drop_result_set_conn"
     dsn = "databend://root:@localhost:8000/?sslmode=disable"

@@ -62,6 +62,7 @@ def _(context):
         dsn += "&query_result_format=arrow"
     client = databend_driver.BlockingDatabendClient(dsn)
     context.client = client
+    context.dsn = dsn
     context.cursor = client.cursor()
 
 
@@ -203,9 +204,8 @@ def _(context):
 
 @then("Insert and Select should be equal")
 def _(context):
-    values = []
     if DRIVER_VERSION <= (0, 30, 3):
-        print("SKIP")
+        context.scenario.skip("Cursor insert unsupported by driver")
         return
     context.cursor.execute(
         r"""
@@ -302,7 +302,7 @@ def _(context):
     # Skip dictionary parameters for old driver versions that don't support them
     values = []
     if DRIVER_VERSION <= (0, 30, 3):
-        print("SKIP")
+        context.scenario.skip("Dictionary parameters unsupported by driver")
         return
     else:
         # For new versions, use actual dict objects
@@ -390,7 +390,7 @@ def test_temp_table(context, by_close):
         expected = [(1,), (i,)]
         assert ret == expected, f"ret: {ret}"
 
-    cursor.execute(f"DROP TABLE temp_1")
+    cursor.execute("DROP TABLE temp_1")
 
     # use cursor which is stickied to the node
     sql = f"SELECT COUNT(*) FROM system.temporary_tables where database = '{db_name}'"
@@ -417,62 +417,59 @@ def test_temp_table(context, by_close):
 
 
 @then("Load file with Stage and Select should be equal")
-def _(context):
-    print("SKIP")
-
-
 @then("Load file with Streaming and Select should be equal")
-def _(context):
-    print("SKIP")
-
-
 @then("last_query_id should return query ID after execution")
+@then("killQuery should return error for non-existent query ID")
+@then("killQuery from another connection should cancel the query")
 def _(context):
-    print("SKIP ")
+    context.scenario.skip("Connection-only API, not available on a cursor")
 
 
 @then("SQL error should report code, SQLSTATE and query ID")
 def _(context):
-    print("SKIP")
-
-
-@then("killQuery should return error for non-existent query ID")
-def _(context):
-    print("SKIP")
-
-
-@then("killQuery from another connection should cancel the query")
-def _(context):
-    print("SKIP")
+    if DRIVER_VERSION < (0, 35, 0):
+        context.scenario.skip("Error attributes require driver >= 0.35.0")
+        return
+    try:
+        context.cursor.execute("SELECT * FROM missing_table_for_error_attributes")
+    except databend_driver.ProgrammingError as err:
+        assert err.code == 1025, err
+        assert err.sqlstate == "42P01", err
+        assert err.query_id, err
+        assert err.attempts == 1, err
+    else:
+        raise AssertionError("expected an unknown table error")
 
 
 @then("Query should not timeout")
 def _(context):
     if not (DRIVER_VERSION > (0, 30, 3) and DB_VERSION >= (1, 2, 709)):
-        print("SKIP")
+        context.scenario.skip("Heartbeat unsupported by driver or server")
         return
 
-    dsn = "databend://root:@localhost:8000/?sslmode=disable&wait_time_secs=3"
+    separator = "&" if "?" in context.dsn else "?"
+    dsn = f"{context.dsn}{separator}wait_time_secs=3&max_rows_per_page=10000&max_rows_in_buffer=20000"
     client = databend_driver.BlockingDatabendClient(dsn)
 
     N = 10000
     cursor = client.cursor()
-    cursor.execute("set http_handler_result_timeout_secs=3")
+    # Allow for heartbeat scheduling and network latency, but expire before the 10s pause ends.
+    cursor.execute("set http_handler_result_timeout_secs=6")
 
-    sql = "select * from numbers(1000000000)"
+    sql = "select * from numbers(300000)"
     cursor.execute(sql)
     batch = cursor.fetchmany(N)
     assert len(batch) == N
     time.sleep(10)
     for i in range(3):
         batch = cursor.fetchmany(N)
-    assert len(batch) == N
+        assert len(batch) == N
 
 
 @then("Drop result set should close it")
 def _(context):
     if DRIVER_VERSION <= (0, 30, 3):
-        print("SKIP")
+        context.scenario.skip("Result set cleanup unsupported by driver")
         return
     db_name = "drop_result_set_cursor"
     n = (1 << 50) + 1
