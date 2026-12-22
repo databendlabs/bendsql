@@ -67,6 +67,14 @@ await finished(stream);
 await conn.close();
 ```
 
+### Parameter validation
+
+**Breaking change in 0.35:** When the driver can parse SQL and you supply
+nonempty parameters, missing or unused values and mixed placeholder styles
+raise SQLSTATE `22023` before submission, even with server-side binding enabled.
+For example, use `await conn.queryRow("SELECT :id", { id: 1 })` instead of
+passing an object with extra keys. Omit parameters for SQL without placeholders.
+
 ### Date parameters
 
 Positional and named `Date` parameters bind as UTC timestamps with an explicit

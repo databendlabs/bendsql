@@ -96,6 +96,17 @@ def _(context, input, output):
 @then("Select params binding")
 def _(context):
     if DRIVER_VERSION >= (0, 35, 0):
+        for sql, params in [
+            ("SELECT ?, ?", [1]),
+            ("SELECT :id", {"id": 1, "unused": 2}),
+            ("SELECT 1", [8, 4]),
+            ("SELECT $1, ?", [1]),
+        ]:
+            with tc.assertRaises(databend_driver.Error) as caught:
+                context.conn.query_row(sql, params)
+            err = caught.exception
+            assert (err.sqlstate, err.attempts, err.query_id) == ("22023", 0, None), err
+
         for empty in ([], (), {}):
             assert context.conn.query_all("SELECT 1", empty)[0].values() == (1,)
             # No local parsing when there is nothing to bind.

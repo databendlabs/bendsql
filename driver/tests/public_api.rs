@@ -69,6 +69,9 @@ async fn offline_connection() -> Result<Connection> {
 async fn public_types_and_builder_outputs() -> Result<()> {
     fn clone_debug<T: Clone + std::fmt::Debug>() {}
     fn eq<T: Eq>() {}
+    fn sync<T: Sync>() {}
+    sync::<QueryBuilder<'static>>();
+    sync::<ExecBuilder<'static>>();
     clone_debug::<ConnectionInfo>();
     eq::<LoadMethod>();
     let conn = offline_connection().await?;
