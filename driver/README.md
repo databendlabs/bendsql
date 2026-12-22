@@ -358,9 +358,16 @@ Import `QueryBuilder`, `ExecBuilder`, `RowIterator` and `RowStatsIterator` from
 `query_as::<T>(sql)` and choose `.first()`, `.all()` or `.iter()` before awaiting.
 `RowIterator<T>` replaces `QueryCursor<T>` and implements `Stream<Item = Result<T>>`.
 Use `rows.next().await.transpose()?` for the next `Option<T>`. `query_id()`,
-`schema()` and `close()` work on both typed and untyped streams. For untyped
-queries, replace `.iter_ext()` with `.iter_with_stats()`. `RowIterator::try_collect()`
-remains available.
+`schema()` and `close()` work on both typed and untyped streams.
+
+`RowIterator<T>` and `RowStatsIterator` implement `futures_core::stream::FusedStream`.
+After `close()` or the first `None`, `is_terminated()` is true and every subsequent
+`next().await` returns `None`. Closing again is harmless. Metadata remains available.
+An individual `Some(Err(_))` is not EOF.
+
+For untyped queries, replace `.iter_ext()` with `.iter_with_stats()`.
+Use `stream.filter_rows()` instead of `stream.filter_rows().await?` to discard
+progress updates. `RowIterator::try_collect()` remains available.
 
 Use `conn.insert::<Book>("books")?` without `.await`. Construction validates the
 table name and writable fields locally. Keep `.await` on `write()` and `end()`.

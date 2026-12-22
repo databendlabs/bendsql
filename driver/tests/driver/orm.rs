@@ -19,6 +19,7 @@ use chrono::{NaiveDate, NaiveDateTime};
 use databend_driver::{
     Client, Connection, Error, Field, FromRow, Row, RowIterator, Schema, ToRow, Value,
 };
+use futures_core::stream::FusedStream;
 use tokio_stream::StreamExt;
 
 use crate::common::DEFAULT_DSN;
@@ -153,8 +154,14 @@ async fn test_orm() -> databend_driver::Result<()> {
         .await?;
     assert_eq!(first_two[0].username.0, "alice");
     assert_eq!(first_two[1].username.0, "bob");
+    assert!(!rows.is_terminated());
     rows.close();
-    assert!(rows.next().await.unwrap().is_err());
+    rows.close();
+    assert!(rows.is_terminated());
+    assert!(rows.next().await.is_none());
+    assert!(rows.next().await.is_none());
+    assert!(rows.query_id().is_some());
+    assert_eq!(rows.schema().fields().len(), 2);
 
     // Explicit projections are read by position; result labels need not match.
     let mut rows = connection

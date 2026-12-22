@@ -140,12 +140,7 @@ impl<'a, T: FromRow> QueryBuilder<'a, T> {
 
     /// Streams rows, decoding each row only when polled.
     pub async fn iter(self) -> Result<RowIterator<T>> {
-        Ok(self
-            .rows_with_stats()
-            .await?
-            .filter_rows()
-            .await?
-            .into_typed())
+        Ok(self.rows_with_stats().await?.filter_rows().into_typed())
     }
 
     /// Returns the first row, or `None` if the result is empty.

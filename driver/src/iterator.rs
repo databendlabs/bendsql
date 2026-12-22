@@ -17,11 +17,28 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use databend_driver_core::error::from_row_error;
+use futures_core::stream::FusedStream;
 use tokio_stream::{Stream, StreamExt};
 
-use crate::{Error, FromRow, Result, Row, RowWithStats, SchemaRef};
+use crate::{FromRow, Result, Row, RowWithStats, SchemaRef};
+
+// Both stream types release their source on EOF and never poll it again.
+fn poll_source<S: Stream + Unpin>(
+    source: &mut Option<S>,
+    cx: &mut Context<'_>,
+) -> Poll<Option<S::Item>> {
+    let Some(stream) = source else {
+        return Poll::Ready(None);
+    };
+    let next = Pin::new(stream).poll_next(cx);
+    if matches!(next, Poll::Ready(None)) {
+        *source = None;
+    }
+    next
+}
 
 /// A result stream that decodes one row at a time into `T` (by default, [`Row`]).
+/// After EOF or [`Self::close`], subsequent polls always return `None`.
 pub struct RowIterator<T = Row> {
     schema: SchemaRef,
     it: Option<Pin<Box<dyn Stream<Item = Result<Row>> + Send>>>,
@@ -80,8 +97,15 @@ impl<T> RowIterator<T> {
         self.schema.clone()
     }
 
+    /// End the stream and release its source. Calling this again has no effect.
     pub fn close(&mut self) {
         self.it = None;
+    }
+}
+
+impl<T: FromRow> FusedStream for RowIterator<T> {
+    fn is_terminated(&self) -> bool {
+        self.it.is_none()
     }
 }
 
@@ -89,16 +113,14 @@ impl<T: FromRow> Stream for RowIterator<T> {
     type Item = Result<T>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let Some(it) = self.it.as_mut() else {
-            return Poll::Ready(Some(Err(Error::bad_argument("RowIterator already closed"))));
-        };
-        it.as_mut().poll_next(cx).map(|item| {
+        poll_source(&mut self.it, cx).map(|item| {
             item.map(|row| T::from_row(row?).map_err(|e| e.with_query_id(self.query_id())))
         })
     }
 }
 
 /// A stream of untyped rows interleaved with progress updates.
+/// After EOF or [`Self::close`], subsequent polls always return `None`.
 pub struct RowStatsIterator {
     schema: SchemaRef,
     it: Option<Pin<Box<dyn Stream<Item = Result<RowWithStats>> + Send>>>,
@@ -131,21 +153,34 @@ impl RowStatsIterator {
         self.schema.clone()
     }
 
-    pub async fn filter_rows(self) -> Result<RowIterator> {
+    /// Skip progress updates, preserving rows, errors and termination state.
+    pub fn filter_rows(self) -> RowIterator {
         if let Some(it) = self.it {
             let it = it.filter_map(|r| match r {
                 Ok(RowWithStats::Row(r)) => Some(Ok(r)),
                 Ok(_) => None,
                 Err(err) => Some(Err(err)),
             });
-            Ok(RowIterator::new(self.schema, Box::pin(it)).with_query_id(self.query_id))
+            RowIterator::new(self.schema, Box::pin(it)).with_query_id(self.query_id)
         } else {
-            Err(Error::bad_argument("RowIterator already closed"))
+            RowIterator {
+                schema: self.schema,
+                it: None,
+                query_id: self.query_id,
+                marker: PhantomData,
+            }
         }
     }
 
+    /// End the stream and release its source. Calling this again has no effect.
     pub fn close(&mut self) {
         self.it = None;
+    }
+}
+
+impl FusedStream for RowStatsIterator {
+    fn is_terminated(&self) -> bool {
+        self.it.is_none()
     }
 }
 
@@ -153,12 +188,92 @@ impl Stream for RowStatsIterator {
     type Item = Result<RowWithStats>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(it) = self.it.as_mut() {
-            Pin::new(it).poll_next(cx)
-        } else {
-            Poll::Ready(Some(Err(Error::bad_argument(
-                "RowStatsIterator already closed",
-            ))))
+        poll_source(&mut self.it, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Error;
+    use std::sync::Arc;
+
+    async fn assert_terminated<S: FusedStream + Unpin>(stream: &mut S) {
+        assert!(stream.is_terminated());
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+        assert!(stream.is_terminated());
+    }
+
+    #[tokio::test]
+    async fn eof_releases_source_and_preserves_metadata() {
+        let guard = Arc::new(());
+        let source = guard.clone();
+        let mut polled = false;
+        let source = std::iter::from_fn(move || {
+            assert_eq!(Arc::strong_count(&source), 2);
+            assert!(!polled, "polled after EOF");
+            polled = true;
+            None
+        });
+        let mut rows = RowIterator::new(Default::default(), Box::pin(tokio_stream::iter(source)))
+            .with_query_id(Some("q".into()));
+        let schema = rows.schema();
+        assert!(!rows.is_terminated());
+        assert!(rows.next().await.is_none());
+        assert_eq!(Arc::strong_count(&guard), 1);
+        assert_terminated(&mut rows).await;
+        rows.close();
+        assert_eq!(rows.query_id(), Some("q"));
+        assert!(Arc::ptr_eq(&schema, &rows.schema()));
+    }
+
+    #[tokio::test]
+    async fn filtering_skips_stats_but_preserves_errors_and_rows() {
+        let schema = SchemaRef::default();
+        let items = [
+            Ok(RowWithStats::Stats(Default::default())),
+            Err(Error::bad_argument("bad row")),
+            Ok(RowWithStats::Row(Row::new(schema.clone(), vec![]))),
+        ];
+        let mut rows = RowStatsIterator::new(schema.clone(), Box::pin(tokio_stream::iter(items)))
+            .with_query_id(Some("q".into()))
+            .filter_rows();
+        assert_eq!(rows.next().await.unwrap().unwrap_err().sql_state(), "22023");
+        assert!(!rows.is_terminated());
+        assert!(rows.next().await.unwrap().is_ok());
+        assert!(rows.next().await.is_none());
+        assert_terminated(&mut rows).await;
+        assert_eq!(rows.query_id(), Some("q"));
+        assert!(Arc::ptr_eq(&schema, &rows.schema()));
+    }
+
+    #[tokio::test]
+    async fn stats_error_is_not_eof_and_close_is_idempotent() {
+        for close in [true, false] {
+            let items = [
+                Err(Error::bad_argument("bad row")),
+                Ok(RowWithStats::Stats(Default::default())),
+            ];
+            let mut rows =
+                RowStatsIterator::new(Default::default(), Box::pin(tokio_stream::iter(items)))
+                    .with_query_id(Some("stats".into()));
+            let schema = rows.schema();
+            assert!(rows.next().await.unwrap().is_err());
+            assert!(!rows.is_terminated());
+            if close {
+                rows.close();
+                rows.close();
+            } else {
+                assert!(rows.next().await.unwrap().is_ok());
+                assert!(rows.next().await.is_none());
+            }
+            assert_terminated(&mut rows).await;
+            assert_eq!(rows.query_id(), Some("stats"));
+            assert!(Arc::ptr_eq(&schema, &rows.schema()));
+            let mut filtered = rows.filter_rows();
+            assert_terminated(&mut filtered).await;
+            assert_eq!(filtered.query_id(), Some("stats"));
         }
     }
 }

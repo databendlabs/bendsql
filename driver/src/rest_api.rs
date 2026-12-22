@@ -181,7 +181,7 @@ impl RestAPIConnection {
     }
 
     pub(crate) async fn query_iter(&self, sql: &str) -> Result<RowIterator> {
-        self.query_iter_ext(sql, None).await?.filter_rows().await
+        Ok(self.query_iter_ext(sql, None).await?.filter_rows())
     }
 
     pub(crate) async fn query_iter_ext(

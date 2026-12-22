@@ -22,6 +22,12 @@
   `conn.query_iter_ext(sql)` with `conn.query(sql).first()`, `.all()`, `.iter()` and
   `.iter_with_stats()`, respectively. Rename Rust `.iter_ext()` to
   `.iter_with_stats()`; Node.js `queryIterExt()` is unchanged.
+- **Breaking (Rust):** `RowStatsIterator::filter_rows()` now returns `RowIterator`
+  directly. Remove `.await?` from this call.
+- `RowIterator<T>` and `RowStatsIterator` implement `FusedStream`. After `close()`
+  or EOF, `next()` always yields `None` rather than a repeated closed-stream
+  error. Python and Node.js row iterators also report normal end of iteration
+  after `close()`.
 - **Breaking (Rust):** replace `Params::QuestionParams` and `Params::NamedParams`
   with `Params::positional` and `Params::named`. Use accessors instead of matching
   variants. Remove `Param::as_sql_string` overrides; implement `as_json_value`.
