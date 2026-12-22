@@ -147,9 +147,12 @@ class BlockingDatabendCursor:
     @property
     def description(
         self,
-    ) -> list[
-        tuple[str, str, int | None, int | None, int | None, int | None, bool | None]
-    ]: ...
+    ) -> (
+        list[
+            tuple[str, str, int | None, int | None, int | None, int | None, bool | None]
+        ]
+        | None
+    ): ...
     @property
     def rowcount(self) -> int: ...
     @property

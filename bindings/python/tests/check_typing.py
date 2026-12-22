@@ -27,6 +27,13 @@ from databend_driver import (
 
 
 def check_cursor(cursor: BlockingDatabendCursor) -> None:
+    assert_type(
+        cursor.description,
+        list[
+            tuple[str, str, int | None, int | None, int | None, int | None, bool | None]
+        ]
+        | None,
+    )
     sql = "INSERT INTO test VALUES (?, ?, ?, ?, ?, ?, ?)"
     row = (1, 1, 1.0, "hello", "world", "2021-01-01", "2021-01-01 00:00:00")
     cursor.execute(sql, row)
