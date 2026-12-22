@@ -507,6 +507,30 @@ impl Error {
         }
     }
 
+    /// A registration race may be retried only for the pending query. A
+    /// different query's 404 or a gateway routing error is definitive.
+    pub(crate) fn is_registration_miss(&self, query_id: &str) -> bool {
+        let ErrorKind::HttpStatus {
+            status: StatusCode::NOT_FOUND,
+            error,
+            body,
+        } = self.kind()
+        else {
+            return false;
+        };
+        let message = match error {
+            Some(ec) if ec.origin == ErrorOrigin::Databend => &ec.message,
+            Some(_) => return false,
+            // The ID-less QueryNotFound marker refers to the /kill target.
+            None if self.is_query_not_found() => return true,
+            None => body,
+        };
+        message
+            .strip_prefix("Query ID ")
+            .and_then(|s| s.strip_prefix(query_id))
+            .is_some_and(|s| s == " not found" || s.starts_with(" not found on node "))
+    }
+
     /// A query endpoint reported that the query ID is unknown: it expired,
     /// the request reached another node, or the server restarted.
     pub(crate) fn is_query_not_found(&self) -> bool {
@@ -769,6 +793,22 @@ mod tests {
             error.to_string(),
             "[42P01 query_id=target-id attempts=2]: HttpError(kill): (400 Bad Request) [1025]Unknown table"
         );
+    }
+
+    #[test]
+    fn registration_miss_matches_only_the_target() {
+        let structured = br#"{"error":{"code":404,"message":"Query ID q1 not found on node n"}}"#;
+        let missing = |body: &[u8]| Error::http_status(StatusCode::NOT_FOUND, body);
+        assert!(missing(structured).is_registration_miss("q1"));
+        assert!(!missing(structured).is_registration_miss("q"));
+        assert!(
+            !Error::http_status_from(StatusCode::NOT_FOUND, structured, true)
+                .is_registration_miss("q1")
+        );
+        assert!(missing(b"Query ID q1 not found on node n").is_registration_miss("q1"));
+        assert!(missing(br#"{"error":"QueryNotFound"}"#).is_registration_miss("q1"));
+        assert!(!missing(b"Not Found").is_registration_miss("q1"));
+        assert!(!Error::http_status(StatusCode::BAD_REQUEST, structured).is_registration_miss("q1"));
     }
 
     #[test]

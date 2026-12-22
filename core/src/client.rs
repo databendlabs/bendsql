@@ -102,7 +102,8 @@ pub(crate) struct QueryState {
 impl QueryState {
     pub fn need_heartbeat(&self, now: Instant) -> bool {
         let t = *self.last_access_time.lock();
-        now.duration_since(t).as_secs() > self.timeout_secs / 2
+        // Keep subsecond precision so short TTLs leave time for the next scan and request.
+        now.duration_since(t) >= Duration::from_secs(self.timeout_secs) / 2
     }
 }
 
@@ -1502,7 +1503,7 @@ impl APIClient {
                 .await
                 .map_err(|error| error.add_attempts(earlier));
             let error = match result {
-                Err(e) if target.retry_not_found && e.is_query_not_found() => e,
+                Err(e) if target.retry_not_found && e.is_registration_miss(query_id) => e,
                 result => return result,
             };
             earlier = error.attempts();
@@ -2832,6 +2833,22 @@ mod test {
     use tempfile::NamedTempFile;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn heartbeat_is_due_at_half_the_result_ttl() {
+        let start = Instant::now();
+        for ttl in [3, 6] {
+            let state = QueryState {
+                node_id: "n1".into(),
+                last_access_time: Arc::new(Mutex::new(start)),
+                timeout_secs: ttl,
+            };
+            let half = Duration::from_secs(ttl) / 2;
+            assert!(!state.need_heartbeat(start + half - Duration::from_millis(1)));
+            assert!(state.need_heartbeat(start + half));
+            assert!(state.need_heartbeat(start + half + Duration::from_millis(999)));
+        }
+    }
 
     #[cfg(any(feature = "rustls", feature = "native-tls"))]
     #[tokio::test]

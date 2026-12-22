@@ -48,10 +48,10 @@ fn ok_reply() -> MockReply {
     MockReply::json(json!({}))
 }
 
-fn not_found_reply() -> MockReply {
-    // The server's query_id_not_found response.
+fn not_found_reply(request: &MockRequest) -> MockReply {
+    let id = &request.headers["x-databend-query-id"];
     let mut reply = MockReply::json(
-        json!({"error": {"code": 404, "message": "Query ID q not found on node n1"}}),
+        json!({"error": {"code": 404, "message": format!("Query ID {id} not found on node n1")}}),
     );
     reply.status = 404;
     reply
@@ -110,7 +110,7 @@ async fn kill_retries_after_the_submission_is_dropped_before_registration() {
                 path if path.ends_with("/kill") => {
                     // Simulate registration between the first and second attempts.
                     if kills.fetch_add(1, Ordering::SeqCst) == 0 {
-                        not_found_reply()
+                        not_found_reply(request)
                     } else {
                         ok_reply()
                     }
@@ -659,7 +659,7 @@ async fn kill_retries_until_the_query_is_registered() {
                 path if path.ends_with("/kill") => {
                     // Not registered for the first two attempts.
                     if counted.fetch_add(1, Ordering::SeqCst) < 2 {
-                        not_found_reply()
+                        not_found_reply(request)
                     } else {
                         ok_reply()
                     }
@@ -705,7 +705,7 @@ async fn kill_retry_uses_the_sticky_node_from_the_first_response() {
                     {
                         ok_reply()
                     } else {
-                        not_found_reply()
+                        not_found_reply(request)
                     }
                 }
                 path => panic!("unexpected {path}"),
@@ -761,7 +761,7 @@ async fn kill_reports_not_found_when_the_query_finishes_while_retrying() {
             }
             path if path.ends_with("/kill") => {
                 counted.fetch_add(1, Ordering::SeqCst);
-                not_found_reply()
+                not_found_reply(request)
             }
             path => panic!("unexpected {path}"),
         },
@@ -788,7 +788,7 @@ async fn kill_gives_up_after_the_registration_wait_for_a_dropped_submission() {
     let server = MockServer::with_query_gate(
         |request| match request.path.as_str() {
             "/v1/query" => MockReply::json(running_reply("q1")),
-            _ => not_found_reply(),
+            _ => not_found_reply(request),
         },
         Some(Arc::new(Notify::new())),
     )
@@ -830,7 +830,7 @@ async fn kill_rejection_counts_earlier_registration_attempts() {
                 "/v1/query" => MockReply::json(running_reply("q1")),
                 path if path.ends_with("/kill") => {
                     if attempts.fetch_add(1, Ordering::Relaxed) == 0 && missing_first {
-                        return not_found_reply();
+                        return not_found_reply(request);
                     }
                     let mut reply =
                         MockReply::json(json!({"error":{"sql_state":"42501","message":"denied"}}));
@@ -895,6 +895,31 @@ async fn open_results_beyond_the_bound_stay_killable_through_their_session() {
         &("POST".to_string(), format!("/v1/query/{oldest}/kill"))
     );
     drop(open);
+}
+
+#[tokio::test]
+async fn failed_page_releases_the_reader_before_drop_but_keeps_it_killable() {
+    let server = MockServer::new(|request| {
+        if request.path.contains("/page/") {
+            return MockReply::error(400);
+        }
+        echo_running_reply(request)
+    })
+    .await;
+    let client = query_id_client(&server, false).await;
+    let mut pages = client.start_query("SELECT 1", true, None).await.unwrap();
+    let id = client.last_query_id().unwrap();
+    pages.next().await.unwrap().unwrap();
+    assert_eq!(client.owned_queries.lock().is_reading(&id), Some(true));
+    assert!(pages.next().await.unwrap().is_err());
+    assert_eq!(client.owned_queries.lock().is_reading(&id), Some(false));
+    assert!(!client.queries_need_heartbeat.lock().contains_key(&id));
+    client.kill_query(&id).await.unwrap();
+    assert_eq!(
+        requests(&server).last().unwrap().1,
+        format!("/v1/query/{id}/kill")
+    );
+    drop(pages);
 }
 
 #[tokio::test]
