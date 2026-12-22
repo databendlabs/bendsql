@@ -28,7 +28,7 @@
   `Params::replace` and `Connection::format_sql` now return `Result<String>`.
 - Binding rejects missing, unused or mixed parameters for locally parsed SQL
   (`22023`), including through Python and Node.js. Client-side binding rejects
-  unparseable SQL instead of silently dropping parameters. Native binding can
+  SQL it cannot parse instead of silently dropping parameters. Native binding can
   still pass newer SQL syntax to the server.
 - `Connection::insert` now validates locally and returns `Result` directly.
   Remove `.await` from `insert::<T>(table).await?`, but keep it on `write()` and `end()`.
