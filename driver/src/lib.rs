@@ -18,6 +18,7 @@ mod iterator;
 mod params;
 mod placeholder;
 mod rest_api;
+mod stage;
 
 pub use client::{
     Client, Connection, ExecBuilder, FromRow, InsertCursor, LoadMethod, QueryBuilder, ToRow,
