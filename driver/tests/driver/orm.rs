@@ -16,7 +16,11 @@ use std::fmt::Debug;
 use std::future::Future;
 
 use chrono::{NaiveDate, NaiveDateTime};
-use databend_driver::{Client, Connection, Error, Field, FromRow, Row, Schema, ToRow, Value};
+use databend_driver::{
+    Client, Connection, Error, Field, FromRow, Row, RowIterator, Schema, ToRow, Value,
+};
+use futures_core::stream::FusedStream;
+use tokio_stream::StreamExt;
 
 use crate::common::DEFAULT_DSN;
 
@@ -95,7 +99,7 @@ async fn test_orm() -> databend_driver::Result<()> {
         },
     ];
 
-    let mut insert = connection.insert::<UserRow>("users").await?;
+    let mut insert = connection.insert::<UserRow>("users")?;
 
     for user in &test_users {
         insert.write(user).await?;
@@ -108,11 +112,10 @@ async fn test_orm() -> databend_driver::Result<()> {
         "Should insert {} rows",
         test_users.len()
     );
-    let cursor = connection
+    let retrieved_users = connection
         .query_as::<UserRow>("SELECT * FROM users ORDER BY id")
+        .all()
         .await?;
-
-    let retrieved_users = cursor.fetch_all().await?;
 
     assert_eq!(
         retrieved_users.len(),
@@ -132,27 +135,45 @@ async fn test_orm() -> databend_driver::Result<()> {
         assert!(actual.unknown.is_empty());
     }
 
-    let selected = connection
-        .query_as::<UserView>("SELECT ?fields FROM users WHERE id = ?")
-        .bind((2,))
-        .await?
-        .fetch_all()
+    let query = |id: i32| {
+        connection
+            .query_as::<UserView>("SELECT ?fields FROM users WHERE id >= ? ORDER BY id")
+            .bind((id,))
+    };
+    let selected = query(2).first().await?.unwrap();
+    assert_eq!(selected.username.0, "bob");
+    assert_eq!(selected.note, None);
+    assert!(selected.local.is_empty());
+    assert!(query(5).first().await?.is_none());
+    let mut rows: RowIterator<UserView> = query(1).iter().await?;
+    assert!(rows.query_id().is_some());
+    assert_eq!(rows.schema().fields().len(), 2);
+    let first_two = (&mut rows)
+        .take(2)
+        .collect::<databend_driver::Result<Vec<_>>>()
         .await?;
-    assert_eq!(selected.len(), 1);
-    assert_eq!(selected[0].username.0, "bob");
-    assert_eq!(selected[0].note, None);
-    assert!(selected[0].local.is_empty());
+    assert_eq!(first_two[0].username.0, "alice");
+    assert_eq!(first_two[1].username.0, "bob");
+    assert!(!rows.is_terminated());
+    rows.close();
+    rows.close();
+    assert!(rows.is_terminated());
+    assert!(rows.next().await.is_none());
+    assert!(rows.next().await.is_none());
+    assert!(rows.query_id().is_some());
+    assert_eq!(rows.schema().fields().len(), 2);
 
     // Explicit projections are read by position; result labels need not match.
-    let mut cursor = connection
+    let mut rows = connection
         .query_as::<UserView>(
             "SELECT user_name AS name_alias, note AS note_alias FROM users WHERE id = 1",
         )
+        .iter()
         .await?;
-    let selected = cursor.fetch().await?.unwrap();
+    let selected = rows.next().await.unwrap()?;
     assert_eq!(selected.username.0, "alice");
     assert_eq!(selected.note.as_deref(), Some("sent an invite"));
-    assert!(cursor.fetch().await?.is_none());
+    assert!(rows.next().await.is_none());
 
     let _ = connection.exec("DROP TABLE users").await?;
     Ok(())
@@ -182,7 +203,7 @@ async fn test_orm_nested_non_finite_floats() -> databend_driver::Result<()> {
     let table = format!("{database}.readings");
     with_test_database(&connection, &database, async {
         connection.exec(&format!("CREATE TABLE {table} (samples ARRAY(DOUBLE))")).await?;
-        let mut insert = connection.insert::<Samples>(&table).await?;
+        let mut insert = connection.insert::<Samples>(&table)?;
         insert.write(&Samples).await?;
         insert.end().await?;
         let sql = format!("SELECT isnan(samples[1]), isinf(samples[2]), isinf(samples[3]), samples[3] < 0 FROM {table}");
@@ -223,7 +244,7 @@ async fn test_orm_quoted_names_and_nullable_floats() -> databend_driver::Result<
                     "CREATE TABLE {table} (`User ID` INT NOT NULL, `has``tick` INT NOT NULL, single_value FLOAT NULL, double_value DOUBLE NULL)"
                 ))
                 .await?;
-            let mut insert = connection.insert::<Reading>(&table).await?;
+            let mut insert = connection.insert::<Reading>(&table)?;
             let expected = vec![
                 Reading { user_id: 1, reading_id: 7, single_value: Some(1.25), double_value: Some(-2.5) },
                 Reading { user_id: 2, reading_id: 8, single_value: None, double_value: None },
@@ -240,7 +261,7 @@ async fn test_orm_quoted_names_and_nullable_floats() -> databend_driver::Result<
             let sql = format!(
                 "SELECT ?fields FROM {table} WHERE `has``tick` >= ? AND 'x?fields' <> '' ORDER BY `User ID`"
             );
-            let mut rows = connection.query_as::<Reading>(&sql).bind((7,)).await?.fetch_all().await?;
+            let mut rows = connection.query_as::<Reading>(&sql).bind((7,)).all().await?;
             let nan = rows.pop().ok_or_else(|| Error::bad_argument("missing NaN row"))?;
             check_eq(&nan.single_value.map(f32::is_nan), &Some(true), "Float32 NaN")?;
             check_eq(&nan.double_value.map(f64::is_nan), &Some(true), "Float64 NaN")?;
@@ -364,7 +385,7 @@ async fn temporal_insert_preserves_instant_and_wall_clock() -> databend_driver::
         let table = format!("{database}.events");
         with_test_database(&conn, &database, async {
             conn.exec(&format!("CREATE TABLE {table} (`local` TIMESTAMP, instant TIMESTAMP, missing TIMESTAMP NULL)")).await?;
-            let mut insert = conn.insert::<Event>(&table).await?;
+            let mut insert = conn.insert::<Event>(&table)?;
             insert.write(&event).await?;
             insert.end().await?;
             let same_session: Event = conn.query(&format!("SELECT * FROM {table}")).first().await?
@@ -408,7 +429,7 @@ fn temporal_writes_match_regular_params() {
     let values = event.to_values();
     assert_eq!(values[1], Value::TimestampNtz(event.local));
     assert_eq!(values[4], Value::Null);
-    let encoded = Params::QuestionParams(values.iter().map(Value::to_json_value).collect());
+    let encoded = Params::positional(values.iter().map(Value::to_json_value).collect());
     let bound = Params::from((
         event.day,
         event.local,

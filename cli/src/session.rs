@@ -994,10 +994,10 @@ impl Session {
                             _ = wait_for_interrupt(self.interrupted.clone()) => {
                                 return Err(anyhow!("{INTERRUPTED_MESSAGE} during query submission: server execution may continue; its state may be unknown"));
                             }
-                            data = self.conn.query(query).iter_ext() => data?,
+                            data = self.conn.query(query).iter_with_stats() => data?,
                         }
                     }
-                    _ => self.conn.query(query).iter_ext().await?,
+                    _ => self.conn.query(query).iter_with_stats().await?,
                 };
 
                 let mut displayer = FormatDisplay::new(

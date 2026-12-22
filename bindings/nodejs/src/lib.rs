@@ -85,6 +85,14 @@ impl Client {
 // properties. Recognize it before traversing named and positional parameters.
 pub struct BindValue(serde_json::Value);
 
+impl BindValue {
+    // Normalize only the outer container, never nested array or object values.
+    fn into_params(self) -> Option<databend_driver::Params> {
+        let params = databend_driver::Params::from(self.0);
+        (!params.is_empty()).then_some(params)
+    }
+}
+
 impl FromNapiValue for BindValue {
     unsafe fn from_napi_value(env: sys::napi_env, val: sys::napi_value) -> Result<Self> {
         let js = napi::JsUnknown::from_napi_value(env, val)?;
@@ -159,7 +167,10 @@ impl Connection {
         sql: String,
         #[napi(ts_arg_type = "any")] params: Option<BindValue>,
     ) -> Result<String> {
-        Ok(self.inner.format_sql(&sql, params.map(|p| p.0)))
+        match params.and_then(BindValue::into_params) {
+            Some(p) => self.inner.format_sql(&sql, p).map_err(format_napi_error),
+            None => Ok(sql),
+        }
     }
 
     /// Get the last executed query ID
@@ -184,7 +195,7 @@ impl Connection {
         sql: String,
         #[napi(ts_arg_type = "any")] params: Option<BindValue>,
     ) -> DriverOutcome<i64> {
-        let result = if let Some(BindValue(p)) = params {
+        let result = if let Some(p) = params.and_then(BindValue::into_params) {
             self.inner.exec(&sql).bind(p).await
         } else {
             self.inner.exec(&sql).await
@@ -199,7 +210,7 @@ impl Connection {
         sql: String,
         #[napi(ts_arg_type = "any")] params: Option<BindValue>,
     ) -> DriverOutcome<Option<Row>> {
-        let ret = if let Some(BindValue(p)) = params {
+        let ret = if let Some(p) = params.and_then(BindValue::into_params) {
             self.inner.query(&sql).bind(p).first().await
         } else {
             self.inner.query(&sql).first().await
@@ -215,7 +226,7 @@ impl Connection {
         sql: String,
         #[napi(ts_arg_type = "any")] params: Option<BindValue>,
     ) -> DriverOutcome<Vec<Row>> {
-        let rows = if let Some(BindValue(p)) = params {
+        let rows = if let Some(p) = params.and_then(BindValue::into_params) {
             self.inner.query(&sql).bind(p).all().await
         } else {
             self.inner.query(&sql).all().await
@@ -235,7 +246,7 @@ impl Connection {
         sql: String,
         #[napi(ts_arg_type = "any")] params: Option<BindValue>,
     ) -> DriverOutcome<RowIterator> {
-        let iterator = if let Some(BindValue(p)) = params {
+        let iterator = if let Some(p) = params.and_then(BindValue::into_params) {
             self.inner.query(&sql).bind(p).iter().await
         } else {
             self.inner.query(&sql).iter().await
@@ -252,10 +263,10 @@ impl Connection {
         sql: String,
         #[napi(ts_arg_type = "any")] params: Option<BindValue>,
     ) -> DriverOutcome<RowIteratorExt> {
-        let iterator = if let Some(BindValue(p)) = params {
-            self.inner.query(&sql).bind(p).iter_ext().await
+        let iterator = if let Some(p) = params.and_then(BindValue::into_params) {
+            self.inner.query(&sql).bind(p).iter_with_stats().await
         } else {
-            self.inner.query(&sql).iter_ext().await
+            self.inner.query(&sql).iter_with_stats().await
         };
         iterator
             .map(|iter| RowIteratorExt::new(iter, self.opts.clone(), self.inner.clone()))

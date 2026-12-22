@@ -227,7 +227,7 @@ async fn select_timestamp_ntz_params() -> databend_driver::Result<()> {
             .await?;
         let sql = "SELECT CAST(? AS TIMESTAMP_NTZ), ?::TIMESTAMP_NTZ, ?";
         assert_eq!(
-            conn.format_sql(sql, (ts, ts, 7)),
+            conn.format_sql(sql, (ts, ts, 7))?,
             format!("SELECT CAST('{ts}' AS TIMESTAMP_NTZ), '{ts}'::TIMESTAMP_NTZ, 7")
         );
         // Older servers do not expose TIMESTAMP_NTZ.

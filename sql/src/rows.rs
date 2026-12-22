@@ -12,14 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::pin::Pin;
-use std::task::Context;
-use std::task::Poll;
-
 use serde::Deserialize;
-use tokio_stream::{Stream, StreamExt};
 
-use crate::error::{conversion_cause, from_row_error, Error, FromValueError, Result};
+use crate::error::{conversion_cause, Error, FromValueError, Result};
 use crate::value::Value;
 use arrow::record_batch::RecordBatch;
 use databend_client::schema::{Schema, SchemaRef};
@@ -326,147 +321,6 @@ impl_tuple_from_row!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13);
 impl_tuple_from_row!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14);
 impl_tuple_from_row!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15);
 impl_tuple_from_row!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16);
-
-pub struct RowIterator {
-    schema: SchemaRef,
-    it: Option<Pin<Box<dyn Stream<Item = Result<Row>> + Send>>>,
-    query_id: Option<String>,
-}
-
-impl RowIterator {
-    pub fn new(schema: SchemaRef, it: Pin<Box<dyn Stream<Item = Result<Row>> + Send>>) -> Self {
-        Self {
-            schema,
-            it: Some(it),
-            query_id: None,
-        }
-    }
-
-    /// Name the query the rows belong to, for errors converting them. For
-    /// the driver; not part of the public API.
-    #[doc(hidden)]
-    pub fn with_query_id(mut self, query_id: Option<String>) -> Self {
-        self.query_id = query_id;
-        self
-    }
-
-    /// The ID of the query the rows belong to, if known.
-    pub fn query_id(&self) -> Option<&str> {
-        self.query_id.as_deref()
-    }
-
-    pub fn schema(&self) -> SchemaRef {
-        self.schema.clone()
-    }
-
-    /// Convert a row of this result, naming its query on failure.
-    fn convert<T>(&self, row: Row) -> Result<T>
-    where
-        T: TryFrom<Row>,
-        T::Error: std::fmt::Display + 'static,
-    {
-        T::try_from(row).map_err(|e| from_row_error::<T, _>(e).with_query_id(self.query_id()))
-    }
-
-    pub async fn try_collect<T>(mut self) -> Result<Vec<T>>
-    where
-        T: TryFrom<Row>,
-        T::Error: std::fmt::Display + 'static,
-    {
-        if let Some(mut it) = self.it.take() {
-            let mut ret = Vec::new();
-            while let Some(row) = it.next().await {
-                ret.push(self.convert(row?)?)
-            }
-            Ok(ret)
-        } else {
-            Err(Error::bad_argument("RowIterator already closed"))
-        }
-    }
-
-    pub fn close(&mut self) {
-        self.it = None;
-    }
-}
-
-impl Stream for RowIterator {
-    type Item = Result<Row>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(it) = self.it.as_mut() {
-            Pin::new(it).poll_next(cx)
-        } else {
-            Poll::Ready(Some(Err(Error::bad_argument("RowIterator already closed"))))
-        }
-    }
-}
-
-pub struct RowStatsIterator {
-    schema: SchemaRef,
-    it: Option<Pin<Box<dyn Stream<Item = Result<RowWithStats>> + Send>>>,
-    query_id: Option<String>,
-}
-
-impl RowStatsIterator {
-    pub fn new(
-        schema: SchemaRef,
-        it: Pin<Box<dyn Stream<Item = Result<RowWithStats>> + Send>>,
-    ) -> Self {
-        Self {
-            schema,
-            it: Some(it),
-            query_id: None,
-        }
-    }
-
-    /// Name the query the rows belong to, for errors converting them. For
-    /// the driver; not part of the public API.
-    #[doc(hidden)]
-    pub fn with_query_id(mut self, query_id: Option<String>) -> Self {
-        self.query_id = query_id;
-        self
-    }
-
-    /// The ID of the query the rows belong to, if known.
-    pub fn query_id(&self) -> Option<&str> {
-        self.query_id.as_deref()
-    }
-
-    pub fn schema(&self) -> SchemaRef {
-        self.schema.clone()
-    }
-
-    pub async fn filter_rows(self) -> Result<RowIterator> {
-        if let Some(it) = self.it {
-            let it = it.filter_map(|r| match r {
-                Ok(RowWithStats::Row(r)) => Some(Ok(r)),
-                Ok(_) => None,
-                Err(err) => Some(Err(err)),
-            });
-            Ok(RowIterator::new(self.schema, Box::pin(it)).with_query_id(self.query_id))
-        } else {
-            Err(Error::bad_argument("RowIterator already closed"))
-        }
-    }
-
-    pub fn close(&mut self) {
-        self.it = None;
-    }
-}
-
-impl Stream for RowStatsIterator {
-    type Item = Result<RowWithStats>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(it) = self.it.as_mut() {
-            Pin::new(it).poll_next(cx)
-        } else {
-            Poll::Ready(Some(Err(Error::bad_argument(
-                "RowStatsIterator already closed",
-            ))))
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

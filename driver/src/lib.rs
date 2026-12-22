@@ -14,15 +14,17 @@
 
 mod client;
 mod conn;
+mod iterator;
 mod params;
 mod placeholder;
 mod rest_api;
+mod stage;
 
 pub use client::{
-    Client, Connection, ExecBuilder, FromRow, InsertCursor, LoadMethod, QueryBuilder, QueryCursor,
-    ToRow, TypedQueryBuilder,
+    Client, Connection, ExecBuilder, FromRow, InsertCursor, LoadMethod, QueryBuilder, ToRow,
 };
 pub use conn::{ConnectionInfo, Reader};
+pub use iterator::{RowIterator, RowStatsIterator};
 pub use params::{Param, Params};
 
 // pub use for convenience
@@ -30,9 +32,7 @@ pub use databend_client::schema::{
     DataType, DecimalSize, Field, NumberDataType, Schema, SchemaRef,
 };
 pub use databend_driver_core::error::{Error, Result};
-pub use databend_driver_core::rows::{
-    Row, RowIterator, RowStatsIterator, RowWithStats, ServerStats,
-};
+pub use databend_driver_core::rows::{Row, RowWithStats, ServerStats};
 pub use databend_driver_core::value::Interval;
 pub use databend_driver_core::value::{NumberValue, Value};
 

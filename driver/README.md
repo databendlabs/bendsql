@@ -12,8 +12,8 @@ Databend SQL client for RestAPI
 ```rust
 use databend_driver::Client;
 
-let dsn = "databend://root:@localhost:8000/default?sslmode=disable".to_string();
-let client = Client::new(dsn);
+let dsn = "databend://root:@localhost:8000/default?sslmode=disable";
+let client = Client::new(dsn).with_name("books-app");
 let conn = client.get_conn().await.unwrap();
 
 // Execute DDL
@@ -68,6 +68,21 @@ while let Some(row) = iter.next().await {
 
 ### Parameter Bindings
 
+Use one placeholder style per statement: `?`, `$1` through `$n`, or `:name`.
+Supply exactly the referenced parameters. Named and numbered placeholders may
+repeat. Missing, unused or mixed parameters return SQLSTATE `22023` before
+submission when the driver can parse the SQL. With nonempty positional parameters,
+`$n` binds on the client. With named or empty parameters, `$n` is preserved as a
+column reference, so `SELECT $1 FROM @s WHERE $1 > :min` binds only `:min`.
+For SQL the local parser cannot recognize, native binding forwards the original
+SQL and parameters to the server; client-side binding and `format_sql` fail.
+Queries without `.bind()` do not require local parsing.
+
+`Params` is opaque. Use tuples, `params!`, `Params::positional(values)` or
+`Params::named(map)`. Custom `Param` implementations supply `as_json_value()`;
+the driver renders SQL literals. Both `params.replace(sql)?` and
+`conn.format_sql(sql, params)?` now return `Result<String>`.
+
 Non-finite floats bind as the strings `NaN`, `inf`, and `-inf` because JSON
 cannot represent them as numbers. A `FLOAT` or `DOUBLE` column converts them
 on insert. `SELECT ?` returns a string for these values; use `SELECT ?::DOUBLE`
@@ -110,17 +125,18 @@ The driver provides a flexible Builder pattern for complex queries:
 conn.exec("CREATE TABLE test (id INT)").await?;
 
 // Conditional parameter binding
-let mut query = conn.query("SELECT * FROM books");
-if let Some(author_filter) = author_name {
-    query = query.bind(params![author_filter]);
-}
+let query = if let Some(author_filter) = author_name {
+    conn.query("SELECT * FROM books WHERE author = ?").bind((author_filter,))
+} else {
+    conn.query("SELECT * FROM books")
+};
 let books = query.all().await?;
 
 // Different execution modes
 let single_book = conn.query("SELECT * FROM books LIMIT 1").first().await?;
 let all_books = conn.query("SELECT * FROM books").all().await?;
 let book_stream = conn.query("SELECT * FROM books").iter().await?;
-let book_stats = conn.query("SELECT COUNT(*) FROM books").iter_ext().await?;
+let book_stats = conn.query("SELECT COUNT(*) FROM books").iter_with_stats().await?;
 ```
 
 ### ORM Support
@@ -177,17 +193,23 @@ struct Book {
 }
 
 // `?fields` expands to the columns Book reads, including publication_date.
-let cursor = conn.query_as::<Book>("SELECT ?fields FROM books WHERE author = ?")
+let books = conn.query_as::<Book>("SELECT ?fields FROM books WHERE author = ?")
     .bind(params!["Antoine de Saint-Exupéry"])
+    .all()
     .await?;
 
-let books = cursor.fetch_all().await?;
-for book in books {
-    println!("{:?}", book);
+let first: Option<Book> = conn.query_as::<Book>("SELECT ?fields FROM books ORDER BY title")
+    .first()
+    .await?;
+
+use tokio_stream::StreamExt;
+let mut rows = conn.query_as::<Book>("SELECT ?fields FROM books").iter().await?;
+while let Some(book) = rows.next().await {
+    println!("{:?}", book?);
 }
 
 // Insert typed objects
-let mut insert = conn.insert::<Book>("books").await?;
+let mut insert = conn.insert::<Book>("books")?;
 insert.write(&Book {
     title: "New Book".to_string(),
     author: "New Author".to_string(),
@@ -323,12 +345,32 @@ consume `.iter()` to completion if you need to catch those errors.
 
 Replace `conn.query_row(sql)`, `conn.query_all(sql)`, `conn.query_iter(sql)`,
 `conn.query_iter_ext(sql)` with `conn.query(sql).first()`, `.all()`, `.iter()`,
-and `.iter_ext()`, respectively. Use `Connection` directly instead of
+and `.iter_with_stats()`, respectively. Use `Connection` directly instead of
 `conn.inner()`. For example, use `conn.query(sql).iter().await?` instead of
 `conn.inner().query_iter(sql).await?`.
 
 The `conn` and `rest_api` modules are now private. Import `ConnectionInfo` and
 `Reader` from `databend_driver` instead of `databend_driver::conn`. Use
 `RowIterator` or `RowStatsIterator` for results instead of `rest_api::RestAPIRows`.
-If you return a builder from a helper, import `QueryBuilder`, `TypedQueryBuilder`
-or `ExecBuilder` from `databend_driver` for `query`, `query_as` or `exec`, respectively.
+Import `QueryBuilder`, `ExecBuilder`, `RowIterator` and `RowStatsIterator` from
+`databend_driver`. The iterators are no longer in `databend_driver_core::rows`.
+
+`query(sql)` and `query_as::<T>(sql)` return `QueryBuilder<'_, Row>` and
+`QueryBuilder<'_, T>` respectively. Replace `query(sql).cursor_as::<T>()` with
+`query_as::<T>(sql)` and choose `.first()`, `.all()` or `.iter()` before awaiting.
+`RowIterator<T>` replaces `QueryCursor<T>` and implements `Stream<Item = Result<T>>`.
+Use `rows.next().await.transpose()?` for the next `Option<T>`. `query_id()`,
+`schema()` and `close()` work on both typed and untyped streams.
+
+`RowIterator<T>` and `RowStatsIterator` implement `futures_core::stream::FusedStream`.
+After `close()` or the first `None`, `is_terminated()` is true and every subsequent
+`next().await` returns `None`. Closing again is harmless. Metadata remains available.
+An individual `Some(Err(_))` is not EOF.
+
+For untyped queries, replace `.iter_ext()` with `.iter_with_stats()`.
+Use `stream.filter_rows()` instead of `stream.filter_rows().await?` to discard
+progress updates. `RowIterator::try_collect()` remains available.
+
+Use `conn.insert::<Book>("books")?` without `.await`. Construction validates the
+table name and writable fields locally. Keep `.await` on `write()` and `end()`.
+`end()` sends one statement per row, so a failure can leave earlier rows committed.

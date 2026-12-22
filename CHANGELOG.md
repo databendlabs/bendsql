@@ -15,10 +15,35 @@
   `Connection` directly.
 - The `conn` and `rest_api` modules are private. Import `Reader` and
   `ConnectionInfo` from `databend_driver`. The crate root also exports
-  `QueryBuilder`, `TypedQueryBuilder` and `ExecBuilder`.
+  `QueryBuilder` and `ExecBuilder`.
+- **Breaking (Rust):** import `RowIterator` and `RowStatsIterator` from
+  `databend_driver` instead of `databend_driver_core::rows`.
 - Replace `conn.query_row(sql)`, `conn.query_all(sql)`, `conn.query_iter(sql)` and
   `conn.query_iter_ext(sql)` with `conn.query(sql).first()`, `.all()`, `.iter()` and
-  `.iter_ext()`, respectively.
+  `.iter_with_stats()`, respectively. Rename Rust `.iter_ext()` to
+  `.iter_with_stats()`; Node.js `queryIterExt()` is unchanged.
+- **Breaking (Rust):** `RowStatsIterator::filter_rows()` now returns `RowIterator`
+  directly. Remove `.await?` from this call.
+- `RowIterator<T>` and `RowStatsIterator` implement `FusedStream`. After `close()`
+  or EOF, `next()` always yields `None` rather than a repeated closed-stream
+  error. Python and Node.js row iterators also report normal end of iteration
+  after `close()`.
+- **Breaking (Rust):** replace `Params::QuestionParams` and `Params::NamedParams`
+  with `Params::positional` and `Params::named`. Use accessors instead of matching
+  variants. Remove `Param::as_sql_string` overrides; implement `as_json_value`.
+  `Params::replace` and `Connection::format_sql` now return `Result<String>`.
+- Binding rejects missing, unused or mixed parameters for locally parsed SQL
+  (`22023`), including through Python and Node.js. Client-side binding rejects
+  SQL it cannot parse instead of silently dropping parameters. Native binding can
+  still pass newer SQL syntax to the server. `$n` stage columns are preserved
+  with named or empty bindings. Python and Node.js treat empty top-level
+  parameter containers as omitted; explicit Rust `.bind()` still validates
+  empty sets against `?` and `:name`.
+- `Connection::insert` now validates locally and returns `Result` directly.
+  Remove `.await` from `insert::<T>(table).await?`, but keep it on `write()` and `end()`.
+- `Client::new` and `with_name` accept `impl Into<String>`. Remove explicit
+  `.into()` calls if type inference becomes ambiguous. `ConnectionInfo` now
+  implements `Debug` and `Clone`, and `LoadMethod` implements `Eq`.
 - Replace Rust `.one()` with `.first()`. Python `query_row()` and Node.js
   `queryRow()` keep their names. All three now stop after the first row
   regardless of parameter binding. Later errors may not be observed; consume
@@ -48,8 +73,12 @@
   `skip_deserializing` to `skip_read`, and `skip_serializing` to `skip_write`.
   A skipped read field uses `Default` without consuming a column. Nullable
   writes now accept `Option` for strings, booleans, numbers, dates and timestamps.
-- Replace `conn.query(sql).cursor_as::<T>()` with `conn.query_as::<T>(sql)` and
-  `QueryCursor::next()` with `fetch()`. Replace `RowORM::field_names()` with
+- **Breaking (Rust):** replace `conn.query(sql).cursor_as::<T>()` with
+  `conn.query_as::<T>(sql)`. Both typed and untyped `QueryBuilder` now require
+  `.first()`, `.all()` or `.iter()` before awaiting. `RowIterator<T>` replaces
+  `QueryCursor<T>`; import `tokio_stream::StreamExt` and use `rows.next().await`
+  for `Option<Result<T>>`. The default row type is `Row`.
+- Replace `RowORM::field_names()` with
   `FromRow::query_field_names()` or `ToRow::insert_field_names()`, as appropriate.
   Typed queries now follow the connection's `server_side_params` setting.
 
@@ -188,7 +217,7 @@ looks like a broken server response.
   including nested numbers, decimals, bitmaps, Arrow arrays of the wrong
   physical type, and Arrow dates outside the range `chrono` can represent.
   Converting a `Value` or a row into a caller-provided type (`TryFrom<Value>`,
-  `TryFrom<Row>`, `try_collect`, the ORM cursors) fails with a
+  `TryFrom<Row>`, `try_collect`, typed queries) fails with a
   `FromValueError` (`22000`): the value is fine, the requested type does not
   match. `databend_driver_core::error::ConvertError` is renamed
   `FromValueError`.
@@ -198,8 +227,8 @@ looks like a broken server response.
   functions returning the driver's `Result`. The message names the column and
   keeps the cause, for example `cannot convert column 1 (String) to i64:
   cannot convert String("x") to number`, instead of dropping it. Field types
-  need a `TryFrom<Value>` error that implements `Display`; `try_collect`, the
-  ORM cursors and `query_as` require it to be `'static` too.
+  need a `TryFrom<Value>` error that implements `Display`; `try_collect` and
+  `query_as` require it to be `'static` too.
 - Arrow errors are protocol errors that keep the `ArrowError` as their
   `source()`; messages start with `ProtocolError: cannot decode Arrow data`
   instead of `ArrowError:`.
