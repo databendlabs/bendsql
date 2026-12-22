@@ -84,6 +84,22 @@ Then("Select string {string} should be equal to {string}", async function (input
 });
 
 Then("Select params binding", async function () {
+  if (compareVersions(DRIVER_VERSION, [0, 35, 0]) >= 0) {
+    for (const [sql, params] of [
+      ["SELECT ?, ?", [1]],
+      ["SELECT :id", { id: 1, unused: 2 }],
+      ["SELECT 1", [8, 4]],
+      ["SELECT $1, ?", [1]],
+    ]) {
+      await assert.rejects(this.conn.queryRow(sql, params), (err) => {
+        assert.equal(err.sqlState, "22023", err.message);
+        assert.equal(err.attempts, 0);
+        assert.equal(err.queryId, undefined);
+        return true;
+      });
+    }
+  }
+
   for (const empty of [[], {}]) {
     assert.deepEqual((await this.conn.queryAll("SELECT 1", empty))[0].values(), [1]);
     assert.equal(this.conn.formatSql("SELECT (", empty), "SELECT (");

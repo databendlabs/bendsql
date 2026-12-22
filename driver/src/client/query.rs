@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cell::OnceCell;
 use std::marker::PhantomData;
+use std::sync::OnceLock;
 
 use databend_common_ast::ast::Statement;
 use tokio_stream::StreamExt;
@@ -26,7 +26,7 @@ use crate::{Params, Result, Row, RowIterator, RowStatsIterator};
 struct BoundStatement {
     sql: String,
     params: Option<Params>,
-    parsed: OnceCell<Option<Statement>>,
+    parsed: OnceLock<Option<Statement>>,
 }
 
 impl BoundStatement {
@@ -34,7 +34,7 @@ impl BoundStatement {
         Self {
             sql: sql.to_owned(),
             params: None,
-            parsed: OnceCell::new(),
+            parsed: OnceLock::new(),
         }
     }
 

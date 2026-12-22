@@ -201,6 +201,13 @@ asyncio.run(main())
 
 ### Parameter bindings
 
+**Breaking change in 0.35:** On remote connections, when the driver can parse
+SQL and you supply nonempty parameters, missing or unused values and mixed
+placeholder styles raise SQLSTATE `22023` before submission, even with
+server-side binding enabled. For example, use `conn.query_row("SELECT :id", {"id": 1})`
+instead of passing a dictionary with extra keys. Omit `params` for SQL without
+placeholders.
+
 ```python
 # Positional parameters using ?
 row = await context.conn.query_row("SELECT ?, ?, ?, ?", (3, False, 4, "55"))
