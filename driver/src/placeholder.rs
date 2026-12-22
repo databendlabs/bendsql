@@ -76,12 +76,18 @@ impl<'a> Bindings<'a> {
         statement.drive(&mut visitor);
         let PlaceholderVisitor {
             mut placeholders,
-            column_positions,
+            mut column_positions,
             names,
         } = visitor;
-        let dollar = !column_positions.is_empty();
-        if (!names.is_empty() && (!placeholders.is_empty() || dollar))
-            || (dollar && !placeholders.is_empty())
+        // $N can also name a stage column. Keep those spans out of binding
+        // unless positional values were supplied, but always render locally.
+        let has_dollar_positions = !column_positions.is_empty();
+        if !params.has_positional_values() {
+            column_positions.clear();
+        }
+        let bind_dollars = !column_positions.is_empty();
+        if (!names.is_empty() && (!placeholders.is_empty() || bind_dollars))
+            || (bind_dollars && !placeholders.is_empty())
         {
             return Err(Error::bad_argument(
                 "Cannot mix ?, $n and :name placeholders",
@@ -112,12 +118,12 @@ impl<'a> Bindings<'a> {
                 let value = params.get_by_index(index).ok_or_else(|| {
                     Error::bad_argument(format!("Missing positional parameter {index}"))
                 })?;
-                if dollar {
+                if bind_dollars {
                     positions.insert(index);
                 }
                 bindings.push((range, value));
             }
-            if dollar {
+            if bind_dollars {
                 positions.len()
             } else {
                 bindings.len()
@@ -131,7 +137,7 @@ impl<'a> Bindings<'a> {
         }
         Ok(Self {
             values: bindings,
-            has_dollar_positions: dollar,
+            has_dollar_positions,
         })
     }
 

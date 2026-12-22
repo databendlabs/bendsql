@@ -223,6 +223,33 @@ mod tests {
     }
 
     #[test]
+    fn stage_columns_survive_empty_and_named_bindings() {
+        for server_side in [false, true] {
+            for sql in [
+                "SELECT $1, $2 FROM @s",
+                "COPY INTO t FROM (SELECT $1 FROM @s)",
+            ] {
+                for params in [crate::params![], Params::named(Default::default())] {
+                    assert_eq!(params.replace(sql).unwrap(), sql);
+                    let mut stmt = BoundStatement::new(sql);
+                    stmt.params = Some(params);
+                    assert_eq!(stmt.resolve(server_side).unwrap(), (sql.to_owned(), None));
+                }
+            }
+            let sql = "SELECT $1 FROM @s WHERE $1 > :min";
+            let expected = "SELECT $1 FROM @s WHERE $1 > 3";
+            let params = crate::params! {min => 3};
+            assert_eq!(params.replace(sql).unwrap(), expected);
+            let mut stmt = BoundStatement::new(sql);
+            stmt.params = Some(params);
+            assert_eq!(
+                stmt.resolve(server_side).unwrap(),
+                (expected.to_owned(), None)
+            );
+        }
+    }
+
+    #[test]
     fn binding_rejects_partial_unused_and_mixed_parameters() {
         for server_side in [false, true] {
             for (sql, params) in [

@@ -40,7 +40,7 @@ where
 
 pub(crate) fn to_sql_params(v: Option<Bound<PyAny>>) -> PyResult<Option<Params>> {
     let Some(v) = v else { return Ok(None) };
-    Ok(Some(if let Ok(v) = v.cast::<PyDict>() {
+    let params = if let Ok(v) = v.cast::<PyDict>() {
         let mut params = HashMap::new();
         for (k, v) in v.iter() {
             let k = k.extract::<String>()?;
@@ -54,7 +54,8 @@ pub(crate) fn to_sql_params(v: Option<Bound<PyAny>>) -> PyResult<Option<Params>>
         Params::positional(v.iter().map(py_to_json).collect::<PyResult<_>>()?)
     } else {
         Params::positional(vec![py_to_json(v)?])
-    }))
+    };
+    Ok((!params.is_empty()).then_some(params))
 }
 
 // datetime subclasses date. Let Python resolve the offset (including DST fold)

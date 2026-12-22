@@ -84,6 +84,12 @@ Then("Select string {string} should be equal to {string}", async function (input
 });
 
 Then("Select params binding", async function () {
+  for (const empty of [[], {}]) {
+    assert.deepEqual((await this.conn.queryAll("SELECT 1", empty))[0].values(), [1]);
+    assert.equal(this.conn.formatSql("SELECT (", empty), "SELECT (");
+  }
+  assert.equal(this.conn.formatSql("SELECT $1 FROM @s WHERE $1 > :min", { min: 3 }), "SELECT $1 FROM @s WHERE $1 > 3");
+  assert.equal(this.conn.formatSql("SELECT ?", [[]]), "SELECT []");
   {
     const floats = [NaN, Infinity, -Infinity, null];
     assert.equal(this.conn.formatSql("SELECT ?, ?, ?, ?", floats), "SELECT 'NaN', 'inf', '-inf', NULL");

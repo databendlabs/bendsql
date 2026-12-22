@@ -35,7 +35,10 @@
 - Binding rejects missing, unused or mixed parameters for locally parsed SQL
   (`22023`), including through Python and Node.js. Client-side binding rejects
   SQL it cannot parse instead of silently dropping parameters. Native binding can
-  still pass newer SQL syntax to the server.
+  still pass newer SQL syntax to the server. `$n` stage columns are preserved
+  with named or empty bindings. Python and Node.js treat empty top-level
+  parameter containers as omitted; explicit Rust `.bind()` still validates
+  empty sets against `?` and `:name`.
 - `Connection::insert` now validates locally and returns `Result` directly.
   Remove `.await` from `insert::<T>(table).await?`, but keep it on `write()` and `end()`.
 - `Client::new` and `with_name` accept `impl Into<String>`. Remove explicit

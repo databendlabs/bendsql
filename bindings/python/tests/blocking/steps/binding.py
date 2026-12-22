@@ -96,6 +96,16 @@ def _(context, input, output):
 
 @then("Select params binding")
 def _(context):
+    if DRIVER_VERSION >= (0, 35, 0):
+        for empty in ([], (), {}):
+            assert context.conn.query_all("SELECT 1", empty)[0].values() == (1,)
+            # No local parsing when there is nothing to bind.
+            assert context.conn.format_sql("SELECT (", empty) == "SELECT ("
+        assert (
+            context.conn.format_sql("SELECT $1 FROM @s WHERE $1 > :min", {"min": 3})
+            == "SELECT $1 FROM @s WHERE $1 > 3"
+        )
+
     # Test with positional parameters
     row = context.conn.query_row("SELECT ?, ?, ?, ?", (3, False, 4, "55"))
     assert row.values() == (3, False, 4, "55"), f"output: {row.values()}"

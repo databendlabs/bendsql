@@ -71,7 +71,9 @@ while let Some(row) = iter.next().await {
 Use one placeholder style per statement: `?`, `$1` through `$n`, or `:name`.
 Supply exactly the referenced parameters. Named and numbered placeholders may
 repeat. Missing, unused or mixed parameters return SQLSTATE `22023` before
-submission when the driver can parse the SQL. `$n` requires client-side binding.
+submission when the driver can parse the SQL. With nonempty positional parameters,
+`$n` binds on the client. With named or empty parameters, `$n` is preserved as a
+column reference, so `SELECT $1 FROM @s WHERE $1 > :min` binds only `:min`.
 For SQL the local parser cannot recognize, native binding forwards the original
 SQL and parameters to the server; client-side binding and `format_sql` fail.
 Queries without `.bind()` do not require local parsing.

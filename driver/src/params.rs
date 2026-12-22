@@ -91,6 +91,10 @@ impl Params {
         self.len() == 0
     }
 
+    pub(crate) fn has_positional_values(&self) -> bool {
+        matches!(&self.0, ParamsInner::Positional(values) if !values.is_empty())
+    }
+
     // index based from 1
     pub fn get_by_index(&self, index: usize) -> Option<&serde_json::Value> {
         if index == 0 {
