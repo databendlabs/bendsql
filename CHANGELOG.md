@@ -22,6 +22,14 @@
   `conn.query_iter_ext(sql)` with `conn.query(sql).first()`, `.all()`, `.iter()` and
   `.iter_with_stats()`, respectively. Rename Rust `.iter_ext()` to
   `.iter_with_stats()`; Node.js `queryIterExt()` is unchanged.
+- **Breaking (Rust):** replace `Params::QuestionParams` and `Params::NamedParams`
+  with `Params::positional` and `Params::named`. Use accessors instead of matching
+  variants. Remove `Param::as_sql_string` overrides; implement `as_json_value`.
+  `Params::replace` and `Connection::format_sql` now return `Result<String>`.
+- Binding rejects missing, unused or mixed parameters for locally parsed SQL
+  (`22023`), including through Python and Node.js. Client-side binding rejects
+  unparseable SQL instead of silently dropping parameters. Native binding can
+  still pass newer SQL syntax to the server.
 - `Connection::insert` now validates locally and returns `Result` directly.
   Remove `.await` from `insert::<T>(table).await?`, but keep it on `write()` and `end()`.
 - `Client::new` and `with_name` accept `impl Into<String>`. Remove explicit

@@ -12,50 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::vec;
+use std::collections::HashSet;
 
-use databend_common_ast::ast::ColumnID;
-use databend_common_ast::ast::ColumnPosition;
-use databend_common_ast::ast::ColumnRef;
-use databend_common_ast::ast::Expr;
-use databend_common_ast::ast::Identifier;
-use databend_common_ast::ast::IdentifierType;
-use databend_common_ast::ast::Statement;
+use databend_common_ast::ast::{
+    ColumnID, ColumnPosition, ColumnRef, Expr, Identifier, IdentifierType, Statement,
+};
 use databend_common_ast::Range;
-use derive_visitor::Drive;
-use derive_visitor::Visitor;
+use derive_visitor::{Drive, Visitor};
 
 use crate::params::json_value_to_sql_string;
-use crate::Params;
+use crate::{Error, Params, Result};
 
-#[derive(Visitor)]
+#[derive(Default, Visitor)]
 #[visitor(Expr(enter), Identifier(enter), ColumnRef(enter))]
-pub(crate) struct PlaceholderVisitor {
+struct PlaceholderVisitor {
     placeholders: Vec<Range>,
     column_positions: Vec<(usize, Range)>,
     names: Vec<(String, Range)>,
 }
 
 impl PlaceholderVisitor {
-    pub fn new() -> Self {
-        PlaceholderVisitor {
-            placeholders: vec![],
-            column_positions: vec![],
-            names: Vec::new(),
-        }
-    }
-
     fn enter_expr(&mut self, expr: &Expr) {
         match expr {
             Expr::Hole {
                 name,
                 span: Some(range),
-            } => {
-                self.names.push((name.clone(), *range));
-            }
-            Expr::Placeholder { span: Some(range) } => {
-                self.placeholders.push(*range);
-            }
+            } => self.names.push((name.clone(), *range)),
+            Expr::Placeholder { span: Some(range) } => self.placeholders.push(*range),
             _ => {}
         }
     }
@@ -76,53 +59,98 @@ impl PlaceholderVisitor {
             self.column_positions.push((pos, range));
         }
     }
+}
 
-    /// Returns true if the SQL contains `$N` column position placeholders.
-    pub fn has_dollar_positions(&mut self, stmt: &Statement) -> bool {
-        stmt.drive(self);
-        !self.column_positions.is_empty()
+/// References into one parameter set, paired with spans in the original SQL.
+pub(crate) struct Bindings<'a> {
+    values: Vec<(Range, &'a serde_json::Value)>,
+    pub(crate) has_dollar_positions: bool,
+}
+
+impl<'a> Bindings<'a> {
+    pub(crate) fn new(statement: Option<&Statement>, params: &'a Params) -> Result<Self> {
+        let statement = statement.ok_or_else(|| {
+            Error::bad_argument("Cannot parse SQL for client-side parameter binding")
+        })?;
+        let mut visitor = PlaceholderVisitor::default();
+        statement.drive(&mut visitor);
+        let PlaceholderVisitor {
+            mut placeholders,
+            column_positions,
+            names,
+        } = visitor;
+        let dollar = !column_positions.is_empty();
+        if (!names.is_empty() && (!placeholders.is_empty() || dollar))
+            || (dollar && !placeholders.is_empty())
+        {
+            return Err(Error::bad_argument(
+                "Cannot mix ?, $n and :name placeholders",
+            ));
+        }
+
+        let mut bindings = Vec::new();
+        let used = if !names.is_empty() {
+            let mut used = HashSet::new();
+            for (name, range) in names {
+                let value = params
+                    .get_by_name(&name)
+                    .ok_or_else(|| Error::bad_argument(format!("Missing parameter :{name}")))?;
+                used.insert(name);
+                bindings.push((range, value));
+            }
+            used.len()
+        } else {
+            // AST traversal order need not be SQL source order.
+            placeholders.sort_unstable_by_key(|r| r.start);
+            let mut positions = HashSet::new();
+            for (index, range) in column_positions.into_iter().chain(
+                placeholders
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, r)| (i + 1, r)),
+            ) {
+                let value = params.get_by_index(index).ok_or_else(|| {
+                    Error::bad_argument(format!("Missing positional parameter {index}"))
+                })?;
+                if dollar {
+                    positions.insert(index);
+                }
+                bindings.push((range, value));
+            }
+            if dollar {
+                positions.len()
+            } else {
+                bindings.len()
+            }
+        };
+        if used != params.len() {
+            return Err(Error::bad_argument(format!(
+                "Expected {used} parameters, got {}",
+                params.len()
+            )));
+        }
+        Ok(Self {
+            values: bindings,
+            has_dollar_positions: dollar,
+        })
     }
 
-    pub fn replace_sql(&mut self, params: &Params, stmt: &Statement, sql: &str) -> String {
-        stmt.drive(self);
-        self.placeholders.sort_by_key(|l| l.start);
-
-        let mut results = vec![];
-
-        for (index, range) in self.placeholders.iter().enumerate() {
-            if let Some(v) = params.get_by_index(index + 1) {
-                results.push((json_value_to_sql_string(v), *range));
+    pub(crate) fn render(mut self, sql: &str) -> Result<String> {
+        // All spans refer to the original SQL, not to an intermediate substitution.
+        self.values.sort_unstable_by_key(|(range, _)| range.start);
+        let mut result = String::with_capacity(sql.len());
+        let mut offset = 0;
+        for (range, value) in self.values {
+            let start = range.start as usize;
+            let end = range.end as usize;
+            if offset > start || sql.get(start..end).is_none() {
+                return Err(Error::bad_argument("Invalid parameter span"));
             }
+            result.push_str(&sql[offset..start]);
+            result.push_str(&json_value_to_sql_string(value));
+            offset = end;
         }
-
-        for (name, range) in self.names.iter() {
-            if let Some(v) = params.get_by_name(name) {
-                results.push((json_value_to_sql_string(v), *range));
-            }
-        }
-
-        let mut sql = sql.to_string();
-        if !results.is_empty() {
-            results.sort_by_key(|a| a.1.start);
-            for (value, r) in results.iter().rev() {
-                let start = r.start as usize;
-                let end = r.end as usize;
-                sql.replace_range(start..end, value);
-            }
-        }
-
-        if !self.column_positions.is_empty() {
-            self.column_positions.sort_by_key(|a| a.1.start);
-
-            for (index, r) in self.column_positions.iter().rev() {
-                if let Some(value) = params.get_by_index(*index) {
-                    let start = r.start as usize;
-                    let end = r.end as usize;
-                    sql.replace_range(start..end, &json_value_to_sql_string(value));
-                }
-            }
-        }
-
-        sql
+        result.push_str(&sql[offset..]);
+        Ok(result)
     }
 }

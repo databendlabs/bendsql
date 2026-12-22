@@ -98,9 +98,10 @@ impl AsyncDatabendConnection {
         sql: String,
         params: Option<Bound<PyAny>>,
     ) -> PyResult<String> {
-        let this = self.0.clone();
-        let params = to_sql_params(params)?;
-        Ok(this.format_sql(&sql, params))
+        match to_sql_params(params)? {
+            Some(params) => Ok(self.0.format_sql(&sql, params).map_err(DriverError::new)?),
+            None => Ok(sql),
+        }
     }
 
     #[pyo3(signature = (sql, params=None))]
@@ -113,14 +114,13 @@ impl AsyncDatabendConnection {
         let this = self.0.clone();
         let params = to_sql_params(params)?;
         future_into_py(py, async move {
-            let res = if params.is_empty() {
-                this.exec(&sql).await.map_err(DriverError::new)?
+            let exec = this.exec(&sql);
+            let exec = if let Some(p) = params {
+                exec.bind(p)
             } else {
-                this.exec(&sql)
-                    .bind(params)
-                    .await
-                    .map_err(DriverError::new)?
+                exec
             };
+            let res = exec.await.map_err(DriverError::new)?;
             Ok(res)
         })
     }
@@ -135,15 +135,13 @@ impl AsyncDatabendConnection {
         let this = self.0.clone();
         let params = to_sql_params(params)?;
         future_into_py(py, async move {
-            let row = if params.is_empty() {
-                this.query(&sql).first().await.map_err(DriverError::new)?
+            let query = this.query(&sql);
+            let query = if let Some(p) = params {
+                query.bind(p)
             } else {
-                this.query(&sql)
-                    .bind(params)
-                    .first()
-                    .await
-                    .map_err(DriverError::new)?
+                query
             };
+            let row = query.first().await.map_err(DriverError::new)?;
             Ok(row.map(Row::new))
         })
     }
@@ -159,15 +157,13 @@ impl AsyncDatabendConnection {
         let params = to_sql_params(params)?;
         future_into_py(py, async move {
             let rows: Vec<Row> = {
-                let core_rows = if params.is_empty() {
-                    this.query(&sql).all().await.map_err(DriverError::new)?
+                let query = this.query(&sql);
+                let query = if let Some(p) = params {
+                    query.bind(p)
                 } else {
-                    this.query(&sql)
-                        .bind(params)
-                        .all()
-                        .await
-                        .map_err(DriverError::new)?
+                    query
                 };
+                let core_rows = query.all().await.map_err(DriverError::new)?;
                 core_rows.into_iter().map(Row::new).collect()
             };
             Ok(rows)
@@ -185,15 +181,13 @@ impl AsyncDatabendConnection {
         let params = to_sql_params(params)?;
 
         future_into_py(py, async move {
-            let streamer = if params.is_empty() {
-                this.query(&sql).iter().await.map_err(DriverError::new)?
+            let query = this.query(&sql);
+            let query = if let Some(p) = params {
+                query.bind(p)
             } else {
-                this.query(&sql)
-                    .bind(params)
-                    .iter()
-                    .await
-                    .map_err(DriverError::new)?
+                query
             };
+            let streamer = query.iter().await.map_err(DriverError::new)?;
             Ok(RowIterator::new(streamer))
         })
     }

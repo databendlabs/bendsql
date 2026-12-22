@@ -68,6 +68,19 @@ while let Some(row) = iter.next().await {
 
 ### Parameter Bindings
 
+Use one placeholder style per statement: `?`, `$1` through `$n`, or `:name`.
+Supply exactly the referenced parameters. Named and numbered placeholders may
+repeat. Missing, unused or mixed parameters return SQLSTATE `22023` before
+submission when the driver can parse the SQL. `$n` requires client-side binding.
+For SQL the local parser cannot recognize, native binding forwards the original
+SQL and parameters to the server; client-side binding and `format_sql` fail.
+Queries without `.bind()` do not require local parsing.
+
+`Params` is opaque. Use tuples, `params!`, `Params::positional(values)` or
+`Params::named(map)`. Custom `Param` implementations supply `as_json_value()`;
+the driver renders SQL literals. Both `params.replace(sql)?` and
+`conn.format_sql(sql, params)?` now return `Result<String>`.
+
 Non-finite floats bind as the strings `NaN`, `inf`, and `-inf` because JSON
 cannot represent them as numbers. A `FLOAT` or `DOUBLE` column converts them
 on insert. `SELECT ?` returns a string for these values; use `SELECT ?::DOUBLE`
@@ -110,10 +123,11 @@ The driver provides a flexible Builder pattern for complex queries:
 conn.exec("CREATE TABLE test (id INT)").await?;
 
 // Conditional parameter binding
-let mut query = conn.query("SELECT * FROM books");
-if let Some(author_filter) = author_name {
-    query = query.bind(params![author_filter]);
-}
+let query = if let Some(author_filter) = author_name {
+    conn.query("SELECT * FROM books WHERE author = ?").bind((author_filter,))
+} else {
+    conn.query("SELECT * FROM books")
+};
 let books = query.all().await?;
 
 // Different execution modes

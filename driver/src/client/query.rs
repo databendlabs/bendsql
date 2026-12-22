@@ -20,7 +20,7 @@ use tokio_stream::StreamExt;
 
 use super::{replace_query_fields_placeholder, Connection, FromRow};
 use crate::params::parse_statement;
-use crate::placeholder::PlaceholderVisitor;
+use crate::placeholder::Bindings;
 use crate::{Params, Result, Row, RowIterator, RowStatsIterator};
 
 struct BoundStatement {
@@ -51,15 +51,20 @@ impl BoundStatement {
             .as_ref()
     }
 
-    fn resolve(self, server_side: bool) -> (String, Option<serde_json::Value>) {
+    fn resolve(self, server_side: bool) -> Result<(String, Option<serde_json::Value>)> {
         let Some(params) = &self.params else {
-            return (self.sql, None);
+            return Ok((self.sql, None));
         };
         let ast = self.ast();
-        if server_side && !statement_has_dollar_placeholders(ast) {
-            (self.sql, Some(params.to_json_value()))
+        // Newer servers can bind syntax that our local parser doesn't recognize.
+        if server_side && ast.is_none() {
+            return Ok((self.sql, Some(params.to_json_value())));
+        }
+        let bindings = Bindings::new(ast, params)?;
+        if server_side && !bindings.has_dollar_positions {
+            Ok((self.sql, Some(params.to_json_value())))
         } else {
-            (params.replace_with_statement(&self.sql, ast), None)
+            Ok((bindings.render(&self.sql)?, None))
         }
     }
 }
@@ -129,7 +134,7 @@ impl<'a, T: FromRow> QueryBuilder<'a, T> {
             self.statement.expand_fields(&T::query_field_names())?;
         }
         let conn = &self.connection.inner;
-        let (sql, params) = self.statement.resolve(conn.supports_server_side_params());
+        let (sql, params) = self.statement.resolve(conn.supports_server_side_params())?;
         conn.query_iter_ext(&sql, params).await
     }
 
@@ -180,7 +185,7 @@ impl<'a> ExecBuilder<'a> {
 
     pub async fn execute(self) -> Result<i64> {
         let conn = &self.connection.inner;
-        let (sql, params) = self.statement.resolve(conn.supports_server_side_params());
+        let (sql, params) = self.statement.resolve(conn.supports_server_side_params())?;
         conn.exec(&sql, params).await
     }
 }
@@ -193,14 +198,6 @@ impl<'a> std::future::IntoFuture for ExecBuilder<'a> {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(self.execute())
     }
-}
-
-fn statement_has_dollar_placeholders(statement: Option<&Statement>) -> bool {
-    if let Some(statement) = statement {
-        let mut visitor = PlaceholderVisitor::new();
-        return visitor.has_dollar_positions(statement);
-    }
-    false
 }
 
 #[cfg(test)]
@@ -225,8 +222,58 @@ mod tests {
         stmt.expand_fields(&["a", "long name"]).unwrap();
         stmt.params = Some((42,).into());
         assert_eq!(
-            stmt.resolve(false).0,
+            stmt.resolve(false).unwrap().0,
             "SELECT `a`, `long name` FROM t WHERE id = 42"
+        );
+    }
+
+    #[test]
+    fn binding_rejects_partial_unused_and_mixed_parameters() {
+        for server_side in [false, true] {
+            for (sql, params) in [
+                ("SELECT ?", Params::default()),
+                ("SELECT ?, ?", crate::params![1]),
+                ("SELECT ?", crate::params![1, 2]),
+                ("SELECT 1", crate::params![1]),
+                ("SELECT :a, :b", crate::params! {a => 1}),
+                ("SELECT :a", crate::params! {a => 1, b => 2}),
+                ("SELECT :a", crate::params![1]),
+                ("SELECT ?", crate::params! {a => 1}),
+                ("SELECT $2", crate::params![1]),
+                ("SELECT $2", crate::params![1, 2]),
+                ("SELECT ?, $1", crate::params!["longer than a placeholder"]),
+                ("SELECT :a, ?", crate::params! {a => 1}),
+                ("SELECT $1, :a", crate::params![1]),
+            ] {
+                let mut stmt = BoundStatement::new(sql);
+                assert!(stmt.ast().is_some(), "{sql}");
+                assert_eq!(params.replace(sql).unwrap_err().sql_state(), "22023");
+                stmt.params = Some(params);
+                assert_eq!(
+                    stmt.resolve(server_side).unwrap_err().sql_state(),
+                    "22023",
+                    "{sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unparsed_sql_requires_native_binding_only_when_bound() {
+        let sql = "SELECT (";
+        let bound = || {
+            let mut stmt = BoundStatement::new(sql);
+            stmt.params = Some((42,).into());
+            stmt
+        };
+        assert_eq!(bound().resolve(false).unwrap_err().sql_state(), "22023");
+        assert_eq!(
+            bound().resolve(true).unwrap(),
+            (sql.into(), Some(serde_json::json!([42])))
+        );
+        assert_eq!(
+            BoundStatement::new(sql).resolve(false).unwrap(),
+            (sql.into(), None)
         );
     }
 
@@ -240,7 +287,7 @@ mod tests {
             let mut stmt = BoundStatement::new(sql);
             stmt.params = Some((42,).into());
             assert_eq!(
-                stmt.resolve(server_side),
+                stmt.resolve(server_side).unwrap(),
                 (expected_sql.to_owned(), expected_params)
             );
         }

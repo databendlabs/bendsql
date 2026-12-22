@@ -159,7 +159,10 @@ impl Connection {
         sql: String,
         #[napi(ts_arg_type = "any")] params: Option<BindValue>,
     ) -> Result<String> {
-        Ok(self.inner.format_sql(&sql, params.map(|p| p.0)))
+        match params {
+            Some(BindValue(p)) => self.inner.format_sql(&sql, p).map_err(format_napi_error),
+            None => Ok(sql),
+        }
     }
 
     /// Get the last executed query ID

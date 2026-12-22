@@ -422,7 +422,7 @@ fn temporal_writes_match_regular_params() {
     let values = event.to_values();
     assert_eq!(values[1], Value::TimestampNtz(event.local));
     assert_eq!(values[4], Value::Null);
-    let encoded = Params::QuestionParams(values.iter().map(Value::to_json_value).collect());
+    let encoded = Params::positional(values.iter().map(Value::to_json_value).collect());
     let bound = Params::from((
         event.day,
         event.local,

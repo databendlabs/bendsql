@@ -130,7 +130,7 @@ impl Connection {
         self.inner.version().await
     }
 
-    pub fn format_sql<P: Into<Params> + Send>(&self, sql: &str, params: P) -> String {
+    pub fn format_sql<P: Into<Params> + Send>(&self, sql: &str, params: P) -> Result<String> {
         let params = params.into();
         params.replace(sql)
     }
@@ -317,7 +317,7 @@ where
         for values in self.rows {
             let json_values: Vec<serde_json::Value> =
                 values.into_iter().map(|v| v.to_json_value()).collect();
-            let params = Params::QuestionParams(json_values);
+            let params = Params::positional(json_values);
             let inserted = connection.exec(&sql).bind(params).await?;
             total_inserted += inserted;
         }
@@ -476,13 +476,13 @@ mod tests {
             quote_orm_columns(&fields)
         );
         assert_eq!(
-            Params::from((1, 7)).replace(&sql),
+            Params::from((1, 7)).replace(&sql).unwrap(),
             "INSERT INTO t (`User ID`, `有``?``号`) VALUES (1, 7)"
         );
         let sql = replace_query_fields_placeholder("SELECT ?fields FROM t WHERE id = ?", &fields)
             .unwrap();
         assert_eq!(
-            Params::from((7,)).replace(&sql),
+            Params::from((7,)).replace(&sql).unwrap(),
             "SELECT `User ID`, `有``?``号` FROM t WHERE id = 7"
         );
     }
