@@ -20,7 +20,13 @@
   `databend_driver` instead of `databend_driver_core::rows`.
 - Replace `conn.query_row(sql)`, `conn.query_all(sql)`, `conn.query_iter(sql)` and
   `conn.query_iter_ext(sql)` with `conn.query(sql).first()`, `.all()`, `.iter()` and
-  `.iter_ext()`, respectively.
+  `.iter_with_stats()`, respectively. Rename Rust `.iter_ext()` to
+  `.iter_with_stats()`; Node.js `queryIterExt()` is unchanged.
+- `Connection::insert` now validates locally and returns `Result` directly.
+  Remove `.await` from `insert::<T>(table).await?`, but keep it on `write()` and `end()`.
+- `Client::new` and `with_name` accept `impl Into<String>`. Remove explicit
+  `.into()` calls if type inference becomes ambiguous. `ConnectionInfo` now
+  implements `Debug` and `Clone`, and `LoadMethod` implements `Eq`.
 - Replace Rust `.one()` with `.first()`. Python `query_row()` and Node.js
   `queryRow()` keep their names. All three now stop after the first row
   regardless of parameter binding. Later errors may not be observed; consume

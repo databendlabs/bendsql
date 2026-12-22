@@ -253,9 +253,9 @@ impl Connection {
         #[napi(ts_arg_type = "any")] params: Option<BindValue>,
     ) -> DriverOutcome<RowIteratorExt> {
         let iterator = if let Some(BindValue(p)) = params {
-            self.inner.query(&sql).bind(p).iter_ext().await
+            self.inner.query(&sql).bind(p).iter_with_stats().await
         } else {
-            self.inner.query(&sql).iter_ext().await
+            self.inner.query(&sql).iter_with_stats().await
         };
         iterator
             .map(|iter| RowIteratorExt::new(iter, self.opts.clone(), self.inner.clone()))

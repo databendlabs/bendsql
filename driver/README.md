@@ -12,8 +12,8 @@ Databend SQL client for RestAPI
 ```rust
 use databend_driver::Client;
 
-let dsn = "databend://root:@localhost:8000/default?sslmode=disable".to_string();
-let client = Client::new(dsn);
+let dsn = "databend://root:@localhost:8000/default?sslmode=disable";
+let client = Client::new(dsn).with_name("books-app");
 let conn = client.get_conn().await.unwrap();
 
 // Execute DDL
@@ -120,7 +120,7 @@ let books = query.all().await?;
 let single_book = conn.query("SELECT * FROM books LIMIT 1").first().await?;
 let all_books = conn.query("SELECT * FROM books").all().await?;
 let book_stream = conn.query("SELECT * FROM books").iter().await?;
-let book_stats = conn.query("SELECT COUNT(*) FROM books").iter_ext().await?;
+let book_stats = conn.query("SELECT COUNT(*) FROM books").iter_with_stats().await?;
 ```
 
 ### ORM Support
@@ -193,7 +193,7 @@ while let Some(book) = rows.next().await {
 }
 
 // Insert typed objects
-let mut insert = conn.insert::<Book>("books").await?;
+let mut insert = conn.insert::<Book>("books")?;
 insert.write(&Book {
     title: "New Book".to_string(),
     author: "New Author".to_string(),
@@ -329,7 +329,7 @@ consume `.iter()` to completion if you need to catch those errors.
 
 Replace `conn.query_row(sql)`, `conn.query_all(sql)`, `conn.query_iter(sql)`,
 `conn.query_iter_ext(sql)` with `conn.query(sql).first()`, `.all()`, `.iter()`,
-and `.iter_ext()`, respectively. Use `Connection` directly instead of
+and `.iter_with_stats()`, respectively. Use `Connection` directly instead of
 `conn.inner()`. For example, use `conn.query(sql).iter().await?` instead of
 `conn.inner().query_iter(sql).await?`.
 
@@ -344,5 +344,10 @@ Import `QueryBuilder`, `ExecBuilder`, `RowIterator` and `RowStatsIterator` from
 `query_as::<T>(sql)` and choose `.first()`, `.all()` or `.iter()` before awaiting.
 `RowIterator<T>` replaces `QueryCursor<T>` and implements `Stream<Item = Result<T>>`.
 Use `rows.next().await.transpose()?` for the next `Option<T>`. `query_id()`,
-`schema()` and `close()` work on both typed and untyped streams. `iter_ext()`
-and `RowIterator::try_collect()` remain available on untyped queries.
+`schema()` and `close()` work on both typed and untyped streams. For untyped
+queries, replace `.iter_ext()` with `.iter_with_stats()`. `RowIterator::try_collect()`
+remains available.
+
+Use `conn.insert::<Book>("books")?` without `.await`. Construction validates the
+table name and writable fields locally. Keep `.await` on `write()` and `end()`.
+`end()` sends one statement per row, so a failure can leave earlier rows committed.

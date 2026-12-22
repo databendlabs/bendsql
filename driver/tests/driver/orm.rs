@@ -98,7 +98,7 @@ async fn test_orm() -> databend_driver::Result<()> {
         },
     ];
 
-    let mut insert = connection.insert::<UserRow>("users").await?;
+    let mut insert = connection.insert::<UserRow>("users")?;
 
     for user in &test_users {
         insert.write(user).await?;
@@ -196,7 +196,7 @@ async fn test_orm_nested_non_finite_floats() -> databend_driver::Result<()> {
     let table = format!("{database}.readings");
     with_test_database(&connection, &database, async {
         connection.exec(&format!("CREATE TABLE {table} (samples ARRAY(DOUBLE))")).await?;
-        let mut insert = connection.insert::<Samples>(&table).await?;
+        let mut insert = connection.insert::<Samples>(&table)?;
         insert.write(&Samples).await?;
         insert.end().await?;
         let sql = format!("SELECT isnan(samples[1]), isinf(samples[2]), isinf(samples[3]), samples[3] < 0 FROM {table}");
@@ -237,7 +237,7 @@ async fn test_orm_quoted_names_and_nullable_floats() -> databend_driver::Result<
                     "CREATE TABLE {table} (`User ID` INT NOT NULL, `has``tick` INT NOT NULL, single_value FLOAT NULL, double_value DOUBLE NULL)"
                 ))
                 .await?;
-            let mut insert = connection.insert::<Reading>(&table).await?;
+            let mut insert = connection.insert::<Reading>(&table)?;
             let expected = vec![
                 Reading { user_id: 1, reading_id: 7, single_value: Some(1.25), double_value: Some(-2.5) },
                 Reading { user_id: 2, reading_id: 8, single_value: None, double_value: None },
@@ -378,7 +378,7 @@ async fn temporal_insert_preserves_instant_and_wall_clock() -> databend_driver::
         let table = format!("{database}.events");
         with_test_database(&conn, &database, async {
             conn.exec(&format!("CREATE TABLE {table} (`local` TIMESTAMP, instant TIMESTAMP, missing TIMESTAMP NULL)")).await?;
-            let mut insert = conn.insert::<Event>(&table).await?;
+            let mut insert = conn.insert::<Event>(&table)?;
             insert.write(&event).await?;
             insert.end().await?;
             let same_session: Event = conn.query(&format!("SELECT * FROM {table}")).first().await?

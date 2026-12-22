@@ -32,6 +32,7 @@ use databend_client::{presign_download_from_stage, PresignedResponse};
 use databend_driver_core::error::{Error, Result};
 use databend_driver_core::value::{NumberValue, Value};
 
+#[derive(Debug, Clone)]
 pub struct ConnectionInfo {
     pub handler: String,
     pub host: String,

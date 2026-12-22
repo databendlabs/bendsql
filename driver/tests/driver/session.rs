@@ -66,7 +66,7 @@ async fn change_password_with_basic_auth() {
     let mut dsn = Url::parse(dsn).unwrap();
     dsn.set_username("change_password_test").unwrap();
     dsn.set_password(Some("test-old-password")).unwrap();
-    let conn = Client::new(dsn.into()).get_conn().await.unwrap();
+    let conn = Client::new(dsn).get_conn().await.unwrap();
     conn.exec(r"ALTER USER USER() IDENTIFIED BY 'test''new\\password';")
         .await
         .unwrap();

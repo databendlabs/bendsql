@@ -39,7 +39,7 @@ static VERSION: Lazy<String> = Lazy::new(|| {
     version.to_string()
 });
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadMethod {
     Stage,
     Streaming,
@@ -68,13 +68,16 @@ pub struct Connection {
 }
 
 impl Client {
-    pub fn new(dsn: String) -> Self {
+    pub fn new(dsn: impl Into<String>) -> Self {
         let name = format!("databend-driver-rust/{}", VERSION.as_str());
-        Self { dsn, name }
+        Self {
+            dsn: dsn.into(),
+            name,
+        }
     }
 
-    pub fn with_name(mut self, name: String) -> Self {
-        self.name = name;
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
         self
     }
 
@@ -231,14 +234,14 @@ impl Connection {
         QueryBuilder::typed(self, sql)
     }
 
-    /// Starts a typed insert into `table_name`.
+    /// Builds a typed insert locally. Only [`InsertCursor::end`] sends SQL to the server.
     ///
     /// `table_name` is written into the generated `INSERT` as is, so it may be
     /// qualified (`db.table` or `catalog.db.table`) and quoted with backticks
     /// (`` `My Table` ``) or, in the default SQL dialect, double quotes. Anything
     /// that is not such a name, such as extra SQL or comments, is rejected with
     /// SQLSTATE `22023`. Values are always bound as parameters.
-    pub async fn insert<T>(&self, table_name: &str) -> Result<InsertCursor<'_, T>>
+    pub fn insert<T>(&self, table_name: &str) -> Result<InsertCursor<'_, T>>
     where
         T: ToRow,
     {
@@ -600,9 +603,10 @@ mod tests {
             }
         }
 
-        let client = Client::new("databend://localhost/?login=disable&presign=off".to_owned());
+        let client =
+            Client::new("databend://localhost/?login=disable&presign=off").with_name("insert-test");
         let conn = client.get_conn().await.unwrap();
-        assert!(conn.insert::<Written>("db1.t").await.is_ok());
+        assert!(conn.insert::<Written>("db1.t").is_ok());
         fn expect_bad_argument<T>(result: Result<InsertCursor<'_, T>>, expected: &str) {
             assert!(
                 matches!(result, Err(ref error) if error.sql_state() == "22023" && error.to_string().contains(expected)),
@@ -610,13 +614,10 @@ mod tests {
             );
         }
         expect_bad_argument(
-            conn.insert::<Written>("t; DROP TABLE t").await,
+            conn.insert::<Written>("t; DROP TABLE t"),
             "invalid table name",
         );
-        expect_bad_argument(
-            conn.insert::<AllSkipped>("t").await,
-            "every field is marked",
-        );
+        expect_bad_argument(conn.insert::<AllSkipped>("t"), "every field is marked");
     }
 
     #[tokio::test]

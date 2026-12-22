@@ -404,9 +404,9 @@ impl BlockingDatabendCursor {
                 RowcountMode::Unknown
             };
             let rows = if params.is_empty() {
-                query.iter_ext().await?
+                query.iter_with_stats().await?
             } else {
-                query.bind(params).iter_ext().await?
+                query.bind(params).iter_with_stats().await?
             };
             let mut rows = capture_stats(rows, cursor_stats);
             let first = rows.next().await.transpose()?;

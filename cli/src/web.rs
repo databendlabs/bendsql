@@ -321,7 +321,7 @@ async fn execute_query(req: web::Json<QueryRequest>) -> impl Responder {
         let start_time = std::time::Instant::now();
         let mut stats_running_time: Option<f64> = None;
 
-        match conn.query(statement).iter_ext().await {
+        match conn.query(statement).iter_with_stats().await {
             Ok(mut rows) => {
                 let mut data = Vec::new();
                 let mut columns = Vec::new();

@@ -104,7 +104,7 @@ impl<'a> QueryBuilder<'a> {
     }
 
     /// Returns untyped rows interleaved with server progress updates.
-    pub async fn iter_ext(self) -> Result<RowStatsIterator> {
+    pub async fn iter_with_stats(self) -> Result<RowStatsIterator> {
         self.rows_with_stats().await
     }
 }
