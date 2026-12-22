@@ -439,10 +439,10 @@ class AsyncDatabendConnection:
         self, sql: str, params: list[string] | tuple[string] | any = None
     ) -> RowIterator: ...
     async def stream_load(
-        self, sql: str, data: list[list[str]], method: str = None
+        self, sql: str, data: list[list[str]], method: str | None = None
     ) -> ServerStats: ...
     async def load_file(
-        self, sql: str, file: str, method: str = None
+        self, sql: str, fp: str, method: str | None = None
     ) -> ServerStats: ...
 ```
 
@@ -474,15 +474,15 @@ class BlockingDatabendConnection:
         self, sql: str, params: list[string] | tuple[string] | any = None
     ) -> RowIterator: ...
     def stream_load(
-        self, sql: str, data: list[list[str]], method: str = None
+        self, sql: str, data: list[list[str]], method: str | None = None
     ) -> ServerStats: ...
     def load_file(
         self,
         sql: str,
-        file: str,
-        method: str = None,
-        format_option: dict = None,
-        copy_options: dict = None,
+        fp: str,
+        method: str | None = None,
+        format_options: dict[str, str] | None = None,
+        copy_options: dict[str, str] | None = None,
     ) -> ServerStats: ...
 ```
 

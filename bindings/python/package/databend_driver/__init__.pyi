@@ -15,18 +15,18 @@
 # flake8: noqa
 
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 # Exception classes - PEP 249 compliant
 class Warning(Exception): ...
 
 class Error(Exception):
     # Databend error code, for errors the server reported.
-    code: Optional[int]
+    code: int | None
     # SQLSTATE: sent by the server, or mapped from `code` for older servers.
     sqlstate: str
     # ID of the query the error belongs to, if known.
-    query_id: Optional[str]
+    query_id: str | None
     # How many times the driver sent the failed request, including the first:
     # above 1 if it retried; 0 if no request was sent.
     attempts: int
@@ -106,9 +106,11 @@ class AsyncDatabendConnection:
     async def query_row(self, sql: str, params: Any = None) -> Row | None: ...
     async def query_all(self, sql: str, params: Any = None) -> list[Row]: ...
     async def query_iter(self, sql: str, params: Any = None) -> RowIterator: ...
-    async def stream_load(self, sql: str, data: list[list[str]]) -> ServerStats: ...
+    async def stream_load(
+        self, sql: str, data: list[list[str]], method: str | None = None
+    ) -> ServerStats: ...
     async def load_file(
-        self, sql: str, file: str, format_option: dict, copy_options: dict = None
+        self, sql: str, fp: str, method: str | None = None
     ) -> ServerStats: ...
 
 class AsyncDatabendClient:
@@ -126,9 +128,16 @@ class BlockingDatabendConnection:
     def query_row(self, sql: str, params: Any = None) -> Row | None: ...
     def query_all(self, sql: str, params: Any = None) -> list[Row]: ...
     def query_iter(self, sql: str, params: Any = None) -> RowIterator: ...
-    def stream_load(self, sql: str, data: list[list[str]]) -> ServerStats: ...
+    def stream_load(
+        self, sql: str, data: list[list[str]], method: str | None = None
+    ) -> ServerStats: ...
     def load_file(
-        self, sql: str, file: str, format_option: dict, copy_options: dict = None
+        self,
+        sql: str,
+        fp: str,
+        method: str | None = None,
+        format_options: dict[str, str] | None = None,
+        copy_options: dict[str, str] | None = None,
     ) -> ServerStats: ...
 
 class BlockingDatabendCursor:
