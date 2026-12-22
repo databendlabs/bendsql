@@ -308,6 +308,7 @@ impl Pages {
                         let running = self.next_uri.take().is_some();
                         self.client.unregister_query_for_heartbeat(&self.query_id);
                         if running {
+                            self.client.release_owned_query(&self.query_id);
                             self.client
                                 .final_query_in_background(&self.query_id, self.node_id.clone());
                         }
@@ -329,6 +330,8 @@ impl Pages {
                     self.next_page_future = None;
                     self.next_uri = None;
                     self.client.unregister_query_for_heartbeat(&self.query_id);
+                    // The stream has ended, even if its caller keeps the handle alive.
+                    self.client.release_owned_query(&self.query_id);
                     let error = match self.password_change.take() {
                         Some(change) => change.finish_error(e),
                         None => e,
