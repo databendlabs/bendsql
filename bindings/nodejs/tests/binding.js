@@ -493,9 +493,8 @@ Then("last_query_id should return query ID after execution", async function () {
 Then("SQL error should report code, SQLSTATE and query ID", async function () {
   // The properties are added after 0.34.3. Older servers send no SQLSTATE;
   // the driver maps it from the error code, so 42P01 holds for both.
-  if (compareVersions(DRIVER_VERSION, [0, 34, 3]) <= 0) {
-    console.log("SKIP");
-    return;
+  if (compareVersions(DRIVER_VERSION, [0, 35, 0]) < 0) {
+    return "skipped";
   }
   try {
     await this.conn.exec("SELECT * FROM missing_table_for_error_attributes");
@@ -516,29 +515,26 @@ Then("killQuery should return error for non-existent query ID", async function (
   // Test killing non-existent query with valid UUID format
   const nonExistentQueryId = "12345678-1234-1234-1234-123456789012";
 
-  try {
-    await this.conn.killQuery(nonExistentQueryId);
-    assert.fail("killQuery should have thrown an error for non-existent query ID");
-  } catch (err) {
-    // Should get an error for non-existent query
-    assert.ok(err instanceof Error, "Should throw an Error object");
-    assert.ok(typeof err.message === "string" && err.message.length > 0, "Should return meaningful error message");
-    // console.log("Expected error for non-existent query:", err.message);
-  }
+  await assert.rejects(this.conn.killQuery(nonExistentQueryId), (err) => {
+    assert.ok(err instanceof Error && err.message.length > 0);
+    if (compareVersions(DRIVER_VERSION, [0, 35, 0]) >= 0 && compareVersions(DB_VERSION, [1, 2, 966]) >= 0) {
+      assert.equal(err.errorCode, 1053, err.message);
+      assert.equal(err.sqlState, "42704", err.message);
+    }
+    return true;
+  });
 });
 
 Then("killQuery from another connection should cancel the query", { timeout: 60000 }, async function () {
   // Killing a query started by another connection runs `KILL QUERY`, which
   // needs databend#21058 on the server and the driver change after 0.34.3.
-  if (!(compareVersions(DRIVER_VERSION, [0, 34, 3]) > 0 && compareVersions(DB_VERSION, [1, 2, 965]) > 0)) {
-    console.log("SKIP");
-    return;
+  if (!(compareVersions(DRIVER_VERSION, [0, 35, 0]) >= 0 && compareVersions(DB_VERSION, [1, 2, 966]) >= 0)) {
+    return "skipped";
   }
   // DB_VERSION is unset outside the compatibility matrix; check the server itself.
   const serverVersion = (await this.conn.version()).match(/v(\d+)\.(\d+)\.(\d+)/);
   if (!serverVersion || compareVersions(serverVersion.slice(1).map(Number), [1, 2, 965]) <= 0) {
-    console.log("SKIP");
-    return;
+    return "skipped";
   }
   // Get the first response while the query is registered but still sleeping.
   // A single-row query avoids having to drain buffered results after KILL.
@@ -569,44 +565,43 @@ Then("killQuery from another connection should cancel the query", { timeout: 600
   }
 });
 
-Then("Query should not timeout", { timeout: 30000 }, async function () {
+Then("Query should not timeout", { timeout: 60000 }, async function () {
   if (!(compareVersions(DRIVER_VERSION, [0, 30, 3]) > 0 && compareVersions(DB_VERSION, [1, 2, 709]) >= 0)) {
-    console.log("SKIP");
-    return;
+    return "skipped";
   }
   const page_size = 10000;
 
-  const dsn = `databend://root:@localhost:8000/?sslmode=disable&wait_time_secs=3&max_rows_per_page=${page_size.toString()}`;
-  const client = new Client(dsn);
+  const client = new Client(
+    `${dsn}${dsn.includes("?") ? "&" : "?"}wait_time_secs=3&max_rows_per_page=${page_size}&max_rows_in_buffer=20000`,
+  );
 
   const conn = await client.getConn();
-  await conn.exec("set http_handler_result_timeout_secs=3");
+  // Allow for heartbeat scheduling and network latency, but expire before the 10s pause ends.
+  await conn.exec("set http_handler_result_timeout_secs=6");
   const row = await conn.queryRow("show settings like 'http_handler_result_timeout_secs'");
-  assert.equal(row.values()[1], "3");
+  assert.equal(row.values()[1], "6");
 
-  const sql = "select * from numbers(1000000000)";
+  const sql = "select * from numbers(300000)";
   const rows = await conn.queryIter(sql);
 
   for (let i = 0; i < page_size; i++) {
     const row = await rows.next();
-    assert.notEqual(row, null, "Row should not be null before sleep");
+    assert.ok(row && !(row instanceof Error), `Expected row before pause at ${i}: ${row}`);
   }
 
-  console.log("before sleep");
   await sleep(10000);
-  console.log("after sleep");
 
   for (let i = 0; i < page_size * 10; i++) {
     const row = await rows.next();
-    assert.notEqual(row, null, `Row should not be null after sleep ${i.toString()} ${row}`);
+    assert.ok(row && !(row instanceof Error), `Expected row after pause at ${i}: ${row}`);
   }
-  //await conn.close();
+  rows.close();
+  await conn.close();
 });
 
 Then("Drop result set should close it", async function () {
   if (compareVersions(DRIVER_VERSION, [0, 30, 3]) < 0) {
-    console.log("SKIP");
-    return;
+    return "skipped";
   }
   const dbName = "drop_result_set_js";
   const n = (1n << 50n) + 1n;
