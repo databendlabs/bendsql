@@ -16,7 +16,10 @@ use std::fmt::Debug;
 use std::future::Future;
 
 use chrono::{NaiveDate, NaiveDateTime};
-use databend_driver::{Client, Connection, Error, Field, FromRow, Row, Schema, ToRow, Value};
+use databend_driver::{
+    Client, Connection, Error, Field, FromRow, Row, RowIterator, Schema, ToRow, Value,
+};
+use tokio_stream::StreamExt;
 
 use crate::common::DEFAULT_DSN;
 
@@ -108,11 +111,10 @@ async fn test_orm() -> databend_driver::Result<()> {
         "Should insert {} rows",
         test_users.len()
     );
-    let cursor = connection
+    let retrieved_users = connection
         .query_as::<UserRow>("SELECT * FROM users ORDER BY id")
+        .all()
         .await?;
-
-    let retrieved_users = cursor.fetch_all().await?;
 
     assert_eq!(
         retrieved_users.len(),
@@ -132,27 +134,39 @@ async fn test_orm() -> databend_driver::Result<()> {
         assert!(actual.unknown.is_empty());
     }
 
-    let selected = connection
-        .query_as::<UserView>("SELECT ?fields FROM users WHERE id = ?")
-        .bind((2,))
-        .await?
-        .fetch_all()
+    let query = |id: i32| {
+        connection
+            .query_as::<UserView>("SELECT ?fields FROM users WHERE id >= ? ORDER BY id")
+            .bind((id,))
+    };
+    let selected = query(2).first().await?.unwrap();
+    assert_eq!(selected.username.0, "bob");
+    assert_eq!(selected.note, None);
+    assert!(selected.local.is_empty());
+    assert!(query(5).first().await?.is_none());
+    let mut rows: RowIterator<UserView> = query(1).iter().await?;
+    assert!(rows.query_id().is_some());
+    assert_eq!(rows.schema().fields().len(), 2);
+    let first_two = (&mut rows)
+        .take(2)
+        .collect::<databend_driver::Result<Vec<_>>>()
         .await?;
-    assert_eq!(selected.len(), 1);
-    assert_eq!(selected[0].username.0, "bob");
-    assert_eq!(selected[0].note, None);
-    assert!(selected[0].local.is_empty());
+    assert_eq!(first_two[0].username.0, "alice");
+    assert_eq!(first_two[1].username.0, "bob");
+    rows.close();
+    assert!(rows.next().await.unwrap().is_err());
 
     // Explicit projections are read by position; result labels need not match.
-    let mut cursor = connection
+    let mut rows = connection
         .query_as::<UserView>(
             "SELECT user_name AS name_alias, note AS note_alias FROM users WHERE id = 1",
         )
+        .iter()
         .await?;
-    let selected = cursor.fetch().await?.unwrap();
+    let selected = rows.next().await.unwrap()?;
     assert_eq!(selected.username.0, "alice");
     assert_eq!(selected.note.as_deref(), Some("sent an invite"));
-    assert!(cursor.fetch().await?.is_none());
+    assert!(rows.next().await.is_none());
 
     let _ = connection.exec("DROP TABLE users").await?;
     Ok(())
@@ -240,7 +254,7 @@ async fn test_orm_quoted_names_and_nullable_floats() -> databend_driver::Result<
             let sql = format!(
                 "SELECT ?fields FROM {table} WHERE `has``tick` >= ? AND 'x?fields' <> '' ORDER BY `User ID`"
             );
-            let mut rows = connection.query_as::<Reading>(&sql).bind((7,)).await?.fetch_all().await?;
+            let mut rows = connection.query_as::<Reading>(&sql).bind((7,)).all().await?;
             let nan = rows.pop().ok_or_else(|| Error::bad_argument("missing NaN row"))?;
             check_eq(&nan.single_value.map(f32::is_nan), &Some(true), "Float32 NaN")?;
             check_eq(&nan.double_value.map(f64::is_nan), &Some(true), "Float64 NaN")?;

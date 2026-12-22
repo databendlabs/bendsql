@@ -15,7 +15,9 @@
   `Connection` directly.
 - The `conn` and `rest_api` modules are private. Import `Reader` and
   `ConnectionInfo` from `databend_driver`. The crate root also exports
-  `QueryBuilder`, `TypedQueryBuilder` and `ExecBuilder`.
+  `QueryBuilder` and `ExecBuilder`.
+- **Breaking (Rust):** import `RowIterator` and `RowStatsIterator` from
+  `databend_driver` instead of `databend_driver_core::rows`.
 - Replace `conn.query_row(sql)`, `conn.query_all(sql)`, `conn.query_iter(sql)` and
   `conn.query_iter_ext(sql)` with `conn.query(sql).first()`, `.all()`, `.iter()` and
   `.iter_ext()`, respectively.
@@ -48,8 +50,12 @@
   `skip_deserializing` to `skip_read`, and `skip_serializing` to `skip_write`.
   A skipped read field uses `Default` without consuming a column. Nullable
   writes now accept `Option` for strings, booleans, numbers, dates and timestamps.
-- Replace `conn.query(sql).cursor_as::<T>()` with `conn.query_as::<T>(sql)` and
-  `QueryCursor::next()` with `fetch()`. Replace `RowORM::field_names()` with
+- **Breaking (Rust):** replace `conn.query(sql).cursor_as::<T>()` with
+  `conn.query_as::<T>(sql)`. Both typed and untyped `QueryBuilder` now require
+  `.first()`, `.all()` or `.iter()` before awaiting. `RowIterator<T>` replaces
+  `QueryCursor<T>`; import `tokio_stream::StreamExt` and use `rows.next().await`
+  for `Option<Result<T>>`. The default row type is `Row`.
+- Replace `RowORM::field_names()` with
   `FromRow::query_field_names()` or `ToRow::insert_field_names()`, as appropriate.
   Typed queries now follow the connection's `server_side_params` setting.
 
@@ -188,7 +194,7 @@ looks like a broken server response.
   including nested numbers, decimals, bitmaps, Arrow arrays of the wrong
   physical type, and Arrow dates outside the range `chrono` can represent.
   Converting a `Value` or a row into a caller-provided type (`TryFrom<Value>`,
-  `TryFrom<Row>`, `try_collect`, the ORM cursors) fails with a
+  `TryFrom<Row>`, `try_collect`, typed queries) fails with a
   `FromValueError` (`22000`): the value is fine, the requested type does not
   match. `databend_driver_core::error::ConvertError` is renamed
   `FromValueError`.
@@ -198,8 +204,8 @@ looks like a broken server response.
   functions returning the driver's `Result`. The message names the column and
   keeps the cause, for example `cannot convert column 1 (String) to i64:
   cannot convert String("x") to number`, instead of dropping it. Field types
-  need a `TryFrom<Value>` error that implements `Display`; `try_collect`, the
-  ORM cursors and `query_as` require it to be `'static` too.
+  need a `TryFrom<Value>` error that implements `Display`; `try_collect` and
+  `query_as` require it to be `'static` too.
 - Arrow errors are protocol errors that keep the `ArrowError` as their
   `source()`; messages start with `ProtocolError: cannot decode Arrow data`
   instead of `ArrowError:`.

@@ -12,27 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod query;
+pub use query::{ExecBuilder, QueryBuilder};
+
 use log::error;
 use once_cell::sync::Lazy;
-use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 use url::Url;
 
-use crate::params::parse_statement;
-use crate::placeholder::PlaceholderVisitor;
-use crate::{ConnectionInfo, Params, Reader};
+use crate::{ConnectionInfo, Params, Reader, RowStatsIterator};
 
 use databend_client::{is_cloud_webapi_host, PresignedResponse};
 use databend_common_ast::ast::quote::QuotedIdent;
-use databend_common_ast::ast::Statement;
 use databend_common_ast::parser::token::TokenKind;
 use databend_common_ast::parser::{parse_table_ref, tokenize_sql, Dialect};
 use databend_driver_core::error::{Error, Result};
-use databend_driver_core::rows::{Row, RowIterator, RowStatsIterator, ServerStats};
+use databend_driver_core::rows::{Row, ServerStats};
 use databend_driver_core::value::Value;
-use tokio_stream::StreamExt;
 
 use crate::rest_api::RestAPIConnection;
 
@@ -45,22 +43,6 @@ static VERSION: Lazy<String> = Lazy::new(|| {
 pub enum LoadMethod {
     Stage,
     Streaming,
-}
-
-fn statement_is_dml(statement: Option<&Statement>) -> bool {
-    match statement {
-        Some(Statement::StatementWithSettings { stmt, .. }) => statement_is_dml(Some(stmt)),
-        Some(
-            Statement::Insert(_)
-            | Statement::InsertMultiTable(_)
-            | Statement::Replace(_)
-            | Statement::MergeInto(_)
-            | Statement::Delete(_)
-            | Statement::Update(_)
-            | Statement::CopyIntoTable(_),
-        ) => true,
-        _ => false,
-    }
 }
 
 impl FromStr for LoadMethod {
@@ -239,12 +221,14 @@ impl Connection {
         self.inner.get_files(stage, local_file).await
     }
 
-    /// Starts a typed query. Use `?fields` to select the columns in read order.
-    pub fn query_as<T>(&self, sql: &str) -> TypedQueryBuilder<'_, T>
+    /// Builds a typed query. Use `?fields` to select the columns in read order.
+    /// Choose [`QueryBuilder::first`], [`QueryBuilder::all`] or [`QueryBuilder::iter`]
+    /// to execute it.
+    pub fn query_as<T>(&self, sql: &str) -> QueryBuilder<'_, T>
     where
         T: FromRow,
     {
-        TypedQueryBuilder::new(self, sql)
+        QueryBuilder::typed(self, sql)
     }
 
     /// Starts a typed insert into `table_name`.
@@ -267,41 +251,6 @@ impl Connection {
             )));
         }
         Ok(InsertCursor::new(self, table_name.to_string(), field_names))
-    }
-}
-
-pub struct QueryCursor<T> {
-    iter: RowIterator,
-    _phantom: std::marker::PhantomData<T>,
-}
-
-impl<T> QueryCursor<T>
-where
-    T: FromRow,
-{
-    fn new(iter: RowIterator) -> Self {
-        Self {
-            iter,
-            _phantom: std::marker::PhantomData,
-        }
-    }
-
-    pub async fn fetch(&mut self) -> Result<Option<T>> {
-        use tokio_stream::StreamExt;
-        match self.iter.next().await {
-            Some(row) => T::from_row(row?)
-                .map(Some)
-                .map_err(|e| e.with_query_id(self.iter.query_id())),
-            None => Ok(None),
-        }
-    }
-
-    pub async fn fetch_all(mut self) -> Result<Vec<T>> {
-        let mut rows = Vec::new();
-        while let Some(row) = self.fetch().await? {
-            rows.push(row);
-        }
-        Ok(rows)
     }
 }
 
@@ -451,220 +400,14 @@ fn validate_table_name(table: &str) -> Result<()> {
     Ok(())
 }
 
-/// A typed query created by [`Connection::query_as`].
-#[must_use = "the typed query does not run unless awaited"]
-pub struct TypedQueryBuilder<'a, T> {
-    connection: &'a Connection,
-    sql: String,
-    params: Option<Params>,
-    _phantom: std::marker::PhantomData<T>,
-}
-
-impl<'a, T> TypedQueryBuilder<'a, T>
-where
-    T: FromRow,
-{
-    fn new(connection: &'a Connection, sql: &str) -> Self {
-        Self {
-            connection,
-            sql: sql.to_string(),
-            params: None,
-            _phantom: std::marker::PhantomData,
-        }
+impl FromRow for Row {
+    fn query_field_names() -> Vec<&'static str> {
+        Vec::new()
     }
 
-    pub fn bind<P: Into<Params> + Send>(mut self, params: P) -> Self {
-        self.params = Some(params.into());
-        self
+    fn from_row(row: Row) -> Result<Self> {
+        Ok(row)
     }
-
-    /// Expands `?fields`, then runs the query like `Connection::query(..).iter()`,
-    /// so bound values follow the connection's `server_side_params` setting.
-    pub async fn execute(self) -> Result<QueryCursor<T>> {
-        let sql = replace_query_fields_placeholder(&self.sql, &T::query_field_names())?;
-        let mut query = QueryBuilder::new(self.connection, &sql);
-        query.params = self.params;
-        Ok(QueryCursor::new(query.iter().await?))
-    }
-}
-
-impl<'a, T> std::future::IntoFuture for TypedQueryBuilder<'a, T>
-where
-    T: FromRow + Send + 'a,
-{
-    type Output = Result<QueryCursor<T>>;
-    type IntoFuture =
-        std::pin::Pin<Box<dyn std::future::Future<Output = Self::Output> + Send + 'a>>;
-
-    fn into_future(self) -> Self::IntoFuture {
-        Box::pin(self.execute())
-    }
-}
-
-/// A query created by [`Connection::query`].
-#[must_use = "the query does not run until you await `first()`, `all()`, `iter()` or `iter_ext()`"]
-pub struct QueryBuilder<'a> {
-    connection: &'a Connection,
-    sql: String,
-    params: Option<Params>,
-    statement: OnceCell<Option<Statement>>,
-}
-
-impl<'a> QueryBuilder<'a> {
-    fn new(connection: &'a Connection, sql: &str) -> Self {
-        Self {
-            connection,
-            sql: sql.to_string(),
-            params: None,
-            statement: OnceCell::new(),
-        }
-    }
-
-    pub fn bind<P: Into<Params> + Send>(mut self, params: P) -> Self {
-        self.params = Some(params.into());
-        self
-    }
-
-    pub fn is_dml(&self) -> bool {
-        statement_is_dml(self.statement())
-    }
-
-    pub async fn iter(self) -> Result<RowIterator> {
-        if let Some(params) = &self.params {
-            if self.should_use_server_side_params() {
-                let json_params = params.to_json_value();
-                return self
-                    .connection
-                    .inner
-                    .query_iter_with_params(&self.sql, Some(json_params))
-                    .await;
-            }
-        }
-        let sql = self.get_final_sql();
-        self.connection.inner.query_iter(&sql).await
-    }
-
-    pub async fn iter_ext(self) -> Result<RowStatsIterator> {
-        if let Some(params) = &self.params {
-            if self.should_use_server_side_params() {
-                let json_params = params.to_json_value();
-                return self
-                    .connection
-                    .inner
-                    .query_iter_ext_with_params(&self.sql, Some(json_params))
-                    .await;
-            }
-        }
-        let sql = self.get_final_sql();
-        self.connection.inner.query_iter_ext(&sql).await
-    }
-
-    /// Returns the first row, or `None` if the result is empty.
-    ///
-    /// Drops the remaining result without waiting for the query to finish.
-    /// To detect errors after the first row, use [`Self::all`] or consume
-    /// [`Self::iter`] to completion.
-    pub async fn first(self) -> Result<Option<Row>> {
-        self.iter().await?.next().await.transpose()
-    }
-
-    pub async fn all(self) -> Result<Vec<Row>> {
-        self.iter().await?.collect().await
-    }
-
-    fn should_use_server_side_params(&self) -> bool {
-        self.connection.inner.supports_server_side_params()
-            && !statement_has_dollar_placeholders(self.statement())
-    }
-
-    fn get_final_sql(&self) -> String {
-        match &self.params {
-            Some(params) => params.replace_with_statement(&self.sql, self.statement()),
-            None => self.sql.clone(),
-        }
-    }
-
-    fn statement(&self) -> Option<&Statement> {
-        self.statement
-            .get_or_init(|| parse_statement(&self.sql))
-            .as_ref()
-    }
-}
-
-/// A statement created by [`Connection::exec`].
-#[must_use = "the statement does not run unless awaited"]
-pub struct ExecBuilder<'a> {
-    connection: &'a Connection,
-    sql: String,
-    params: Option<Params>,
-    statement: OnceCell<Option<Statement>>,
-}
-
-impl<'a> ExecBuilder<'a> {
-    fn new(connection: &'a Connection, sql: &str) -> Self {
-        Self {
-            connection,
-            sql: sql.to_string(),
-            params: None,
-            statement: OnceCell::new(),
-        }
-    }
-
-    pub fn bind<P: Into<Params> + Send>(mut self, params: P) -> Self {
-        self.params = Some(params.into());
-        self
-    }
-
-    pub async fn execute(self) -> Result<i64> {
-        if let Some(ref params) = self.params {
-            if self.should_use_server_side_params() {
-                let json_params = params.to_json_value();
-                return self
-                    .connection
-                    .inner
-                    .exec_with_params(&self.sql, Some(json_params))
-                    .await;
-            }
-        }
-        let sql = self.get_final_sql();
-        self.connection.inner.exec(&sql).await
-    }
-
-    fn should_use_server_side_params(&self) -> bool {
-        self.connection.inner.supports_server_side_params()
-            && !statement_has_dollar_placeholders(self.statement())
-    }
-
-    fn get_final_sql(&self) -> String {
-        match &self.params {
-            Some(params) => params.replace_with_statement(&self.sql, self.statement()),
-            None => self.sql.clone(),
-        }
-    }
-
-    fn statement(&self) -> Option<&Statement> {
-        self.statement
-            .get_or_init(|| parse_statement(&self.sql))
-            .as_ref()
-    }
-}
-
-impl<'a> std::future::IntoFuture for ExecBuilder<'a> {
-    type Output = Result<i64>;
-    type IntoFuture =
-        std::pin::Pin<Box<dyn std::future::Future<Output = Self::Output> + Send + 'a>>;
-
-    fn into_future(self) -> Self::IntoFuture {
-        Box::pin(self.execute())
-    }
-}
-
-fn statement_has_dollar_placeholders(statement: Option<&Statement>) -> bool {
-    if let Some(statement) = statement {
-        let mut visitor = PlaceholderVisitor::new();
-        return visitor.has_dollar_positions(statement);
-    }
-    false
 }
 
 /// A type that can be read from a query result row, used by `Connection::query_as`.
@@ -876,19 +619,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_statement_is_dml() {
-        let insert = parse_statement("INSERT INTO t VALUES (1)");
-        let update = parse_statement("SETTINGS(max_threads = 1) UPDATE t SET a = 1");
-        let query = parse_statement("SELECT * FROM t");
-
-        assert!(statement_is_dml(insert.as_ref()));
-        assert!(statement_is_dml(update.as_ref()));
-        assert!(!statement_is_dml(query.as_ref()));
-    }
-
     #[tokio::test]
-    async fn cursor_conversion_names_the_query() {
+    async fn typed_conversion_names_the_query() {
+        use crate::RowIterator;
+        use tokio_stream::StreamExt;
         struct NeedsNumber;
         impl FromRow for NeedsNumber {
             fn query_field_names() -> Vec<&'static str> {
@@ -905,9 +639,11 @@ mod tests {
             Box::pin(tokio_stream::iter(vec![Ok(row)])),
         )
         .with_query_id(Some("q".into()));
-        let err = QueryCursor::<NeedsNumber>::new(rows)
-            .fetch()
+        let err = rows
+            .into_typed::<NeedsNumber>()
+            .next()
             .await
+            .unwrap()
             .err()
             .unwrap();
         assert_eq!((err.sql_state(), err.query_id()), ("22000", Some("q")));

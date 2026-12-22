@@ -177,13 +177,19 @@ struct Book {
 }
 
 // `?fields` expands to the columns Book reads, including publication_date.
-let cursor = conn.query_as::<Book>("SELECT ?fields FROM books WHERE author = ?")
+let books = conn.query_as::<Book>("SELECT ?fields FROM books WHERE author = ?")
     .bind(params!["Antoine de Saint-Exupéry"])
+    .all()
     .await?;
 
-let books = cursor.fetch_all().await?;
-for book in books {
-    println!("{:?}", book);
+let first: Option<Book> = conn.query_as::<Book>("SELECT ?fields FROM books ORDER BY title")
+    .first()
+    .await?;
+
+use tokio_stream::StreamExt;
+let mut rows = conn.query_as::<Book>("SELECT ?fields FROM books").iter().await?;
+while let Some(book) = rows.next().await {
+    println!("{:?}", book?);
 }
 
 // Insert typed objects
@@ -330,5 +336,13 @@ and `.iter_ext()`, respectively. Use `Connection` directly instead of
 The `conn` and `rest_api` modules are now private. Import `ConnectionInfo` and
 `Reader` from `databend_driver` instead of `databend_driver::conn`. Use
 `RowIterator` or `RowStatsIterator` for results instead of `rest_api::RestAPIRows`.
-If you return a builder from a helper, import `QueryBuilder`, `TypedQueryBuilder`
-or `ExecBuilder` from `databend_driver` for `query`, `query_as` or `exec`, respectively.
+Import `QueryBuilder`, `ExecBuilder`, `RowIterator` and `RowStatsIterator` from
+`databend_driver`. The iterators are no longer in `databend_driver_core::rows`.
+
+`query(sql)` and `query_as::<T>(sql)` return `QueryBuilder<'_, Row>` and
+`QueryBuilder<'_, T>` respectively. Replace `query(sql).cursor_as::<T>()` with
+`query_as::<T>(sql)` and choose `.first()`, `.all()` or `.iter()` before awaiting.
+`RowIterator<T>` replaces `QueryCursor<T>` and implements `Stream<Item = Result<T>>`.
+Use `rows.next().await.transpose()?` for the next `Option<T>`. `query_id()`,
+`schema()` and `close()` work on both typed and untyped streams. `iter_ext()`
+and `RowIterator::try_collect()` remain available on untyped queries.

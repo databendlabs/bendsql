@@ -25,11 +25,11 @@ use tokio::io::BufReader;
 use tokio_stream::StreamExt;
 
 use crate::rest_api::RestAPIConnection;
+use crate::{Row, RowIterator, RowStatsIterator, RowWithStats, ServerStats};
 use databend_client::schema::{DataType, Field, NumberDataType, Schema};
 use databend_client::StageLocation;
 use databend_client::{presign_download_from_stage, PresignedResponse};
 use databend_driver_core::error::{Error, Result};
-use databend_driver_core::rows::{Row, RowIterator, RowStatsIterator, RowWithStats, ServerStats};
 use databend_driver_core::value::{NumberValue, Value};
 
 pub struct ConnectionInfo {
