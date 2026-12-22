@@ -53,6 +53,18 @@
   `FromRow::query_field_names()` or `ToRow::insert_field_names()`, as appropriate.
   Typed queries now follow the connection's `server_side_params` setting.
 
+### Non-finite float parameters
+
+**Breaking (Rust, Python):** NaN and infinities no longer bind as SQL `NULL`.
+If you use NaN for missing data, pass `None` explicitly (`None::<f64>` in Rust).
+Floating-point columns now store the special values, string columns store text,
+and integer or decimal columns may reject the cast.
+
+Rust, Python and Node.js bind these values as `NaN`, `inf` and `-inf` strings.
+Node.js previously rejected them. In nested Rust and Node.js values, JSON fields
+retain these strings. Prefer server-side binding for `ARRAY(DOUBLE)`; client-side
+binding may fail to infer a common type for mixed arrays such as `[0.5, NaN]`.
+
 ### Numeric result conversions
 
 - **Breaking (Rust):** reading a result value as a Rust integer, float or

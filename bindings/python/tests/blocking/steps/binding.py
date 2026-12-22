@@ -110,6 +110,14 @@ def _(context):
     assert row.values() == (4,), f"output: {row.values()}"
 
     if DRIVER_VERSION >= (0, 35, 0):
+        floats = [float("nan"), float("inf"), float("-inf"), None]
+        assert (
+            context.conn.format_sql("SELECT ?, ?, ?, ?", floats)
+            == "SELECT 'NaN', 'inf', '-inf', NULL"
+        )
+        row = context.conn.query_row("SELECT ?, ?, ?, ?", floats)
+        assert row.values() == ("NaN", "inf", "-inf", None)
+
         local = datetime(2025, 1, 1, 12, 0, 0, 123456)
         aware = local.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
         expected = (

@@ -31,7 +31,7 @@ use databend_common_ast::parser::token::TokenKind;
 use databend_common_ast::parser::{parse_table_ref, tokenize_sql, Dialect};
 use databend_driver_core::error::{Error, Result};
 use databend_driver_core::rows::{Row, RowIterator, RowStatsIterator, ServerStats};
-use databend_driver_core::value::{NumberValue, Value};
+use databend_driver_core::value::Value;
 use tokio_stream::StreamExt;
 
 use crate::rest_api::RestAPIConnection;
@@ -330,7 +330,7 @@ where
         }
     }
 
-    /// Buffer a row for insertion. A row containing a non-finite float is rejected.
+    /// Buffer a row for insertion. Non-finite floats bind as strings, even in nested values.
     pub async fn write(&mut self, row: &T) -> Result<()> {
         let values = row.to_values();
         if values.len() != self.field_names.len() {
@@ -339,14 +339,6 @@ where
                 self.field_names.len(),
                 values.len()
             )));
-        }
-        for (index, value) in values.iter().enumerate() {
-            if contains_non_finite_float(value) {
-                return Err(Error::bad_argument(format!(
-                    "cannot insert a non-finite float in ORM column {}",
-                    index + 1
-                )));
-            }
         }
         self.rows.push(values);
         Ok(())
@@ -379,20 +371,6 @@ where
         }
 
         Ok(total_inserted)
-    }
-}
-
-// serde_json replaces non-finite floats with null, which would silently change the row.
-fn contains_non_finite_float(value: &Value) -> bool {
-    match value {
-        Value::Number(NumberValue::Float32(value)) => !value.is_finite(),
-        Value::Number(NumberValue::Float64(value)) => !value.is_finite(),
-        Value::Array(values) | Value::Tuple(values) => values.iter().any(contains_non_finite_float),
-        Value::Map(entries) => entries
-            .iter()
-            .any(|(key, value)| contains_non_finite_float(key) || contains_non_finite_float(value)),
-        Value::Vector(values) => values.iter().any(|value| !value.is_finite()),
-        _ => false,
     }
 }
 
@@ -842,17 +820,20 @@ mod tests {
     }
 
     #[test]
-    fn orm_detects_nested_non_finite_floats() {
-        let value = Value::Array(vec![Value::Tuple(vec![Value::Map(vec![(
-            "key".into(),
-            Value::Vector(vec![f32::INFINITY]),
-        )])])]);
-        assert!(contains_non_finite_float(&value));
-        assert!(!contains_non_finite_float(&Value::Array(vec![
-            1.0_f32.into(),
-            1.0_f64.into(),
+    fn orm_encodes_nested_non_finite_floats_as_text() {
+        let value = Value::Array(vec![Value::Tuple(vec![
+            Value::Map(vec![(
+                "key".into(),
+                Value::Vector(vec![f32::INFINITY, f32::NEG_INFINITY]),
+            )]),
+            f64::NAN.into(),
+            0.5_f64.into(),
             Value::Null,
-        ])));
+        ])]);
+        assert_eq!(
+            value.to_json_value(),
+            serde_json::json!([[{"key": ["inf", "-inf"]}, "NaN", 0.5, null]])
+        );
     }
 
     #[tokio::test]

@@ -226,6 +226,19 @@ Named parameters use token-aware matching, so `:a` will not corrupt `:ab`.
 For local embedded connections, passing a mismatched number of `?` placeholders
 and values raises a `ValueError` immediately.
 
+**Breaking change in 0.35:** Remote connections no longer bind NaN or infinities
+as SQL `NULL`. They bind the strings `NaN`, `inf`, and `-inf`. A floating-point
+column or `SELECT ?::DOUBLE` converts them back to floats. `SELECT ?` returns text.
+
+If you use NaN as a missing-value marker, pass `None` instead. For example, with
+pandas, convert columns to object dtype first so they can hold Python `None`:
+
+```python
+rows = df.astype(object).where(df.notna(), None)
+for row in rows.itertuples(index=False, name=None):
+    conn.exec("INSERT INTO measurements (id, temperature) VALUES (?, ?)", row)
+```
+
 ### Fetching the first row
 
 On remote connections, `query_row()` returns the first row or `None` for an

@@ -45,6 +45,14 @@ impl Value {
                 NumberValue::UInt16(v) => serde_json::json!(v),
                 NumberValue::UInt32(v) => serde_json::json!(v),
                 NumberValue::UInt64(v) => serde_json::json!(v),
+                // JSON has no non-finite numbers. Bind their SQL castable text
+                // instead of letting serde_json silently turn them into null.
+                NumberValue::Float32(v) if !v.is_finite() => {
+                    serde_json::Value::String(v.to_string())
+                }
+                NumberValue::Float64(v) if !v.is_finite() => {
+                    serde_json::Value::String(v.to_string())
+                }
                 NumberValue::Float32(v) => serde_json::json!(v),
                 NumberValue::Float64(v) => serde_json::json!(v),
                 NumberValue::Decimal64(v, s) => {
@@ -95,7 +103,7 @@ impl Value {
             Value::Geography(g) => serde_json::Value::String(g.to_string().into_owned()),
             Value::Interval(i) => serde_json::Value::String(i.clone()),
             Value::Vector(v) => {
-                serde_json::Value::Array(v.iter().map(|f| serde_json::json!(f)).collect())
+                serde_json::Value::Array(v.iter().map(|f| Value::from(f).to_json_value()).collect())
             }
         }
     }
