@@ -73,6 +73,7 @@ jobs:
         with:
           cache-key: unit
       - run: cargo test --all-features --lib -- --show-output
+      - run: cargo test -p databend-driver --all-features --test public_api
 
   agent_provider:
     name: agent-provider-mock

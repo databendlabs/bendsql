@@ -39,6 +39,7 @@ build:
 
 test:
 	cargo test --all --all-features --lib -- --nocapture
+	cargo test -p databend-driver --all-features --test public_api
 
 integration:
 	make -C tests
