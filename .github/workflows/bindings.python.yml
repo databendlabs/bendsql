@@ -81,6 +81,10 @@ jobs:
           path: bindings/python/artifacts
       - name: Install freshly built wheel
         run: python -m pip install bindings/python/artifacts/*.whl
+      - name: Check installed wheel type hints
+        run: |
+          python -m pip install mypy==2.5.0
+          python -m mypy --strict bindings/python/tests/check_typing.py
       - name: Test blocking, asyncio and cursor Cloud DSNs
         run: make -C tests test-cloud-bindings-python PYTHON=python
 
