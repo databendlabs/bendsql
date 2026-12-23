@@ -6,6 +6,10 @@ on:
       target:
         type: string
         required: true
+      second_target:
+        description: Additional macOS target to build on the same runner
+        type: string
+        default: ''
       runner:
         type: string
         required: true
@@ -27,6 +31,11 @@ jobs:
           cache-key: bindings-nodejs-${{ inputs.target }}
           target: ${{ inputs.target }}
           toolchain: ${{ inputs.toolchain }}
+      - name: Install second macOS target
+        if: inputs.second_target != ''
+        env:
+          TARGET: ${{ inputs.second_target }}
+        run: rustup target add "$TARGET"
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -47,27 +56,37 @@ jobs:
         working-directory: bindings/nodejs
         shell: bash
         env:
-          RUST_TARGET: ${{ inputs.target }}
+          TARGET: ${{ inputs.target }}
+          SECOND_TARGET: ${{ inputs.second_target }}
           MACOSX_DEPLOYMENT_TARGET: 10.12
         run: |
+          script=build
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            pnpm run build:debug
-          else
-            pnpm run build
+            script=build:debug
           fi
+          for target in "$TARGET" "$SECOND_TARGET"; do
+            [[ -n "$target" ]] || continue
+            RUST_TARGET="$target" pnpm run "$script"
+            if [[ "$target" == *-apple-darwin ]]; then
+              strip -x *.node
+            fi
+            mkdir -p "dist/$target"
+            mv *.node "dist/$target/"
+          done
       - name: Check generated types
         if: inputs.target == 'x86_64-unknown-linux-gnu'
         working-directory: bindings/nodejs
         run: |
           pnpm run test:types
           git diff --exit-code -- native.d.ts
-      - name: strip for macos
-        if: endsWith(inputs.target, '-apple-darwin')
-        working-directory: bindings/nodejs
-        run: |
-          strip -x *.node
       - uses: actions/upload-artifact@v4
         with:
           name: bindings-nodejs-${{ inputs.target }}
-          path: bindings/nodejs/*.node
+          path: bindings/nodejs/dist/${{ inputs.target }}/*.node
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: inputs.second_target != ''
+        with:
+          name: bindings-nodejs-${{ inputs.second_target }}
+          path: bindings/nodejs/dist/${{ inputs.second_target }}/*.node
           if-no-files-found: error

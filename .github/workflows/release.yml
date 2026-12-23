@@ -100,31 +100,17 @@ jobs:
   build_other:
     needs: check
     if: needs.check.outputs.version_changed == 'true'
-    name: build ${{ matrix.target }}
-    strategy:
-      matrix:
-        include:
-          - os: macos
-            target: aarch64-apple-darwin
-          - os: macos
-            target: x86_64-apple-darwin
-          # FIXME: Windows build is broken
-          # - os: windows
-          #   target: aarch64-pc-windows-msvc
-          # - os: windows
-          #   target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}-latest
+    name: build macOS CLI
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
-          targets: ${{ matrix.target }}
-      - name: Build
-        shell: bash
-        run: |
-          cargo build --release --target=${{ matrix.target }} --bin=bendsql
-      - name: Publish Binary
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: cargo build --release --target=aarch64-apple-darwin --bin=bendsql
+      - run: cargo build --release --target=x86_64-apple-darwin --bin=bendsql
+      - name: Publish ARM64 binary
         uses: ./.github/actions/publish_binary
         env:
           GH_TOKEN: ${{ github.token }}
@@ -133,8 +119,20 @@ jobs:
           AWS_DEFAULT_REGION: auto
           AWS_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
         with:
-          os: ${{ matrix.os }}
-          target: ${{ matrix.target }}
+          os: macos
+          target: aarch64-apple-darwin
+          version: ${{ needs.check.outputs.new_version }}
+      - name: Publish x86_64 binary
+        uses: ./.github/actions/publish_binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+        with:
+          os: macos
+          target: x86_64-apple-darwin
           version: ${{ needs.check.outputs.new_version }}
 
   update_repo:

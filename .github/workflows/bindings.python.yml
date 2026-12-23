@@ -56,15 +56,43 @@ jobs:
         include:
           - { platform: linux-aarch64, target: aarch64-unknown-linux-gnu, runner: ubuntu-latest, wheel: py39-abi }
           - { platform: linux-aarch64, target: aarch64-unknown-linux-gnu, runner: ubuntu-latest, wheel: cp38 }
-          # Reuse one macOS runner and Cargo target directory for both wheels per architecture.
-          - { platform: macos-x86_64, target: x86_64-apple-darwin, runner: macos-latest, wheel: both }
-          - { platform: macos-aarch64, target: aarch64-apple-darwin, runner: macos-latest, wheel: both }
     uses: ./.github/workflows/build.python.yml
     with:
       platform: ${{ matrix.platform }}
       target: ${{ matrix.target }}
       runner: ${{ matrix.runner }}
       wheel: ${{ matrix.wheel }}
+
+  build_macos:
+    needs: check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: bindings-python-macos
+          target: aarch64-apple-darwin,x86_64-apple-darwin
+      # Build both abi3 wheels before setup-python switches to Python 3.8.
+      - uses: ./.github/actions/build_python_wheel
+        with:
+          target: aarch64-apple-darwin
+          artifact: bindings-python-macos-aarch64-py39-abi
+          wheel: py39-abi
+      - uses: ./.github/actions/build_python_wheel
+        with:
+          target: x86_64-apple-darwin
+          artifact: bindings-python-macos-x86_64-py39-abi
+          wheel: py39-abi
+      - uses: ./.github/actions/build_python_wheel
+        with:
+          target: aarch64-apple-darwin
+          artifact: bindings-python-macos-aarch64-cp38
+          wheel: cp38
+      - uses: ./.github/actions/build_python_wheel
+        with:
+          target: x86_64-apple-darwin
+          artifact: bindings-python-macos-x86_64-cp38
+          wheel: cp38
 
   cloud_dsn:
     name: Cloud DSN (local HTTPS, no credentials or Docker)

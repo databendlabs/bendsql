@@ -2,7 +2,7 @@ name: Retry Lost Runner
 
 on:
   workflow_run:
-    workflows: [CI, Daily Integration Tests]
+    workflows: [CI, Daily Integration Tests, Release]
     types: [completed]
 
 permissions: {}
