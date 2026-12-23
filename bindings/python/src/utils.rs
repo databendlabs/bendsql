@@ -122,21 +122,38 @@ pub(crate) fn exact_numeric_text(v: &Bound<PyAny>) -> PyResult<Option<String>> {
     {
         return Ok(None);
     }
-    let (_, digits, exponent): (Bound<PyAny>, Bound<PyTuple>, i64) = cls
+    let (sign, digits, exponent): (u8, Vec<u8>, i64) = cls
         .getattr(intern!(py, "as_tuple"))?
         .call1((v,))?
         .extract()?;
-    let (digits, exponent) = (digits.len() as i128, exponent as i128);
-    let precision = if exponent >= 0 {
-        digits + exponent
-    } else {
-        digits.max(-exponent)
+    let precision = |digits: usize, exponent: i128| {
+        let digits = digits as i128;
+        if exponent >= 0 {
+            digits + exponent
+        } else {
+            digits.max(-exponent)
+        }
     };
-    if precision > MAX_DECIMAL_PRECISION {
+    let exponent = exponent as i128;
+    if precision(digits.len(), exponent) <= MAX_DECIMAL_PRECISION {
+        return cls
+            .getattr(intern!(py, "__format__"))?
+            .call1((v, "f"))?
+            .extract()
+            .map(Some);
+    }
+    // Trailing fractional zeros change only the scale, so `99…9.0` with 76 nines
+    // still fits DECIMAL(76, 0). Rebuild from the tuple, which is exact, rather
+    // than `normalize()`, which rounds to the context precision.
+    let zeros = digits.iter().rev().take_while(|&&d| d == 0).count();
+    let strip = zeros.min(digits.len() - 1).min((-exponent).max(0) as usize);
+    let (digits, exponent) = (&digits[..digits.len() - strip], exponent + strip as i128);
+    if strip == 0 || precision(digits.len(), exponent) > MAX_DECIMAL_PRECISION {
         return Ok(None);
     }
+    let reduced = cls.call1(((sign, PyTuple::new(py, digits)?, exponent as i64),))?;
     cls.getattr(intern!(py, "__format__"))?
-        .call1((v, "f"))?
+        .call1((reduced, "f"))?
         .extract()
         .map(Some)
 }

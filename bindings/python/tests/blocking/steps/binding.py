@@ -143,6 +143,9 @@ def _(context):
             Decimal("1E+3"),
             Decimal("1E-76"),
             Decimal("9" * 76),
+            # Trailing fractional zeros are dropped only when needed to fit.
+            Decimal("9" * 76 + ".0"),
+            Decimal("1.0E-76"),
             2**64 - 1,
             -(2**70),
             -(10**75),
@@ -158,7 +161,11 @@ def _(context):
             + "0" * 75
             + "1, "
             + "9" * 76
-            + ", 18446744073709551615, -1180591620717411303424, -1"
+            + ", "
+            + "9" * 76
+            + ", 0."
+            + "0" * 75
+            + "1, 18446744073709551615, -1180591620717411303424, -1"
             + "0" * 75
             + ", 9223372036854775808, 18446744073709551616, -1180591620717411303424, 5"
         )
@@ -171,11 +178,13 @@ def _(context):
             Decimal("-1.23E+80"),
             Decimal("0E-1000000"),
             Decimal("9" * 77),
+            Decimal("9" * 77 + ".0"),
+            Decimal("1.0E-77"),
             10**80,
         ]
-        assert context.conn.format_sql("SELECT ?, ?, ?, ?, ?, ?, ?", inexact) == (
-            "SELECT 'NaN', '-inf', 0.0, -1.23e+80, 0.0, 1e+77, 1e+80"
-        )
+        assert context.conn.format_sql(
+            "SELECT " + ", ".join("?" * len(inexact)), inexact
+        ) == ("SELECT 'NaN', '-inf', 0.0, -1.23e+80, 0.0, 1e+77, 1e+77, 1e-77, 1e+80")
         # Server-side binding currently turns fractional and out-of-range JSON
         # numbers into DOUBLE, so check the exact values with client-side binding.
         separator = "&" if "?" in context.dsn else "?"
