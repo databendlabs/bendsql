@@ -26,8 +26,7 @@ jobs:
         working-directory: bindings/python
         run: ruff format --check . ../tests/cloud_dsn.py
 
-  # Only the Linux x86_64 wheels are consumed by tests. Other platforms still
-  # build here and must succeed before the release workflow can publish.
+  # Tests consume Linux x86_64 wheels. Release also requires the separate macOS build.
   build_linux_abi3:
     name: build-linux-x86_64-py39-abi
     needs: check
@@ -62,38 +61,6 @@ jobs:
       target: ${{ matrix.target }}
       runner: ${{ matrix.runner }}
       wheel: ${{ matrix.wheel }}
-
-  build_macos:
-    if: github.event_name != 'pull_request'
-    needs: check
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup
-        with:
-          cache-key: bindings-python-macos
-          target: aarch64-apple-darwin,x86_64-apple-darwin
-      # Build both abi3 wheels before setup-python switches to Python 3.8.
-      - uses: ./.github/actions/build_python_wheel
-        with:
-          target: aarch64-apple-darwin
-          artifact: bindings-python-macos-aarch64-py39-abi
-          wheel: py39-abi
-      - uses: ./.github/actions/build_python_wheel
-        with:
-          target: x86_64-apple-darwin
-          artifact: bindings-python-macos-x86_64-py39-abi
-          wheel: py39-abi
-      - uses: ./.github/actions/build_python_wheel
-        with:
-          target: aarch64-apple-darwin
-          artifact: bindings-python-macos-aarch64-cp38
-          wheel: cp38
-      - uses: ./.github/actions/build_python_wheel
-        with:
-          target: x86_64-apple-darwin
-          artifact: bindings-python-macos-x86_64-cp38
-          wheel: cp38
 
   cloud_dsn:
     name: Cloud DSN (local HTTPS, no credentials or Docker)

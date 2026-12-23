@@ -1,0 +1,31 @@
+name: Build macOS Node.js binaries
+description: Build and upload both Darwin targets as a single product
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v4
+      with:
+        version: 9.15.0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+    - name: Build both native modules
+      shell: bash
+      working-directory: bindings/nodejs
+      env:
+        MACOSX_DEPLOYMENT_TARGET: 10.12
+      run: |
+        pnpm install
+        RUST_TARGET=aarch64-apple-darwin pnpm run build
+        RUST_TARGET=x86_64-apple-darwin pnpm run build
+        strip -x databend-driver.darwin-{arm64,x64}.node
+    - uses: actions/upload-artifact@v4
+      with:
+        name: bindings-nodejs-aarch64-apple-darwin
+        path: bindings/nodejs/databend-driver.darwin-arm64.node
+        if-no-files-found: error
+    - uses: actions/upload-artifact@v4
+      with:
+        name: bindings-nodejs-x86_64-apple-darwin
+        path: bindings/nodejs/databend-driver.darwin-x64.node
+        if-no-files-found: error

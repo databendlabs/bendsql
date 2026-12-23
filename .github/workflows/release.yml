@@ -97,46 +97,39 @@ jobs:
           target: ${{ matrix.target }}
           version: ${{ needs.check.outputs.new_version }}
 
-  build_other:
+  build_macos:
     needs: check
     if: needs.check.outputs.version_changed == 'true'
-    name: build macOS CLI
-    runs-on: macos-latest
+    uses: ./.github/workflows/build.macos.yml
+    with:
+      release: true
+
+  publish_macos_cli:
+    needs: [check, build_macos]
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Require both macOS CLI archives
+        run: test '${{ needs.build_macos.outputs.cli }}' = success
+      - uses: actions/download-artifact@v4
         with:
-          toolchain: stable
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - run: cargo build --release --target=aarch64-apple-darwin --bin=bendsql
-      - run: cargo build --release --target=x86_64-apple-darwin --bin=bendsql
-      - name: Publish ARM64 binary
-        uses: ./.github/actions/publish_binary
+          name: macos-cli
+      - name: Publish macOS binaries
         env:
           GH_TOKEN: ${{ github.token }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
           AWS_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
-        with:
-          os: macos
-          target: aarch64-apple-darwin
-          version: ${{ needs.check.outputs.new_version }}
-      - name: Publish x86_64 binary
-        uses: ./.github/actions/publish_binary
-        env:
-          GH_TOKEN: ${{ github.token }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
-          AWS_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
-        with:
-          os: macos
-          target: x86_64-apple-darwin
-          version: ${{ needs.check.outputs.new_version }}
+          VERSION: ${{ needs.check.outputs.new_version }}
+        run: |
+          archives=(bendsql-{aarch64,x86_64}-apple-darwin.tar.gz)
+          gh release upload "$VERSION" "${archives[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          for archive in "${archives[@]}"; do
+            aws s3 cp "$archive" "s3://repo/bendsql/$VERSION/$archive" --no-progress --checksum-algorithm=CRC32
+          done
 
   update_repo:
-    needs: [check, build_linux, build_other]
+    needs: [check, build_linux, publish_macos_cli]
     if: needs.check.outputs.version_changed == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -250,7 +243,7 @@ jobs:
     secrets: inherit
 
   bindings_python_publish:
-    needs: bindings_python
+    needs: [bindings_python, build_macos]
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -258,6 +251,8 @@ jobs:
       name: pypi.org
       url: https://pypi.org/p/databend-driver/
     steps:
+      - name: Require all four macOS wheels
+        run: test '${{ needs.build_macos.outputs.python }}' = true
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
@@ -277,7 +272,7 @@ jobs:
     secrets: inherit
 
   bindings_nodejs_publish:
-    needs: bindings_nodejs
+    needs: [bindings_nodejs, build_macos]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -286,6 +281,8 @@ jobs:
       name: npmjs.com
       url: https://www.npmjs.com/package/databend-driver
     steps:
+      - name: Require both macOS Node.js modules
+        run: test '${{ needs.build_macos.outputs.nodejs }}' = success
       - uses: actions/checkout@v4
       - name: Setup pnpm
         uses: pnpm/action-setup@v4

@@ -36,15 +36,7 @@ jobs:
   build_macos:
     if: github.event_name == 'push'
     needs: check
-    runs-on: macos-latest
-    name: build-macos-aarch64
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup
-        with:
-          cache-key: build
-          target: aarch64-apple-darwin
-      - run: cargo build --target=aarch64-apple-darwin
+    uses: ./.github/workflows/build.macos.yml
 
   build_cross:
     name: build-cross-${{ matrix.target }}
