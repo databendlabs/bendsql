@@ -157,6 +157,18 @@ def _(context):
         assert context.conn.format_sql(
             "SELECT ?, ?", [Decimal("NaN"), Decimal("-Infinity")]
         ) == ("SELECT 'NaN', '-inf'")
+        # Values needing more zeros than DECIMAL(76) keep the compact scientific
+        # form instead of expanding, e.g. a billion digits for 1E-1000000000.
+        # Zero binds as 0, since Databend rejects literals such as 0E-400.
+        huge = [
+            Decimal("1E-76"),
+            Decimal("1E-1000000000"),
+            Decimal("-1.23E+80"),
+            Decimal("0E-1000000"),
+        ]
+        assert context.conn.format_sql("SELECT ?, ?, ?, ?", huge) == (
+            "SELECT 0." + "0" * 75 + "1, 1e-1000000000, -1.23e+80, 0"
+        )
         # Server-side binding currently turns fractional and out-of-range JSON
         # numbers into DOUBLE, so check the exact values with client-side binding.
         separator = "&" if "?" in context.dsn else "?"
@@ -165,10 +177,12 @@ def _(context):
         )
         conn = client.get_conn()
         row = conn.query_row("SELECT " + ", ".join("?" * len(exact)), exact)
+        huge_row = conn.query_row("SELECT ?, ?, ?, ?", huge)
         conn.close()
         assert row.values() == tuple(
             int(v) if isinstance(v, int) else v for v in exact
         ), f"Exact numeric params: {row.values()}"
+        assert huge_row.values() == (huge[0], 0.0, -1.23e80, 0), huge_row.values()
 
     # Test with positional parameters
     row = context.conn.query_row("SELECT ?, ?, ?, ?", (3, False, 4, "55"))

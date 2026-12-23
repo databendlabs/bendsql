@@ -75,6 +75,9 @@ pub(crate) fn temporal_text(v: &Bound<PyAny>) -> PyResult<Option<String>> {
     Ok(None)
 }
 
+/// Maximum precision of Databend's `DECIMAL` type.
+const MAX_DECIMAL_PRECISION: i64 = 76;
+
 /// Decimal digits as written, never rounded through a binary float.
 /// Non-finite values bind like `float`: `NaN`, `inf` and `-inf`.
 /// Calls `Decimal` methods directly, so subclass overrides cannot change the value.
@@ -85,12 +88,24 @@ pub(crate) fn decimal_text(v: &Bound<PyAny>) -> PyResult<Option<String>> {
     }
     let test = |name: &str| -> PyResult<bool> { cls.getattr(name)?.call1((v,))?.extract() };
     if test("is_finite")? {
-        // Fixed-point notation, since SQL casts may reject exponents such as `1E+3`.
-        return cls
-            .getattr("__format__")?
-            .call1((v, "f"))?
-            .extract()
-            .map(Some);
+        // Fixed-point notation, so `1E+3` binds as the integer literal `1000`
+        // rather than a DOUBLE exponent literal.
+        let (_, digits, exponent): (Bound<PyAny>, Bound<PyTuple>, i64) =
+            cls.getattr("as_tuple")?.call1((v,))?.extract()?;
+        let digits = digits.len() as i64;
+        let padding = exponent.max(0) + (-exponent - digits).max(0);
+        // Fixed-point text of `1E-1000000000` would take a billion characters.
+        // A value that needs more zeros than Databend's widest DECIMAL cannot be
+        // exact anyway, so keep the compact scientific form, which binds as DOUBLE.
+        let method = if padding <= MAX_DECIMAL_PRECISION {
+            cls.getattr("__format__")?.call1((v, "f"))?
+        } else if test("is_zero")? {
+            // Databend rejects zero with a large exponent, such as `0E-400`.
+            return Ok(Some("0".to_string()));
+        } else {
+            cls.getattr("__str__")?.call1((v,))?
+        };
+        return method.extract().map(Some);
     }
     let text = if test("is_nan")? {
         "NaN"

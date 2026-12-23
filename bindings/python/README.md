@@ -234,7 +234,9 @@ bind as exact JSON numbers instead of being rounded through `float`. Client-side
 binding renders them as numeric literals, so `SELECT ?` returns a `Decimal` or
 `int` with every digit. Decimals use fixed-point digits, for example
 `Decimal("1E+3")` as `1000`, so they are not parsed as `DOUBLE` exponent
-literals. Non-finite values bind as `NaN`, `inf` and `-inf`, like floats.
+literals. Values that need more padding zeros than `DECIMAL(76)` allows, such
+as `Decimal("1E-1000")`, keep their scientific form and bind as `DOUBLE`.
+Non-finite values bind as `NaN`, `inf` and `-inf`, like floats.
 
 Server-side binding on current servers converts fractional numbers and integers
 beyond the 64-bit ranges to `DOUBLE`. For exact values on those servers, add
