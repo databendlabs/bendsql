@@ -98,6 +98,18 @@ Then("Select params binding", async function () {
         return true;
       });
     }
+
+    // BigInt parameters stay exact; values beyond 64 bits bind as decimal text.
+    const big = [9007199254740993n, -9223372036854775808n, 18446744073709551615n, 2n ** 100n];
+    assert.equal(
+      this.conn.formatSql("SELECT ?, ?, ?, ?", big),
+      "SELECT 9007199254740993, -9223372036854775808, 18446744073709551615, '1267650600228229401496703205376'",
+    );
+    const row = await this.conn.queryRow("SELECT ?, ?, ?, ?", big);
+    assert.deepStrictEqual(row.values(), [big[0], big[1], big[2], String(big[3])]);
+    assert.equal(this.conn.formatSql("SELECT ?, ?", [0n, [0n, -1n]]), "SELECT 0, [0, -1]");
+    assert.deepStrictEqual((await this.conn.queryRow("SELECT ?::BIGINT", [0n])).values(), [0n]);
+    assert.throws(() => this.conn.formatSql("SELECT ?", [2n ** 128n]), /128-bit/);
   }
 
   for (const empty of [[], {}]) {
@@ -167,8 +179,15 @@ Then("Select types should be expected native types", async function () {
 
   // BIGINT
   {
-    const row = await this.conn.queryRow("SELECT 14294967295::BIGINT, 1::BIGINT");
-    assert.deepEqual(row.values(), [14294967295n, 1n]);
+    const row = await this.conn.queryRow(
+      "SELECT 14294967295::BIGINT, 1::BIGINT, 9007199254740993::BIGINT, -9007199254740993::BIGINT",
+    );
+    if (compareVersions(DRIVER_VERSION, [0, 35, 0]) >= 0) {
+      // Strict: a Number equals a BigInt loosely, even after rounding.
+      assert.deepStrictEqual(row.values(), [14294967295n, 1n, 9007199254740993n, -9007199254740993n]);
+    } else {
+      assert.deepEqual(row.values().slice(0, 2), [14294967295n, 1n]);
+    }
   }
 
   // FLOAT

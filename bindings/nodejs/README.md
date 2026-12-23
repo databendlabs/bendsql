@@ -93,6 +93,17 @@ and `{score: "NaN"}` both store `{"score":"NaN"}`. Prefer server-side binding
 for `ARRAY(DOUBLE)`: it converts `[0.5, NaN]` to floats on insert, whereas
 client-side binding can fail to infer a common type for the mixed array.
 
+### 64-bit integers
+
+**Breaking change in 0.35:** `BIGINT` values are returned as `BigInt`, like
+`BIGINT UNSIGNED`, so values beyond `Number.MAX_SAFE_INTEGER` are no longer
+rounded. Use BigInt arithmetic, or `Number(value)` when the value is known to be
+small. This also applies inside arrays, maps and tuples.
+
+`BigInt` parameters bind exactly. Values outside the 64-bit range up to 128 bits
+bind as decimal text, so insert them into a `DECIMAL` column or cast them.
+Larger values are rejected.
+
 ### Fetching the first row
 
 `queryRow()` returns the first row or `null` for an empty result. It closes

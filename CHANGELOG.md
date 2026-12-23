@@ -94,6 +94,14 @@ Node.js previously rejected them. In nested Rust and Node.js values, JSON fields
 retain these strings. Prefer server-side binding for `ARRAY(DOUBLE)`; client-side
 binding may fail to infer a common type for mixed arrays such as `[0.5, NaN]`.
 
+### Exact 64-bit integers in Node.js
+
+- **Breaking (Node.js):** `BIGINT` results, including values nested in arrays,
+  maps and tuples, are `BigInt` rather than `Number`, matching `BIGINT UNSIGNED`
+  and the documented type mapping. Values beyond 2^53 were previously rounded.
+- Node.js `BigInt` parameters bind exactly instead of aborting the process.
+  Values beyond 64 bits and up to 128 bits bind as decimal text.
+
 ### Numeric result conversions
 
 - **Breaking (Rust):** reading a result value as a Rust integer, float or

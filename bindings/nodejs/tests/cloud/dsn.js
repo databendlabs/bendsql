@@ -32,7 +32,8 @@ async function main() {
       try {
         for (let query = 0; query < 2; query++) {
           const rows = await conn.queryAll("SELECT 1");
-          const values = rows.map((row) => row.values()[0]);
+          // BIGINT results are BigInt, which JSON.stringify rejects.
+          const values = rows.map((row) => Number(row.values()[0]));
           requireCondition(JSON.stringify(values) === JSON.stringify(test.expected));
         }
       } finally {
