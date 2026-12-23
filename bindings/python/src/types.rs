@@ -38,7 +38,7 @@ pub static VERSION: Lazy<String> = Lazy::new(|| {
 
 pub static DECIMAL_CLS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
-fn get_decimal_cls(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+pub(crate) fn get_decimal_cls(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
     DECIMAL_CLS
         .get_or_try_init(py, || -> PyResult<Py<PyType>> {
             let class = py

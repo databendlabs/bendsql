@@ -18,7 +18,7 @@ databend-driver = { workspace = true, features = ["rustls"] }
 databend-driver-core = { workspace = true }
 tokio-stream = { workspace = true }
 
-serde_json = { version = "1.0", default-features = false, features = ["std"] }
+serde_json = { version = "1.0", default-features = false, features = ["std", "arbitrary_precision"] }
 ctor = "0.2"
 env_logger = "0.11.8"
 once_cell = "1.21"

@@ -16,6 +16,7 @@ import os
 import gc
 from datetime import datetime, date, timedelta, timezone
 from decimal import Decimal
+from enum import Enum
 import time
 from time import sleep
 import unittest
@@ -47,6 +48,23 @@ else:
 POINT_GEOJSON = '{"type": "Point", "coordinates": [60,37]}'
 POINT_WKT = "POINT(60 37)"
 POINT_WKB = bytes.fromhex("01010000000000000000004E400000000000804240")
+
+
+class IntId(int, Enum):
+    """`str()` of these members is a label such as `IntId.MAX`."""
+
+    MAX = 2**63
+    LARGE = 2**64
+
+
+class MaskedInt(int):
+    """An int whose display text is a different, valid number."""
+
+    def __str__(self):
+        return "0"
+
+    __repr__ = __str__
+
 
 if DRIVER_VERSION > (0, 30, 3):
     default_tzinfo = timezone.utc
@@ -115,6 +133,42 @@ def _(context):
             context.conn.format_sql("SELECT $1 FROM @s WHERE $1 > :min", {"min": 3})
             == "SELECT $1 FROM @s WHERE $1 > 3"
         )
+
+        # Exact numeric parameters: finite Decimals and integers beyond 64 bits
+        # bind as JSON numbers with every digit, rendered as numeric literals.
+        exact = [
+            Decimal("12345678901234567.89"),
+            Decimal("-1E-30"),
+            Decimal("1E+3"),
+            2**64 - 1,
+            -(2**70),
+            IntId.MAX,
+            IntId.LARGE,
+            MaskedInt(-(2**70)),
+            MaskedInt(5),
+        ]
+        assert context.conn.format_sql(
+            "SELECT " + ", ".join("?" * len(exact)), exact
+        ) == (
+            "SELECT 12345678901234567.89, -0.000000000000000000000000000001, 1000, "
+            "18446744073709551615, -1180591620717411303424, 9223372036854775808, "
+            "18446744073709551616, -1180591620717411303424, 5"
+        )
+        assert context.conn.format_sql(
+            "SELECT ?, ?", [Decimal("NaN"), Decimal("-Infinity")]
+        ) == ("SELECT 'NaN', '-inf'")
+        # Server-side binding currently turns fractional and out-of-range JSON
+        # numbers into DOUBLE, so check the exact values with client-side binding.
+        separator = "&" if "?" in context.dsn else "?"
+        client = databend_driver.BlockingDatabendClient(
+            f"{context.dsn}{separator}server_side_params=disable"
+        )
+        conn = client.get_conn()
+        row = conn.query_row("SELECT " + ", ".join("?" * len(exact)), exact)
+        conn.close()
+        assert row.values() == tuple(
+            int(v) if isinstance(v, int) else v for v in exact
+        ), f"Exact numeric params: {row.values()}"
 
     # Test with positional parameters
     row = context.conn.query_row("SELECT ?, ?, ?, ?", (3, False, 4, "55"))

@@ -14,10 +14,12 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::str::FromStr;
 
+use crate::types::get_decimal_cls;
 use databend_driver::{Param, Params};
 use pyo3::exceptions::PyAttributeError;
-use pyo3::types::{PyDate, PyDateTime, PyTuple};
+use pyo3::types::{PyDate, PyDateTime, PyInt, PyTuple};
 use pyo3::{
     prelude::*,
     types::{PyDict, PyList},
@@ -73,6 +75,56 @@ pub(crate) fn temporal_text(v: &Bound<PyAny>) -> PyResult<Option<String>> {
     Ok(None)
 }
 
+/// Decimal digits as written, never rounded through a binary float.
+/// Non-finite values bind like `float`: `NaN`, `inf` and `-inf`.
+/// Calls `Decimal` methods directly, so subclass overrides cannot change the value.
+pub(crate) fn decimal_text(v: &Bound<PyAny>) -> PyResult<Option<String>> {
+    let cls = get_decimal_cls(v.py())?;
+    if !v.is_instance(cls)? {
+        return Ok(None);
+    }
+    let test = |name: &str| -> PyResult<bool> { cls.getattr(name)?.call1((v,))?.extract() };
+    if test("is_finite")? {
+        // Fixed-point notation, since SQL casts may reject exponents such as `1E+3`.
+        return cls
+            .getattr("__format__")?
+            .call1((v, "f"))?
+            .extract()
+            .map(Some);
+    }
+    let text = if test("is_nan")? {
+        "NaN"
+    } else if test("is_signed")? {
+        "-inf"
+    } else {
+        "inf"
+    };
+    Ok(Some(text.to_string()))
+}
+
+/// Digits of an `int`, including subclasses such as `Enum` members, whose
+/// `__str__` may return a label or another number. `int.__repr__` formats the
+/// integer value itself. Callers try the 64-bit fast paths first.
+pub(crate) fn int_text(v: &Bound<PyAny>) -> PyResult<Option<String>> {
+    if !v.is_instance_of::<PyInt>() {
+        return Ok(None);
+    }
+    let py = v.py();
+    py.get_type::<PyInt>()
+        .getattr(pyo3::intern!(py, "__repr__"))?
+        .call1((v,))?
+        .extract()
+        .map(Some)
+}
+
+/// A JSON number with the exact digits, so client-side binding renders a
+/// numeric literal. Requires serde_json's `arbitrary_precision` feature, which
+/// keeps the text instead of rounding it to f64. Non-finite values stay text.
+fn exact_number(text: String) -> serde_json::Value {
+    serde_json::Number::from_str(&text)
+        .map_or(serde_json::Value::String(text), serde_json::Value::Number)
+}
+
 fn py_to_json(v: Bound<PyAny>) -> PyResult<serde_json::Value> {
     if v.is_none() {
         return Ok(serde_json::Value::Null);
@@ -84,6 +136,16 @@ fn py_to_json(v: Bound<PyAny>) -> PyResult<serde_json::Value> {
     if let Ok(v) = v.extract::<i64>() {
         return Ok(serde_json::json!(v));
     }
+    if let Ok(v) = v.extract::<u64>() {
+        return Ok(serde_json::json!(v));
+    }
+    // Beyond 64 bits, and Decimal, which converts to float losing digits.
+    if let Some(text) = int_text(&v)? {
+        return Ok(exact_number(text));
+    }
+    if let Some(text) = decimal_text(&v)? {
+        return Ok(exact_number(text));
+    }
     if let Ok(v) = v.extract::<f64>() {
         return Ok(v.as_json_value());
     }
@@ -94,7 +156,7 @@ fn py_to_json(v: Bound<PyAny>) -> PyResult<serde_json::Value> {
         return Ok(serde_json::Value::String(text));
     }
     Err(PyAttributeError::new_err(format!(
-        "Invalid parameter type for: {v:?}, expected str, bool, int, float, date or datetime"
+        "Invalid parameter type for: {v:?}, expected str, bool, int, float, decimal.Decimal, date or datetime"
     )))
 }
 
