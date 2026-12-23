@@ -93,10 +93,36 @@ impl BindValue {
     }
 }
 
+// Exact JSON integers for 64-bit values, decimal text up to 128 bits.
+// Decode the words directly: napi's lossless flags misreport i128::MIN.
+fn bigint_param(value: &BigInt) -> Result<serde_json::Value> {
+    let out_of_range =
+        || Error::from_reason("BigInt parameter is outside the 128-bit integer range");
+    let magnitude = match value.words.as_slice() {
+        // napi 2.16.17 reports zero as one zero word; accept an empty list too.
+        [] => 0,
+        [low] => u128::from(*low),
+        [low, high] => u128::from(*low) | (u128::from(*high) << 64),
+        _ => return Err(out_of_range()),
+    };
+    if !value.sign_bit {
+        return Ok(
+            u64::try_from(magnitude).map_or_else(|_| magnitude.to_string().into(), Into::into)
+        );
+    }
+    let negative = 0i128
+        .checked_sub_unsigned(magnitude)
+        .ok_or_else(out_of_range)?;
+    Ok(i64::try_from(negative).map_or_else(|_| negative.to_string().into(), Into::into))
+}
+
 impl FromNapiValue for BindValue {
     unsafe fn from_napi_value(env: sys::napi_env, val: sys::napi_value) -> Result<Self> {
         let js = napi::JsUnknown::from_napi_value(env, val)?;
         let ty = js.get_type()?;
+        if ty == napi::ValueType::BigInt {
+            return bigint_param(&BigInt::from_napi_value(env, val)?).map(Self);
+        }
         if ty == napi::ValueType::Number {
             let number = f64::from_napi_value(env, val)?;
             if !number.is_finite() {
@@ -500,7 +526,8 @@ impl ToNapiValue for NumberValue {
             databend_driver::NumberValue::Int8(i) => i8::to_napi_value(env, i),
             databend_driver::NumberValue::Int16(i) => i16::to_napi_value(env, i),
             databend_driver::NumberValue::Int32(i) => i32::to_napi_value(env, i),
-            databend_driver::NumberValue::Int64(i) => i64::to_napi_value(env, i),
+            // BigInt like UInt64: a Number would round values beyond 2^53.
+            databend_driver::NumberValue::Int64(i) => i64n::to_napi_value(env, i64n(i)),
             databend_driver::NumberValue::UInt8(i) => u8::to_napi_value(env, i),
             databend_driver::NumberValue::UInt16(i) => u16::to_napi_value(env, i),
             databend_driver::NumberValue::UInt32(i) => u32::to_napi_value(env, i),
