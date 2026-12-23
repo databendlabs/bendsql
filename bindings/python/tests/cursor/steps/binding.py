@@ -16,6 +16,7 @@ import os
 import gc
 from datetime import datetime, date, timedelta, timezone
 from decimal import Decimal
+from enum import Enum
 import time
 
 from behave import given, when, then
@@ -45,6 +46,23 @@ else:
 POINT_GEOJSON = '{"type": "Point", "coordinates": [60,37]}'
 POINT_WKT = "POINT(60 37)"
 POINT_WKB = bytes.fromhex("01010000000000000000004E400000000000804240")
+
+
+class IntId(int, Enum):
+    """`str()` of these members is a label such as `IntId.MAX`."""
+
+    MAX = 2**63
+    LARGE = 2**64
+
+
+class MaskedInt(int):
+    """An int whose display text is a different, valid number."""
+
+    def __str__(self):
+        return "0"
+
+    __repr__ = __str__
+
 
 if DRIVER_VERSION > (0, 30, 3):
     default_tzinfo = timezone.utc
@@ -367,6 +385,39 @@ def _(context):
         ),
     ]
     assert ret == expected, f"ret: {ret}"
+
+    if DRIVER_VERSION >= (0, 35, 0):
+        # CSV loading keeps Decimal digits too.
+        exact = [Decimal("12345678901234567.890123456789"), Decimal("-1E-20")]
+        context.cursor.execute(
+            "CREATE OR REPLACE TABLE cursor_decimal_params (d DECIMAL(38, 20))"
+        )
+        try:
+            context.cursor.executemany(
+                "INSERT INTO cursor_decimal_params VALUES", [[d] for d in exact]
+            )
+            context.cursor.execute(
+                "SELECT d FROM cursor_decimal_params ORDER BY d DESC"
+            )
+            got = [row.values()[0] for row in context.cursor.fetchall()]
+            assert got == exact, f"Decimal executemany: {got}"
+
+            # Integer subclasses load their value, not their display text.
+            ints = [IntId.MAX, IntId.LARGE, MaskedInt(-(2**70)), MaskedInt(5)]
+            context.cursor.execute(
+                "CREATE OR REPLACE TABLE cursor_decimal_params (d DECIMAL(38, 0))"
+            )
+            context.cursor.executemany(
+                "INSERT INTO cursor_decimal_params VALUES", [[n] for n in ints]
+            )
+            context.cursor.execute(
+                "SELECT d FROM cursor_decimal_params ORDER BY d DESC"
+            )
+            got = [row.values()[0] for row in context.cursor.fetchall()]
+            want = sorted((Decimal(int(n)) for n in ints), reverse=True)
+            assert got == want, f"int executemany: {got}"
+        finally:
+            context.cursor.execute("DROP TABLE IF EXISTS cursor_decimal_params")
 
 
 @then("Temp table is cleaned up when conn is dropped")
