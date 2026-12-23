@@ -19,6 +19,8 @@ jobs:
         with:
           cache-key: check
       - uses: ./.github/actions/check
+      - name: Test release notes
+        run: python3 -m unittest discover -s .github/scripts -p 'test_release_notes.py'
 
   build:
     needs: check
