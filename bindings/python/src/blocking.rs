@@ -20,7 +20,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::types::{ConnectionInfo, DriverError, Row, RowIterator, ServerStats, VERSION};
 use crate::utils::{
-    decimal_text, int_text, options_as_ref, temporal_text, to_sql_params, wait_for_future,
+    exact_numeric_text, options_as_ref, temporal_text, to_sql_params, wait_for_future,
 };
 use databend_driver::{LoadMethod, RowWithStats, SchemaRef};
 use pyo3::exceptions::{PyAttributeError, PyException, PyStopIteration};
@@ -559,9 +559,7 @@ fn to_csv_field(v: Bound<PyAny>) -> PyResult<String> {
                 Ok(v.to_string())
             } else if let Ok(v) = v.extract::<u64>() {
                 Ok(v.to_string())
-            } else if let Some(text) = int_text(v)? {
-                Ok(text)
-            } else if let Some(text) = decimal_text(v)? {
+            } else if let Some(text) = exact_numeric_text(v)? {
                 Ok(text)
             } else if let Ok(v) = v.extract::<f64>() {
                 Ok(v.to_string())

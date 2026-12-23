@@ -18,9 +18,10 @@ use std::str::FromStr;
 
 use crate::types::get_decimal_cls;
 use databend_driver::{Param, Params};
-use pyo3::exceptions::PyAttributeError;
-use pyo3::types::{PyDate, PyDateTime, PyInt, PyTuple};
+use pyo3::exceptions::{PyAttributeError, PyValueError};
+use pyo3::types::{PyDate, PyDateTime, PyInt, PyString, PyTuple};
 use pyo3::{
+    intern,
     prelude::*,
     types::{PyDict, PyList},
 };
@@ -75,69 +76,78 @@ pub(crate) fn temporal_text(v: &Bound<PyAny>) -> PyResult<Option<String>> {
     Ok(None)
 }
 
-/// Maximum precision of Databend's `DECIMAL` type.
-const MAX_DECIMAL_PRECISION: i64 = 76;
+/// Widest precision of Databend's `DECIMAL`. Numeric literals that need more
+/// digits parse as `DOUBLE`.
+const MAX_DECIMAL_PRECISION: i128 = 76;
 
-/// Decimal digits as written, never rounded through a binary float.
-/// Non-finite values bind like `float`: `NaN`, `inf` and `-inf`.
-/// Calls `Decimal` methods directly, so subclass overrides cannot change the value.
-pub(crate) fn decimal_text(v: &Bound<PyAny>) -> PyResult<Option<String>> {
-    let cls = get_decimal_cls(v.py())?;
+/// Fixed-point digits of an `int` or finite `Decimal` that fits `DECIMAL(76, s)`,
+/// so it can bind exactly. The literal `1.23` needs precision 3 and scale 2, and
+/// `Decimal("1E+3")` binds as `1000` rather than a `DOUBLE` exponent literal.
+///
+/// Other values return `None` and keep the float conversion: they cannot be
+/// exact in Databend anyway, and this avoids expanding `Decimal("1E-1000000000")`
+/// to a billion digits. Non-finite values thus bind like `float`.
+///
+/// Calls `int` and `Decimal` methods directly, so subclasses such as `Enum`
+/// members bind their value rather than their `str()` text. Callers try the
+/// 64-bit integer fast paths first.
+pub(crate) fn exact_numeric_text(v: &Bound<PyAny>) -> PyResult<Option<String>> {
+    let py = v.py();
+    if v.is_instance_of::<PyInt>() {
+        let int = py.get_type::<PyInt>();
+        // 76 digits need at most 253 bits; skip formatting larger integers.
+        let bits: u64 = int
+            .getattr(intern!(py, "bit_length"))?
+            .call1((v,))?
+            .extract()?;
+        if bits > 253 {
+            return Ok(None);
+        }
+        let text: String = int
+            .getattr(intern!(py, "__repr__"))?
+            .call1((v,))?
+            .extract()?;
+        let digits = text.trim_start_matches('-').len() as i128;
+        return Ok((digits <= MAX_DECIMAL_PRECISION).then_some(text));
+    }
+    let cls = get_decimal_cls(py)?;
     if !v.is_instance(cls)? {
         return Ok(None);
     }
-    let test = |name: &str| -> PyResult<bool> { cls.getattr(name)?.call1((v,))?.extract() };
-    if test("is_finite")? {
-        // Fixed-point notation, so `1E+3` binds as the integer literal `1000`
-        // rather than a DOUBLE exponent literal.
-        let (_, digits, exponent): (Bound<PyAny>, Bound<PyTuple>, i64) =
-            cls.getattr("as_tuple")?.call1((v,))?.extract()?;
-        let digits = digits.len() as i64;
-        let padding = exponent.max(0) + (-exponent - digits).max(0);
-        // Fixed-point text of `1E-1000000000` would take a billion characters.
-        // A value that needs more zeros than Databend's widest DECIMAL cannot be
-        // exact anyway, so keep the compact scientific form, which binds as DOUBLE.
-        let method = if padding <= MAX_DECIMAL_PRECISION {
-            cls.getattr("__format__")?.call1((v, "f"))?
-        } else if test("is_zero")? {
-            // Databend rejects zero with a large exponent, such as `0E-400`.
-            return Ok(Some("0".to_string()));
-        } else {
-            cls.getattr("__str__")?.call1((v,))?
-        };
-        return method.extract().map(Some);
-    }
-    let text = if test("is_nan")? {
-        "NaN"
-    } else if test("is_signed")? {
-        "-inf"
-    } else {
-        "inf"
-    };
-    Ok(Some(text.to_string()))
-}
-
-/// Digits of an `int`, including subclasses such as `Enum` members, whose
-/// `__str__` may return a label or another number. `int.__repr__` formats the
-/// integer value itself. Callers try the 64-bit fast paths first.
-pub(crate) fn int_text(v: &Bound<PyAny>) -> PyResult<Option<String>> {
-    if !v.is_instance_of::<PyInt>() {
+    let test =
+        |name: &Bound<PyString>| -> PyResult<bool> { cls.getattr(name)?.call1((v,))?.extract() };
+    // `-0` has no digits to lose; the float path keeps its sign.
+    if !test(intern!(py, "is_finite"))?
+        || (test(intern!(py, "is_zero"))? && test(intern!(py, "is_signed"))?)
+    {
         return Ok(None);
     }
-    let py = v.py();
-    py.get_type::<PyInt>()
-        .getattr(pyo3::intern!(py, "__repr__"))?
+    let (_, digits, exponent): (Bound<PyAny>, Bound<PyTuple>, i64) = cls
+        .getattr(intern!(py, "as_tuple"))?
         .call1((v,))?
+        .extract()?;
+    let (digits, exponent) = (digits.len() as i128, exponent as i128);
+    let precision = if exponent >= 0 {
+        digits + exponent
+    } else {
+        digits.max(-exponent)
+    };
+    if precision > MAX_DECIMAL_PRECISION {
+        return Ok(None);
+    }
+    cls.getattr(intern!(py, "__format__"))?
+        .call1((v, "f"))?
         .extract()
         .map(Some)
 }
 
 /// A JSON number with the exact digits, so client-side binding renders a
 /// numeric literal. Requires serde_json's `arbitrary_precision` feature, which
-/// keeps the text instead of rounding it to f64. Non-finite values stay text.
-fn exact_number(text: String) -> serde_json::Value {
-    serde_json::Number::from_str(&text)
-        .map_or(serde_json::Value::String(text), serde_json::Value::Number)
+/// keeps the text instead of rounding it to f64.
+fn exact_number(text: &str) -> PyResult<serde_json::Value> {
+    serde_json::Number::from_str(text)
+        .map(serde_json::Value::Number)
+        .map_err(|e| PyValueError::new_err(format!("invalid number {text}: {e}")))
 }
 
 fn py_to_json(v: Bound<PyAny>) -> PyResult<serde_json::Value> {
@@ -155,11 +165,8 @@ fn py_to_json(v: Bound<PyAny>) -> PyResult<serde_json::Value> {
         return Ok(serde_json::json!(v));
     }
     // Beyond 64 bits, and Decimal, which converts to float losing digits.
-    if let Some(text) = int_text(&v)? {
-        return Ok(exact_number(text));
-    }
-    if let Some(text) = decimal_text(&v)? {
-        return Ok(exact_number(text));
+    if let Some(text) = exact_numeric_text(&v)? {
+        return exact_number(&text);
     }
     if let Ok(v) = v.extract::<f64>() {
         return Ok(v.as_json_value());

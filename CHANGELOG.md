@@ -117,12 +117,14 @@ binding may fail to infer a common type for mixed arrays such as `[0.5, NaN]`.
 
 ### Exact Python numeric parameters
 
-- Finite `decimal.Decimal` parameters and integers beyond the `Int64` range bind
-  as exact JSON numbers instead of being rounded through `float`. Client-side
-  binding renders them as numeric literals. Server-side binding on current
-  servers still converts fractional and out-of-range numbers to `DOUBLE`; use
-  `server_side_params=disable` for exact values there.
-- Cursor `executemany()` writes Decimals and large integers as exact CSV text.
+- Integers beyond the `Int64` range with up to 76 digits, and finite
+  `decimal.Decimal` parameters that fit `DECIMAL(76, s)`, bind as exact JSON
+  numbers instead of being rounded through `float`. Client-side binding renders
+  them as numeric literals. Server-side binding on current servers still
+  converts fractional and out-of-range numbers to `DOUBLE`; use
+  `server_side_params=disable` for exact values there. Other values, which
+  cannot be exact in Databend, convert through `float` as before.
+- Cursor `executemany()` writes the same values as exact CSV text.
 - Integer and `Decimal` subclasses, such as `int`-valued `Enum` members, bind
   their numeric value rather than their `str()` text.
 

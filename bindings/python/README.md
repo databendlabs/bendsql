@@ -229,14 +229,14 @@ Naive datetimes bind without a timezone; aware datetimes include their UTC
 _offset_ at that instant. For example, a datetime at noon in UTC+05:30 binds
 as `2025-01-01 12:00:00.000000+05:30`. String inputs are not reformatted.
 
-Finite `decimal.Decimal` parameters, and integers beyond the `Int64` range,
-bind as exact JSON numbers instead of being rounded through `float`. Client-side
-binding renders them as numeric literals, so `SELECT ?` returns a `Decimal` or
-`int` with every digit. Decimals use fixed-point digits, for example
-`Decimal("1E+3")` as `1000`, so they are not parsed as `DOUBLE` exponent
-literals. Values that need more padding zeros than `DECIMAL(76)` allows, such
-as `Decimal("1E-1000")`, keep their scientific form and bind as `DOUBLE`.
-Non-finite values bind as `NaN`, `inf` and `-inf`, like floats.
+Integers beyond the `Int64` range with up to 76 digits, and finite
+`decimal.Decimal` parameters that fit `DECIMAL(76, s)`, bind as exact JSON
+numbers instead of being rounded through `float`. Client-side binding renders
+them as numeric literals, so `SELECT ?` returns a `Decimal` or `int` with every
+digit. Decimals use fixed-point digits, for example `Decimal("1E+3")` as `1000`,
+so they are not parsed as `DOUBLE` exponent literals. Values that cannot be
+exact in Databend, such as `Decimal("1E-1000")`, integers with more than 76
+digits and non-finite values, convert through `float` as before.
 
 Server-side binding on current servers converts fractional numbers and integers
 beyond the 64-bit ranges to `DOUBLE`. For exact values on those servers, add
