@@ -50,13 +50,20 @@ jobs:
           - { target: aarch64-unknown-linux-musl, runner: ubuntu-latest, toolchain: '1.97.1' }
           - { target: x86_64-pc-windows-msvc, runner: windows-latest }
           - { target: aarch64-pc-windows-msvc, runner: windows-latest }
-          - { target: aarch64-apple-darwin, runner: macos-latest, second_target: x86_64-apple-darwin }
     uses: ./.github/workflows/build.nodejs.yml
     with:
       target: ${{ matrix.target }}
       runner: ${{ matrix.runner }}
-      second_target: ${{ matrix.second_target || '' }}
       toolchain: ${{ matrix.toolchain || 'stable' }}
+
+  build_macos:
+    if: github.event_name != 'pull_request'
+    needs: check
+    uses: ./.github/workflows/build.nodejs.yml
+    with:
+      runner: macos-latest
+      target: aarch64-apple-darwin
+      second_target: x86_64-apple-darwin
 
   integration:
     name: integration-${{ matrix.ver }}

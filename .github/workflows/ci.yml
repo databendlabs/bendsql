@@ -22,22 +22,29 @@ jobs:
 
   build:
     needs: check
-    runs-on: ${{ matrix.os }}-latest
-    name: build-${{ matrix.os }}-${{ matrix.arch }}
-    strategy:
-      matrix:
-        include:
-          - { os: ubuntu, arch: x86_64, target: x86_64-unknown-linux-gnu }
-          - { os: macos, arch: aarch64, target: aarch64-apple-darwin }
-          # FIXME: Windows build is broken
-          # - { os: windows, arch: x86_64, target: x86_64-pc-windows-msvc }
+    runs-on: ubuntu-latest
+    name: build-ubuntu-x86_64
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
         with:
           cache-key: build
-          target: ${{ matrix.target }}
-      - run: cargo build --target=${{ matrix.target }}
+          target: x86_64-unknown-linux-gnu
+      - run: cargo build --target=x86_64-unknown-linux-gnu
+
+  # PRs use the independent, advisory macOS workflow instead.
+  build_macos:
+    if: github.event_name == 'push'
+    needs: check
+    runs-on: macos-latest
+    name: build-macos-aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: build
+          target: aarch64-apple-darwin
+      - run: cargo build --target=aarch64-apple-darwin
 
   build_cross:
     name: build-cross-${{ matrix.target }}

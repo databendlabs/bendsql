@@ -64,6 +64,7 @@ jobs:
       wheel: ${{ matrix.wheel }}
 
   build_macos:
+    if: github.event_name != 'pull_request'
     needs: check
     runs-on: macos-latest
     steps:

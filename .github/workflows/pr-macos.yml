@@ -1,0 +1,47 @@
+name: PR macOS
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-macos-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+# Keep this check advisory. No required CI or release job consumes its outputs.
+jobs:
+  smoke:
+    name: macOS ARM64 smoke build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: pr-macos
+          target: aarch64-apple-darwin
+      - name: Build CLI
+        run: cargo build --target=aarch64-apple-darwin --bin=bendsql
+      - name: Build Python abi3 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: bindings/python
+          target: aarch64-apple-darwin
+          sccache: "true"
+          args: --strip --out dist --features py39-abi --interpreter python3.9
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build Node.js binding
+        working-directory: bindings/nodejs
+        env:
+          RUST_TARGET: aarch64-apple-darwin
+          MACOSX_DEPLOYMENT_TARGET: 10.12
+        run: |
+          pnpm install
+          pnpm run build:debug
