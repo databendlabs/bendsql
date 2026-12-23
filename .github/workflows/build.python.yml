@@ -14,7 +14,7 @@ on:
         type: string
         required: true
       wheel:
-        description: Wheel variant (py39-abi, cp38, or both)
+        description: Wheel variant (py39-abi or cp38)
         type: string
         required: true
 
@@ -28,19 +28,11 @@ jobs:
         with:
           cache-key: bindings-python-${{ inputs.platform }}
           target: ${{ inputs.target }}
-      # Keep both outer step names in sync with retry_runner_loss.js: the
+      # Keep the outer step name in sync with retry_runner_loss.js: the
       # Actions jobs API reports the composite invocation, not its inner step.
       - name: Build wheels
-        if: inputs.wheel == 'py39-abi' || inputs.wheel == 'both'
         uses: ./.github/actions/build_python_wheel
         with:
           target: ${{ inputs.target }}
-          artifact: bindings-python-${{ inputs.platform }}-py39-abi
-          wheel: py39-abi
-      - name: Build wheels
-        if: inputs.wheel == 'cp38' || inputs.wheel == 'both'
-        uses: ./.github/actions/build_python_wheel
-        with:
-          target: ${{ inputs.target }}
-          artifact: bindings-python-${{ inputs.platform }}-cp38
-          wheel: cp38
+          artifact: bindings-python-${{ inputs.platform }}-${{ inputs.wheel }}
+          wheel: ${{ inputs.wheel }}

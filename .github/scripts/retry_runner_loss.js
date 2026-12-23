@@ -1,8 +1,9 @@
-// Retry jobs that failed only because GitHub lost contact with the runner, or
+// Retry jobs that failed only because GitHub could not assign or lost a runner, or
 // because github.com rejected the anonymous maturin download made inside the
 // manylinux container (see check_maturin_download.sh).
 // Test failures, crashes (exit 134/139) and timeouts are never retried.
 
+const NOT_ACQUIRED = 'The job was not acquired by Runner of type hosted even after multiple attempts';
 const RUNNER_LOST = /^The (?:hosted|self-hosted) runner lost communication with the server\.(?:\s|$)/;
 const FAIL_FAST = /^The strategy configuration was canceled because "[^"]+" failed$/;
 // Emitted by .github/scripts/check_maturin_download.sh.
@@ -12,6 +13,10 @@ function eligibleRun(run, repoId) {
     if (run?.repository?.id !== repoId || run.status !== 'completed' ||
         run.conclusion !== 'failure' || run.run_attempt !== 1) return false;
 
+    if (run.event === 'push') {
+        return run.head_branch === 'main' && run.head_repository?.id === repoId &&
+            ['.github/workflows/ci.yml', '.github/workflows/release.yml'].includes(run.path);
+    }
     if (run.path === '.github/workflows/ci.yml') return run.event === 'pull_request';
     return run.path === '.github/workflows/cron.integration.yml' &&
         (run.event === 'schedule' || run.event === 'workflow_dispatch') &&
@@ -72,7 +77,13 @@ module.exports = async ({ github, context, core }) => {
         if (job.conclusion === 'success' || job.conclusion === 'skipped') continue;
         const messages = await failureMessages(github, repo, job);
         const failedSteps = (job.steps ?? []).filter(step => step.conclusion === 'failure');
-        if (job.conclusion === 'failure' && failedSteps.length === 0 &&
+        if (job.conclusion === 'cancelled' && job.labels?.includes('macos-latest') &&
+            !job.runner_name && job.steps?.length === 0 && messages.includes(NOT_ACQUIRED)) {
+            retryable.push({ job, reason: 'no macOS runner assigned' });
+        } else if (run.event === 'push') {
+            // Never replay a started release job or a mixed failure on main.
+            return;
+        } else if (job.conclusion === 'failure' && failedSteps.length === 0 &&
             messages.some(message => RUNNER_LOST.test(message))) {
             retryable.push({ job, reason: 'runner lost' });
         } else if (job.conclusion === 'failure' && failedSteps.length > 0 &&

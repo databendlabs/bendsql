@@ -1,0 +1,96 @@
+name: Build macOS products
+
+on:
+  workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
+    outputs:
+      cli:
+        value: ${{ jobs.build.outputs.cli }}
+      python:
+        value: ${{ jobs.build.outputs.python }}
+      nodejs:
+        value: ${{ jobs.build.outputs.nodejs }}
+
+jobs:
+  build:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    # A product is ready only after all its artifacts have been uploaded.
+    # Main checks all three at the end; Release checks each independently.
+    outputs:
+      cli: ${{ steps.cli_upload.outcome }}
+      python: ${{ steps.abi_arm.outcome == 'success' && steps.abi_intel.outcome == 'success' && steps.cp_arm.outcome == 'success' && steps.cp_intel.outcome == 'success' }}
+      nodejs: ${{ steps.node.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: macos-products
+          target: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build CLI
+        id: cli
+        continue-on-error: true
+        run: |
+          # Match the CLI release profile rather than setup's CI debug flags.
+          unset RUSTFLAGS
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --target="$target" --bin=bendsql
+            tar -czf "bendsql-$target.tar.gz" -C "target/$target/release" bendsql
+          done
+      - uses: actions/upload-artifact@v4
+        id: cli_upload
+        if: steps.cli.outcome == 'success'
+        continue-on-error: true
+        with:
+          name: macos-cli
+          path: bendsql-*-apple-darwin.tar.gz
+          if-no-files-found: error
+
+      # Build both abi3 wheels before setup-python switches to Python 3.8.
+      - uses: ./.github/actions/build_python_wheel
+        id: abi_arm
+        continue-on-error: true
+        with:
+          target: aarch64-apple-darwin
+          artifact: bindings-python-macos-aarch64-py39-abi
+          wheel: py39-abi
+      - uses: ./.github/actions/build_python_wheel
+        id: abi_intel
+        continue-on-error: true
+        with:
+          target: x86_64-apple-darwin
+          artifact: bindings-python-macos-x86_64-py39-abi
+          wheel: py39-abi
+      - uses: ./.github/actions/build_python_wheel
+        id: cp_arm
+        continue-on-error: true
+        with:
+          target: aarch64-apple-darwin
+          artifact: bindings-python-macos-aarch64-cp38
+          wheel: cp38
+      - uses: ./.github/actions/build_python_wheel
+        id: cp_intel
+        continue-on-error: true
+        with:
+          target: x86_64-apple-darwin
+          artifact: bindings-python-macos-x86_64-cp38
+          wheel: cp38
+
+      - uses: ./.github/actions/build_macos_node
+        id: node
+        continue-on-error: true
+
+      - name: Require all products on main
+        if: '!inputs.release'
+        run: |
+          test '${{ steps.cli_upload.outcome }}' = success
+          test '${{ steps.abi_arm.outcome }}' = success
+          test '${{ steps.abi_intel.outcome }}' = success
+          test '${{ steps.cp_arm.outcome }}' = success
+          test '${{ steps.cp_intel.outcome }}' = success
+          test '${{ steps.node.outcome }}' = success
