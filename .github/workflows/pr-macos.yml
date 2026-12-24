@@ -29,7 +29,8 @@ jobs:
         with:
           working-directory: bindings/python
           target: aarch64-apple-darwin
-          sccache: "true"
+          # Reuse setup's RUSTC_WRAPPER; pip may install a client incompatible with the CLI's server.
+          sccache: "false"
           args: --strip --out dist --features py39-abi --interpreter python3.9
       - uses: pnpm/action-setup@v4
         with:
