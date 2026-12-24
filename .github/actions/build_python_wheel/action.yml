@@ -47,7 +47,8 @@ runs:
         working-directory: bindings/python
         target: ${{ inputs.target }}
         manylinux: ${{ steps.opts.outputs.manylinux }}
-        sccache: "true"
+        # macOS shares the CLI's running sccache server. Keep setup's client instead of installing another via pip.
+        sccache: ${{ runner.os != 'macOS' }}
         args: ${{ steps.opts.outputs.build-args }}
     # maturin-action downloads maturin anonymously without retries inside manylinux.
     - name: Check anonymous maturin download
